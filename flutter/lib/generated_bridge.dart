@@ -55,6 +55,7 @@ abstract class Rustdesk {
       required String password,
       required bool isSharedPassword,
       String? connToken,
+      required String loginMethod,
       dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kSessionAddSyncConstMeta;
@@ -71,6 +72,11 @@ abstract class Rustdesk {
       dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kSessionStartWithDisplaysConstMeta;
+
+  Future<CursorShape?> sessionGetCursorShape(
+      {required UuidValue sessionId, required String id, dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kSessionGetCursorShapeConstMeta;
 
   Future<bool?> sessionGetRemember(
       {required UuidValue sessionId, dynamic hint});
@@ -1381,6 +1387,14 @@ abstract class Rustdesk {
 
   FlutterRustBridgeTaskConstMeta get kMainInitInputSourceConstMeta;
 
+  void mainReloadKeyboardShortcuts({dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kMainReloadKeyboardShortcutsConstMeta;
+
+  String mainGetDefaultKeyboardShortcuts({dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kMainGetDefaultKeyboardShortcutsConstMeta;
+
   bool mainIsInstalledLowerVersion({dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kMainIsInstalledLowerVersionConstMeta;
@@ -1554,10 +1568,6 @@ abstract class Rustdesk {
 
   FlutterRustBridgeTaskConstMeta get kIsSupportMultiUiSessionConstMeta;
 
-  bool isSelinuxEnforcing({dynamic hint});
-
-  FlutterRustBridgeTaskConstMeta get kIsSelinuxEnforcingConstMeta;
-
   String mainDefaultPrivacyModeImpl({dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kMainDefaultPrivacyModeImplConstMeta;
@@ -1609,6 +1619,10 @@ abstract class Rustdesk {
   Future<void> mainRemoveTrustedDevices({required String json, dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kMainRemoveTrustedDevicesConstMeta;
+
+  Future<void> mainRenewTrustedDevices({required String json, dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kMainRenewTrustedDevicesConstMeta;
 
   Future<void> mainClearTrustedDevices({dynamic hint});
 
@@ -1669,6 +1683,22 @@ abstract class Rustdesk {
   FlutterRustBridgeTaskConstMeta get kSessionGetCommonConstMeta;
 }
 
+class CursorShape {
+  final int hotx;
+  final int hoty;
+  final int width;
+  final int height;
+  final Uint8List colors;
+
+  const CursorShape({
+    required this.hotx,
+    required this.hoty,
+    required this.width,
+    required this.height,
+    required this.colors,
+  });
+}
+
 @freezed
 sealed class EventToUI with _$EventToUI {
   const factory EventToUI.event(
@@ -1681,6 +1711,14 @@ sealed class EventToUI with _$EventToUI {
     int field0,
     bool field1,
   ) = EventToUI_Texture;
+  const factory EventToUI.cursor({
+    required String id,
+    required int hotx,
+    required int hoty,
+    required int width,
+    required int height,
+    required Uint8List colors,
+  }) = EventToUI_Cursor;
 }
 
 class RustdeskImpl implements Rustdesk {
@@ -1806,6 +1844,7 @@ class RustdeskImpl implements Rustdesk {
       required String password,
       required bool isSharedPassword,
       String? connToken,
+      required String loginMethod,
       dynamic hint}) {
     var arg0 = _platform.api2wire_Uuid(sessionId);
     var arg1 = _platform.api2wire_String(id);
@@ -1819,9 +1858,10 @@ class RustdeskImpl implements Rustdesk {
     var arg9 = _platform.api2wire_String(password);
     var arg10 = isSharedPassword;
     var arg11 = _platform.api2wire_opt_String(connToken);
+    var arg12 = _platform.api2wire_String(loginMethod);
     return _platform.executeSync(FlutterRustBridgeSyncTask(
       callFfi: () => _platform.inner.wire_session_add_sync(arg0, arg1, arg2,
-          arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11),
+          arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12),
       parseSuccessData: _wire2api_String,
       constMeta: kSessionAddSyncConstMeta,
       argValues: [
@@ -1836,7 +1876,8 @@ class RustdeskImpl implements Rustdesk {
         forceRelay,
         password,
         isSharedPassword,
-        connToken
+        connToken,
+        loginMethod
       ],
       hint: hint,
     ));
@@ -1857,7 +1898,8 @@ class RustdeskImpl implements Rustdesk {
           "forceRelay",
           "password",
           "isSharedPassword",
-          "connToken"
+          "connToken",
+          "loginMethod"
         ],
       );
 
@@ -1902,6 +1944,26 @@ class RustdeskImpl implements Rustdesk {
       const FlutterRustBridgeTaskConstMeta(
         debugName: "session_start_with_displays",
         argNames: ["sessionId", "id", "displays"],
+      );
+
+  Future<CursorShape?> sessionGetCursorShape(
+      {required UuidValue sessionId, required String id, dynamic hint}) {
+    var arg0 = _platform.api2wire_Uuid(sessionId);
+    var arg1 = _platform.api2wire_String(id);
+    return _platform.executeNormal(FlutterRustBridgeTask(
+      callFfi: (port_) =>
+          _platform.inner.wire_session_get_cursor_shape(port_, arg0, arg1),
+      parseSuccessData: _wire2api_opt_box_autoadd_cursor_shape,
+      constMeta: kSessionGetCursorShapeConstMeta,
+      argValues: [sessionId, id],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta get kSessionGetCursorShapeConstMeta =>
+      const FlutterRustBridgeTaskConstMeta(
+        debugName: "session_get_cursor_shape",
+        argNames: ["sessionId", "id"],
       );
 
   Future<bool?> sessionGetRemember(
@@ -6601,6 +6663,39 @@ class RustdeskImpl implements Rustdesk {
         argNames: [],
       );
 
+  void mainReloadKeyboardShortcuts({dynamic hint}) {
+    return _platform.executeSync(FlutterRustBridgeSyncTask(
+      callFfi: () => _platform.inner.wire_main_reload_keyboard_shortcuts(),
+      parseSuccessData: _wire2api_unit,
+      constMeta: kMainReloadKeyboardShortcutsConstMeta,
+      argValues: [],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta get kMainReloadKeyboardShortcutsConstMeta =>
+      const FlutterRustBridgeTaskConstMeta(
+        debugName: "main_reload_keyboard_shortcuts",
+        argNames: [],
+      );
+
+  String mainGetDefaultKeyboardShortcuts({dynamic hint}) {
+    return _platform.executeSync(FlutterRustBridgeSyncTask(
+      callFfi: () => _platform.inner.wire_main_get_default_keyboard_shortcuts(),
+      parseSuccessData: _wire2api_String,
+      constMeta: kMainGetDefaultKeyboardShortcutsConstMeta,
+      argValues: [],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta
+      get kMainGetDefaultKeyboardShortcutsConstMeta =>
+          const FlutterRustBridgeTaskConstMeta(
+            debugName: "main_get_default_keyboard_shortcuts",
+            argNames: [],
+          );
+
   bool mainIsInstalledLowerVersion({dynamic hint}) {
     return _platform.executeSync(FlutterRustBridgeSyncTask(
       callFfi: () => _platform.inner.wire_main_is_installed_lower_version(),
@@ -7276,22 +7371,6 @@ class RustdeskImpl implements Rustdesk {
         argNames: ["version"],
       );
 
-  bool isSelinuxEnforcing({dynamic hint}) {
-    return _platform.executeSync(FlutterRustBridgeSyncTask(
-      callFfi: () => _platform.inner.wire_is_selinux_enforcing(),
-      parseSuccessData: _wire2api_bool,
-      constMeta: kIsSelinuxEnforcingConstMeta,
-      argValues: [],
-      hint: hint,
-    ));
-  }
-
-  FlutterRustBridgeTaskConstMeta get kIsSelinuxEnforcingConstMeta =>
-      const FlutterRustBridgeTaskConstMeta(
-        debugName: "is_selinux_enforcing",
-        argNames: [],
-      );
-
   String mainDefaultPrivacyModeImpl({dynamic hint}) {
     return _platform.executeSync(FlutterRustBridgeSyncTask(
       callFfi: () => _platform.inner.wire_main_default_privacy_mode_impl(),
@@ -7503,6 +7582,24 @@ class RustdeskImpl implements Rustdesk {
   FlutterRustBridgeTaskConstMeta get kMainRemoveTrustedDevicesConstMeta =>
       const FlutterRustBridgeTaskConstMeta(
         debugName: "main_remove_trusted_devices",
+        argNames: ["json"],
+      );
+
+  Future<void> mainRenewTrustedDevices({required String json, dynamic hint}) {
+    var arg0 = _platform.api2wire_String(json);
+    return _platform.executeNormal(FlutterRustBridgeTask(
+      callFfi: (port_) =>
+          _platform.inner.wire_main_renew_trusted_devices(port_, arg0),
+      parseSuccessData: _wire2api_unit,
+      constMeta: kMainRenewTrustedDevicesConstMeta,
+      argValues: [json],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta get kMainRenewTrustedDevicesConstMeta =>
+      const FlutterRustBridgeTaskConstMeta(
+        debugName: "main_renew_trusted_devices",
         argNames: ["json"],
       );
 
@@ -7739,8 +7836,25 @@ class RustdeskImpl implements Rustdesk {
     return raw as bool;
   }
 
+  CursorShape _wire2api_box_autoadd_cursor_shape(dynamic raw) {
+    return _wire2api_cursor_shape(raw);
+  }
+
   int _wire2api_box_autoadd_i32(dynamic raw) {
     return raw as int;
+  }
+
+  CursorShape _wire2api_cursor_shape(dynamic raw) {
+    final arr = raw as List<dynamic>;
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    return CursorShape(
+      hotx: _wire2api_i32(arr[0]),
+      hoty: _wire2api_i32(arr[1]),
+      width: _wire2api_i32(arr[2]),
+      height: _wire2api_i32(arr[3]),
+      colors: _wire2api_uint_8_list(arr[4]),
+    );
   }
 
   EventToUI _wire2api_event_to_ui(dynamic raw) {
@@ -7757,6 +7871,15 @@ class RustdeskImpl implements Rustdesk {
         return EventToUI_Texture(
           _wire2api_usize(raw[1]),
           _wire2api_bool(raw[2]),
+        );
+      case 3:
+        return EventToUI_Cursor(
+          id: _wire2api_String(raw[1]),
+          hotx: _wire2api_i32(raw[2]),
+          hoty: _wire2api_i32(raw[3]),
+          width: _wire2api_i32(raw[4]),
+          height: _wire2api_i32(raw[5]),
+          colors: _wire2api_uint_8_list(raw[6]),
         );
       default:
         throw Exception("unreachable");
@@ -7785,6 +7908,10 @@ class RustdeskImpl implements Rustdesk {
 
   bool? _wire2api_opt_box_autoadd_bool(dynamic raw) {
     return raw == null ? null : _wire2api_box_autoadd_bool(raw);
+  }
+
+  CursorShape? _wire2api_opt_box_autoadd_cursor_shape(dynamic raw) {
+    return raw == null ? null : _wire2api_box_autoadd_cursor_shape(raw);
   }
 
   int? _wire2api_opt_box_autoadd_i32(dynamic raw) {
@@ -8101,6 +8228,7 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
     ffi.Pointer<wire_uint_8_list> password,
     bool is_shared_password,
     ffi.Pointer<wire_uint_8_list> conn_token,
+    ffi.Pointer<wire_uint_8_list> login_method,
   ) {
     return _wire_session_add_sync(
       session_id,
@@ -8115,6 +8243,7 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
       password,
       is_shared_password,
       conn_token,
+      login_method,
     );
   }
 
@@ -8132,6 +8261,7 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
               ffi.Bool,
               ffi.Pointer<wire_uint_8_list>,
               ffi.Bool,
+              ffi.Pointer<wire_uint_8_list>,
               ffi.Pointer<wire_uint_8_list>)>>('wire_session_add_sync');
   late final _wire_session_add_sync = _wire_session_add_syncPtr.asFunction<
       WireSyncReturn Function(
@@ -8146,6 +8276,7 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
           bool,
           ffi.Pointer<wire_uint_8_list>,
           bool,
+          ffi.Pointer<wire_uint_8_list>,
           ffi.Pointer<wire_uint_8_list>)>();
 
   void wire_session_start(
@@ -8194,6 +8325,27 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
       _wire_session_start_with_displaysPtr.asFunction<
           void Function(int, ffi.Pointer<wire_uint_8_list>,
               ffi.Pointer<wire_uint_8_list>, ffi.Pointer<wire_int_32_list>)>();
+
+  void wire_session_get_cursor_shape(
+    int port_,
+    ffi.Pointer<wire_uint_8_list> session_id,
+    ffi.Pointer<wire_uint_8_list> id,
+  ) {
+    return _wire_session_get_cursor_shape(
+      port_,
+      session_id,
+      id,
+    );
+  }
+
+  late final _wire_session_get_cursor_shapePtr = _lookup<
+      ffi.NativeFunction<
+          ffi.Void Function(ffi.Int64, ffi.Pointer<wire_uint_8_list>,
+              ffi.Pointer<wire_uint_8_list>)>>('wire_session_get_cursor_shape');
+  late final _wire_session_get_cursor_shape =
+      _wire_session_get_cursor_shapePtr.asFunction<
+          void Function(int, ffi.Pointer<wire_uint_8_list>,
+              ffi.Pointer<wire_uint_8_list>)>();
 
   void wire_session_get_remember(
     int port_,
@@ -12621,6 +12773,28 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
   late final _wire_main_init_input_source =
       _wire_main_init_input_sourcePtr.asFunction<WireSyncReturn Function()>();
 
+  WireSyncReturn wire_main_reload_keyboard_shortcuts() {
+    return _wire_main_reload_keyboard_shortcuts();
+  }
+
+  late final _wire_main_reload_keyboard_shortcutsPtr =
+      _lookup<ffi.NativeFunction<WireSyncReturn Function()>>(
+          'wire_main_reload_keyboard_shortcuts');
+  late final _wire_main_reload_keyboard_shortcuts =
+      _wire_main_reload_keyboard_shortcutsPtr
+          .asFunction<WireSyncReturn Function()>();
+
+  WireSyncReturn wire_main_get_default_keyboard_shortcuts() {
+    return _wire_main_get_default_keyboard_shortcuts();
+  }
+
+  late final _wire_main_get_default_keyboard_shortcutsPtr =
+      _lookup<ffi.NativeFunction<WireSyncReturn Function()>>(
+          'wire_main_get_default_keyboard_shortcuts');
+  late final _wire_main_get_default_keyboard_shortcuts =
+      _wire_main_get_default_keyboard_shortcutsPtr
+          .asFunction<WireSyncReturn Function()>();
+
   WireSyncReturn wire_main_is_installed_lower_version() {
     return _wire_main_is_installed_lower_version();
   }
@@ -13134,16 +13308,6 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
       _wire_is_support_multi_ui_sessionPtr
           .asFunction<WireSyncReturn Function(ffi.Pointer<wire_uint_8_list>)>();
 
-  WireSyncReturn wire_is_selinux_enforcing() {
-    return _wire_is_selinux_enforcing();
-  }
-
-  late final _wire_is_selinux_enforcingPtr =
-      _lookup<ffi.NativeFunction<WireSyncReturn Function()>>(
-          'wire_is_selinux_enforcing');
-  late final _wire_is_selinux_enforcing =
-      _wire_is_selinux_enforcingPtr.asFunction<WireSyncReturn Function()>();
-
   WireSyncReturn wire_main_default_privacy_mode_impl() {
     return _wire_main_default_privacy_mode_impl();
   }
@@ -13319,6 +13483,24 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
       'wire_main_remove_trusted_devices');
   late final _wire_main_remove_trusted_devices =
       _wire_main_remove_trusted_devicesPtr
+          .asFunction<void Function(int, ffi.Pointer<wire_uint_8_list>)>();
+
+  void wire_main_renew_trusted_devices(
+    int port_,
+    ffi.Pointer<wire_uint_8_list> json,
+  ) {
+    return _wire_main_renew_trusted_devices(
+      port_,
+      json,
+    );
+  }
+
+  late final _wire_main_renew_trusted_devicesPtr = _lookup<
+          ffi.NativeFunction<
+              ffi.Void Function(ffi.Int64, ffi.Pointer<wire_uint_8_list>)>>(
+      'wire_main_renew_trusted_devices');
+  late final _wire_main_renew_trusted_devices =
+      _wire_main_renew_trusted_devicesPtr
           .asFunction<void Function(int, ffi.Pointer<wire_uint_8_list>)>();
 
   void wire_main_clear_trusted_devices(
@@ -13792,6 +13974,16 @@ typedef XID = ffi.UnsignedLong;
 const int VIDEO_QUEUE_SIZE = 120;
 
 const int AUDIO_BUFFER_MS = 3000;
+
+const int TOKEN_BYTES = 32;
+
+const int MAX_RECORDS = 128;
+
+const int DEFAULT_DAYS = 90;
+
+const int NEVER_EXPIRE = 0;
+
+const int DAY_MILLIS = 86400000;
 
 const int CLIPBOARD_INTERVAL = 333;
 

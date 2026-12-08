@@ -128,6 +128,7 @@ fn wire_session_add_sync_impl(
     password: impl Wire2Api<String> + UnwindSafe,
     is_shared_password: impl Wire2Api<bool> + UnwindSafe,
     conn_token: impl Wire2Api<Option<String>> + UnwindSafe,
+    login_method: impl Wire2Api<String> + UnwindSafe,
 ) -> support::WireSyncReturn {
     FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync(
         WrapInfo {
@@ -148,6 +149,7 @@ fn wire_session_add_sync_impl(
             let api_password = password.wire2api();
             let api_is_shared_password = is_shared_password.wire2api();
             let api_conn_token = conn_token.wire2api();
+            let api_login_method = login_method.wire2api();
             Ok(session_add_sync(
                 api_session_id,
                 api_id,
@@ -161,6 +163,7 @@ fn wire_session_add_sync_impl(
                 api_password,
                 api_is_shared_password,
                 api_conn_token,
+                api_login_method,
             ))
         },
     )
@@ -213,6 +216,24 @@ fn wire_session_start_with_displays_impl(
                     api_displays,
                 )
             }
+        },
+    )
+}
+fn wire_session_get_cursor_shape_impl(
+    port_: MessagePort,
+    session_id: impl Wire2Api<uuid::Uuid> + UnwindSafe,
+    id: impl Wire2Api<String> + UnwindSafe,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap::<_, _, _, Option<CursorShape>>(
+        WrapInfo {
+            debug_name: "session_get_cursor_shape",
+            port: Some(port_),
+            mode: FfiCallMode::Normal,
+        },
+        move || {
+            let api_session_id = session_id.wire2api();
+            let api_id = id.wire2api();
+            move |task_callback| Ok(session_get_cursor_shape(api_session_id, api_id))
         },
     )
 }
@@ -2115,7 +2136,7 @@ fn wire_main_set_option_impl(
         move || {
             let api_key = key.wire2api();
             let api_value = value.wire2api();
-            move |task_callback| Ok(main_set_option(api_key, api_value))
+            move |task_callback| main_set_option(api_key, api_value)
         },
     )
 }
@@ -2148,7 +2169,7 @@ fn wire_main_set_options_impl(port_: MessagePort, json: impl Wire2Api<String> + 
         },
         move || {
             let api_json = json.wire2api();
-            move |task_callback| Ok(main_set_options(api_json))
+            move |task_callback| main_set_options(api_json)
         },
     )
 }
@@ -4152,6 +4173,26 @@ fn wire_main_init_input_source_impl() -> support::WireSyncReturn {
         move || Ok(main_init_input_source()),
     )
 }
+fn wire_main_reload_keyboard_shortcuts_impl() -> support::WireSyncReturn {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync(
+        WrapInfo {
+            debug_name: "main_reload_keyboard_shortcuts",
+            port: None,
+            mode: FfiCallMode::Sync,
+        },
+        move || Ok(main_reload_keyboard_shortcuts()),
+    )
+}
+fn wire_main_get_default_keyboard_shortcuts_impl() -> support::WireSyncReturn {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync(
+        WrapInfo {
+            debug_name: "main_get_default_keyboard_shortcuts",
+            port: None,
+            mode: FfiCallMode::Sync,
+        },
+        move || Ok(main_get_default_keyboard_shortcuts()),
+    )
+}
 fn wire_main_is_installed_lower_version_impl() -> support::WireSyncReturn {
     FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync(
         WrapInfo {
@@ -4618,16 +4659,6 @@ fn wire_is_support_multi_ui_session_impl(
         },
     )
 }
-fn wire_is_selinux_enforcing_impl() -> support::WireSyncReturn {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync(
-        WrapInfo {
-            debug_name: "is_selinux_enforcing",
-            port: None,
-            mode: FfiCallMode::Sync,
-        },
-        move || Ok(is_selinux_enforcing()),
-    )
-}
 fn wire_main_default_privacy_mode_impl_impl() -> support::WireSyncReturn {
     FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync(
         WrapInfo {
@@ -4761,7 +4792,7 @@ fn wire_main_get_trusted_devices_impl(port_: MessagePort) {
             port: Some(port_),
             mode: FfiCallMode::Normal,
         },
-        move || move |task_callback| Ok(main_get_trusted_devices()),
+        move || move |task_callback| main_get_trusted_devices(),
     )
 }
 fn wire_main_remove_trusted_devices_impl(
@@ -4776,7 +4807,23 @@ fn wire_main_remove_trusted_devices_impl(
         },
         move || {
             let api_json = json.wire2api();
-            move |task_callback| Ok(main_remove_trusted_devices(api_json))
+            move |task_callback| main_remove_trusted_devices(api_json)
+        },
+    )
+}
+fn wire_main_renew_trusted_devices_impl(
+    port_: MessagePort,
+    json: impl Wire2Api<String> + UnwindSafe,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap::<_, _, _, ()>(
+        WrapInfo {
+            debug_name: "main_renew_trusted_devices",
+            port: Some(port_),
+            mode: FfiCallMode::Normal,
+        },
+        move || {
+            let api_json = json.wire2api();
+            move |task_callback| main_renew_trusted_devices(api_json)
         },
     )
 }
@@ -4787,7 +4834,7 @@ fn wire_main_clear_trusted_devices_impl(port_: MessagePort) {
             port: Some(port_),
             mode: FfiCallMode::Normal,
         },
-        move || move |task_callback| Ok(main_clear_trusted_devices()),
+        move || move |task_callback| main_clear_trusted_devices(),
     )
 }
 fn wire_main_max_encrypt_len_impl() -> support::WireSyncReturn {
@@ -5005,6 +5052,25 @@ impl Wire2Api<usize> for usize {
 }
 // Section: impl IntoDart
 
+impl support::IntoDart for CursorShape {
+    fn into_dart(self) -> support::DartAbi {
+        vec![
+            self.hotx.into_into_dart().into_dart(),
+            self.hoty.into_into_dart().into_dart(),
+            self.width.into_into_dart().into_dart(),
+            self.height.into_into_dart().into_dart(),
+            self.colors.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl support::IntoDartExceptPrimitive for CursorShape {}
+impl rust2dart::IntoIntoDart<CursorShape> for CursorShape {
+    fn into_into_dart(self) -> Self {
+        self
+    }
+}
+
 impl support::IntoDart for EventToUI {
     fn into_dart(self) -> support::DartAbi {
         match self {
@@ -5014,6 +5080,22 @@ impl support::IntoDart for EventToUI {
                 2.into_dart(),
                 field0.into_into_dart().into_dart(),
                 field1.into_into_dart().into_dart(),
+            ],
+            Self::Cursor {
+                id,
+                hotx,
+                hoty,
+                width,
+                height,
+                colors,
+            } => vec![
+                3.into_dart(),
+                id.into_into_dart().into_dart(),
+                hotx.into_into_dart().into_dart(),
+                hoty.into_into_dart().into_dart(),
+                width.into_into_dart().into_dart(),
+                height.into_into_dart().into_dart(),
+                colors.into_into_dart().into_dart(),
             ],
         }
         .into_dart()

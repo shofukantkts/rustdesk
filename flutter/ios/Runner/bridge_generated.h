@@ -7,6 +7,16 @@ typedef struct _Dart_Handle* Dart_Handle;
 
 #define AUDIO_BUFFER_MS 3000
 
+#define TOKEN_BYTES 32
+
+#define MAX_RECORDS 128
+
+#define DEFAULT_DAYS 90
+
+#define NEVER_EXPIRE 0
+
+#define DAY_MILLIS (((24 * 60) * 60) * 1000)
+
 #define CLIPBOARD_INTERVAL 333
 
 /**
@@ -124,7 +134,8 @@ WireSyncReturn wire_session_add_sync(struct wire_uint_8_list *session_id,
                                      bool force_relay,
                                      struct wire_uint_8_list *password,
                                      bool is_shared_password,
-                                     struct wire_uint_8_list *conn_token);
+                                     struct wire_uint_8_list *conn_token,
+                                     struct wire_uint_8_list *login_method);
 
 void wire_session_start(int64_t port_,
                         struct wire_uint_8_list *session_id,
@@ -134,6 +145,10 @@ void wire_session_start_with_displays(int64_t port_,
                                       struct wire_uint_8_list *session_id,
                                       struct wire_uint_8_list *id,
                                       struct wire_int_32_list *displays);
+
+void wire_session_get_cursor_shape(int64_t port_,
+                                   struct wire_uint_8_list *session_id,
+                                   struct wire_uint_8_list *id);
 
 void wire_session_get_remember(int64_t port_, struct wire_uint_8_list *session_id);
 
@@ -854,6 +869,10 @@ WireSyncReturn wire_main_is_installed(void);
 
 WireSyncReturn wire_main_init_input_source(void);
 
+WireSyncReturn wire_main_reload_keyboard_shortcuts(void);
+
+WireSyncReturn wire_main_get_default_keyboard_shortcuts(void);
+
 WireSyncReturn wire_main_is_installed_lower_version(void);
 
 WireSyncReturn wire_main_is_installed_daemon(bool prompt);
@@ -938,8 +957,6 @@ void wire_send_url_scheme(int64_t port_, struct wire_uint_8_list *_url);
 
 WireSyncReturn wire_is_support_multi_ui_session(struct wire_uint_8_list *version);
 
-WireSyncReturn wire_is_selinux_enforcing(void);
-
 WireSyncReturn wire_main_default_privacy_mode_impl(void);
 
 WireSyncReturn wire_main_supported_privacy_mode_impls(void);
@@ -965,6 +982,8 @@ void wire_main_check_hwcodec(int64_t port_);
 void wire_main_get_trusted_devices(int64_t port_);
 
 void wire_main_remove_trusted_devices(int64_t port_, struct wire_uint_8_list *json);
+
+void wire_main_renew_trusted_devices(int64_t port_, struct wire_uint_8_list *json);
 
 void wire_main_clear_trusted_devices(int64_t port_);
 
@@ -1011,6 +1030,8 @@ void free_WireSyncReturn(WireSyncReturn ptr);
 /**
  * FFI for rustdesk core's main entry.
  * Return true if the app should continue running with UI(possibly Flutter), false if the app should exit.
+ * On macOS, command-only paths exit here because the Swift caller ignores
+ * the return value; update failures must therefore use a non-zero exit status.
  */
 bool rustdesk_core_main(void);
 
@@ -1051,6 +1072,7 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_session_add_sync);
     dummy_var ^= ((int64_t) (void*) wire_session_start);
     dummy_var ^= ((int64_t) (void*) wire_session_start_with_displays);
+    dummy_var ^= ((int64_t) (void*) wire_session_get_cursor_shape);
     dummy_var ^= ((int64_t) (void*) wire_session_get_remember);
     dummy_var ^= ((int64_t) (void*) wire_session_get_toggle_option);
     dummy_var ^= ((int64_t) (void*) wire_session_get_toggle_option_sync);
@@ -1291,6 +1313,8 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_option_synced);
     dummy_var ^= ((int64_t) (void*) wire_main_is_installed);
     dummy_var ^= ((int64_t) (void*) wire_main_init_input_source);
+    dummy_var ^= ((int64_t) (void*) wire_main_reload_keyboard_shortcuts);
+    dummy_var ^= ((int64_t) (void*) wire_main_get_default_keyboard_shortcuts);
     dummy_var ^= ((int64_t) (void*) wire_main_is_installed_lower_version);
     dummy_var ^= ((int64_t) (void*) wire_main_is_installed_daemon);
     dummy_var ^= ((int64_t) (void*) wire_main_is_process_trusted);
@@ -1332,7 +1356,6 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_is_preset_password_mobile_only);
     dummy_var ^= ((int64_t) (void*) wire_send_url_scheme);
     dummy_var ^= ((int64_t) (void*) wire_is_support_multi_ui_session);
-    dummy_var ^= ((int64_t) (void*) wire_is_selinux_enforcing);
     dummy_var ^= ((int64_t) (void*) wire_main_default_privacy_mode_impl);
     dummy_var ^= ((int64_t) (void*) wire_main_supported_privacy_mode_impls);
     dummy_var ^= ((int64_t) (void*) wire_main_supported_input_source);
@@ -1346,6 +1369,7 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_main_check_hwcodec);
     dummy_var ^= ((int64_t) (void*) wire_main_get_trusted_devices);
     dummy_var ^= ((int64_t) (void*) wire_main_remove_trusted_devices);
+    dummy_var ^= ((int64_t) (void*) wire_main_renew_trusted_devices);
     dummy_var ^= ((int64_t) (void*) wire_main_clear_trusted_devices);
     dummy_var ^= ((int64_t) (void*) wire_main_max_encrypt_len);
     dummy_var ^= ((int64_t) (void*) wire_session_request_new_display_init_msgs);

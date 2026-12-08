@@ -8,7 +8,7 @@ on:
 
 env:
   # keep in sync with Cargo.toml version
-  VERSION: "1.5.0"
+  VERSION: "1.5.4"
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
 
 jobs:

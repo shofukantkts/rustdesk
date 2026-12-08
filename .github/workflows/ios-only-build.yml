@@ -12,7 +12,7 @@ env:
   FLUTTER_VERSION: "3.24.5"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
-  VERSION: "1.5.1"
+  VERSION: "1.5.4"
 
 jobs:
   generate-bridge:
@@ -105,7 +105,8 @@ jobs:
         shell: bash
         run: |
           pushd flutter
-          flutter build ios --release --no-codesign
+          flutter pub get --enforce-lockfile
+          flutter build ios --release --no-codesign --no-pub
           mkdir -p build/ios/ipa/Payload
           cp -r build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
           cd build/ios/ipa && zip -qry Runner.ipa Payload
@@ -117,3 +118,4 @@ jobs:
         with:
           name: rustdesk-ios-${{ env.VERSION }}.ipa
           path: flutter/build/ios/ipa/*.ipa
+          if-no-files-found: error
