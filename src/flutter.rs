@@ -278,6 +278,8 @@ struct RgbaData {
     // We must check the `rgba_valid` before reading [rgba].
     data: Vec<u8>,
     valid: bool,
+    queued_at: Option<std::time::Instant>,
+    handoff_timing: crate::video_timing::Stage,
 }
 
 pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
@@ -1118,6 +1120,10 @@ impl InvokeUiSession for FlutterHandler {
     fn next_rgba(&self, _display: usize) {
         if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&_display) {
             rgba_data.valid = false;
+            let queued_at = rgba_data.queued_at.take();
+            rgba_data
+                .handoff_timing
+                .finish("flutter_rgba_handoff", _display, queued_at);
         }
     }
 
@@ -1217,12 +1223,14 @@ impl FlutterHandler {
             } else {
                 rgba_data.valid = true;
             }
+            rgba_data.queued_at = crate::video_timing::begin();
             // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
             std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
         } else {
             let mut rgba_data = RgbaData::default();
             std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
             rgba_data.valid = true;
+            rgba_data.queued_at = crate::video_timing::begin();
             rgba_write_lock.insert(display, rgba_data);
         }
         drop(rgba_write_lock);
@@ -1255,6 +1263,7 @@ impl FlutterHandler {
         if !is_sent {
             if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&display) {
                 rgba_data.valid = false;
+                rgba_data.queued_at = None;
             }
         }
     }

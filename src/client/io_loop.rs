@@ -1717,6 +1717,7 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
+                    let received = crate::video_timing::begin();
                     if !self.first_frame {
                         self.first_frame = true;
                         log::info!("Received first video frame");
@@ -1734,7 +1735,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
                     };
-                    if Self::contains_key_frame(&vf) {
+                    let key_frame = Self::contains_key_frame(&vf);
+                    let vf = client::QueuedVideoFrame {
+                        frame: vf,
+                        received,
+                    };
+                    if key_frame {
                         thread
                             .video_sender
                             .send(MediaData::VideoFrame(Box::new(vf)))
@@ -3165,7 +3171,7 @@ struct FpsControl {
 }
 
 struct VideoThread {
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<RwLock<ArrayQueue<client::QueuedVideoFrame>>>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<RwLock<usize>>,

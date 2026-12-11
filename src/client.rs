@@ -4023,11 +4023,16 @@ impl LoginConfigHandler {
 /// Media data.
 pub enum MediaData {
     VideoQueue,
-    VideoFrame(Box<VideoFrame>),
+    VideoFrame(Box<QueuedVideoFrame>),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
     RecordScreen(bool),
+}
+
+pub struct QueuedVideoFrame {
+    frame: VideoFrame,
+    received: Option<std::time::Instant>,
 }
 
 pub type MediaSender = mpsc::Sender<MediaData>;
@@ -4041,7 +4046,7 @@ pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<RwLock<ArrayQueue<QueuedVideoFrame>>>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
@@ -4062,6 +4067,7 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        let mut queue_timing = crate::video_timing::Stage::default();
         let mut decode_timing = crate::video_timing::Stage::default();
         let mut callback_timing = crate::video_timing::Stage::default();
         loop {
@@ -4088,7 +4094,12 @@ pub fn start_video_thread<F, T>(
                                 continue;
                             }
                         };
+                        let QueuedVideoFrame {
+                            frame: vf,
+                            received,
+                        } = vf;
                         let display = vf.display as usize;
+                        queue_timing.finish("receive_to_decode_dequeue", display, received);
                         let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
                         if video_handler.is_none() {
@@ -4106,7 +4117,8 @@ pub fn start_video_thread<F, T>(
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
                             let decode_started = crate::video_timing::begin();
-                            let decoded = handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma);
+                            let decoded =
+                                handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma);
                             decode_timing.finish("decode_call", display, decode_started);
                             match decoded {
                                 Ok(true) => {

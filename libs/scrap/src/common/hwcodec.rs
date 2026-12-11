@@ -760,6 +760,12 @@ pub fn start_check_process() {
                             log::error!("Check hwcodec config, error attempting to wait: {e}")
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    if !HwCodecConfig::already_set() {
+                        log::warn!("Hardware codec probe exited without a report");
+                    }
+                } else {
+                    log::warn!("Could not start hardware codec probe");
                 }
             }
         };

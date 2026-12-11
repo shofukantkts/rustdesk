@@ -1107,6 +1107,24 @@ fn setup_encoder(
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
     let use_i444 = Encoder::use_i444(&encoder_cfg);
     let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    if crate::video_timing::enabled() {
+        let probe = if !scrap::codec::enable_hwcodec_option() {
+            "disabled"
+        } else if !scrap::hwcodec::HwCodecConfig::already_set() {
+            "no report received"
+        } else if HwRamEncoder::try_get(CodecFormat::H264).is_none() {
+            "H.264 unavailable in current report"
+        } else {
+            "H.264 available"
+        };
+        hbb_common::throttled_log!(
+            Duration::from_secs(2),
+            info,
+            "video_encoder display={display_idx} codec={codec_format:?} hardware={} probe={probe}",
+            encoder.is_hardware()
+        );
+    }
     Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
 }
 

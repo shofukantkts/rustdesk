@@ -12,7 +12,7 @@ pub(crate) fn begin() -> Option<Instant> {
     enabled().then(Instant::now)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Stage {
     started: Option<Instant>,
     samples: u32,
