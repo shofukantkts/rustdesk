@@ -39,7 +39,7 @@ jobs:
             libclang-dev libdbus-1-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libgtk-3-dev libpulse-dev libssl-dev libunwind-dev libva-dev libvdpau-dev \
             libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libxfixes-dev \
-            libxkbcommon-dev nasm ninja-build pkg-config
+            libxkbcommon-dev nasm ninja-build pkg-config xauth xvfb
 
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
@@ -59,4 +59,4 @@ jobs:
           key: linux-video-latency
 
       - name: Test Linux RustDesk with Flutter, hardware codecs, and DRM
-        run: cargo test --locked --lib -j 3 --features flutter,hwcodec,drm,drm-wake,unix-file-copy-paste -- --test-threads=1
+        run: xvfb-run -a cargo test --locked --lib -j 3 --features flutter,hwcodec,drm,drm-wake,unix-file-copy-paste -- --test-threads=1
