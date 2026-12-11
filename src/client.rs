@@ -4062,6 +4062,8 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        let mut decode_timing = crate::video_timing::Stage::default();
+        let mut callback_timing = crate::video_timing::Stage::default();
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
@@ -4103,13 +4105,22 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            let decode_started = crate::video_timing::begin();
+                            let decoded = handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma);
+                            decode_timing.finish("decode_call", display, decode_started);
+                            match decoded {
                                 Ok(true) => {
+                                    let callback_started = crate::video_timing::begin();
                                     video_callback(
                                         display,
                                         &mut handler.rgb,
                                         handler.texture.texture,
                                         pixelbuffer,
+                                    );
+                                    callback_timing.finish(
+                                        "render_callback",
+                                        display,
+                                        callback_started,
                                     );
 
                                     // chroma

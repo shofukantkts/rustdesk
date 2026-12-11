@@ -725,6 +725,9 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut would_block_count = 0u32;
     let mut yuv = Vec::new();
     let mut mid_data = Vec::new();
+    let mut capture_timing = crate::video_timing::Stage::default();
+    let mut conversion_timing = crate::video_timing::Stage::default();
+    let mut encode_timing = crate::video_timing::Stage::default();
     let mut repeat_encode_counter = 0;
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
@@ -815,7 +818,10 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
-        let res = match c.frame(spf) {
+        let capture_started = crate::video_timing::begin();
+        let captured = c.frame(spf);
+        capture_timing.finish("capture_call", display_idx, capture_started);
+        let res = match captured {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
@@ -866,7 +872,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
 
+                    let conversion_started = crate::video_timing::begin();
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    conversion_timing.finish(
+                        "capture_to_encoder_input",
+                        display_idx,
+                        conversion_started,
+                    );
                     static_refresh.on_frame(&frame);
                     let result = handle_one_frame(
                         display_idx,
@@ -880,6 +892,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         &mut encoder_warmed_up,
                         capture_width,
                         capture_height,
+                        &mut encode_timing,
                     )?;
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
@@ -946,6 +959,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
+                            &mut encode_timing,
                         )?
                         .send_conn_ids;
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
@@ -1286,6 +1300,7 @@ fn handle_one_frame(
     encoder_warmed_up: &mut bool,
     width: usize,
     height: usize,
+    encode_timing: &mut crate::video_timing::Stage,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
@@ -1300,7 +1315,10 @@ fn handle_one_frame(
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
-    match encoder.encode_to_message(frame, ms) {
+    let encode_started = crate::video_timing::begin();
+    let encoded = encoder.encode_to_message(frame, ms);
+    encode_timing.finish("encode_call", display, encode_started);
+    match encoded {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;

@@ -748,6 +748,8 @@ impl Connection<'_> {
             crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
         let mut last_recv_time = Instant::now();
         let started = Instant::now();
+        let mut video_send_queue_timing = crate::video_timing::Stage::default();
+        let mut video_write_timing = crate::video_timing::Stage::default();
 
         // The connection type is not known until the login request arrives;
         // `on_message` picks the type-specific timeout then.
@@ -1135,12 +1137,19 @@ impl Connection<'_> {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
+                    let video_frame = matches!(&value.union, Some(message::Union::VideoFrame(_)));
+                    if video_frame && crate::video_timing::enabled() {
+                        video_send_queue_timing.record("send_queue", id as usize, instant.elapsed());
+                    }
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                    let write_started = video_frame.then(crate::video_timing::begin).flatten();
+                    let sent = conn.stream.send(&value as &Message).await;
+                    video_write_timing.finish("stream_write", id as usize, write_started);
+                    if let Err(err) = sent {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
