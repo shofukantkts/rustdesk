@@ -1286,7 +1286,18 @@ async fn handle(data: Data, stream: &mut Connection) {
                 }
                 Some(v) => {
                     // --server and portable
-                    scrap::hwcodec::HwCodecConfig::set(v);
+                    match scrap::hwcodec::HwCodecConfig::set(&v) {
+                        Ok(()) => {
+                            #[cfg(target_os = "linux")]
+                            // A viewer can finish negotiating while the probe is still running.
+                            scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Check);
+                        }
+                        Err(err) => hbb_common::throttled_log!(
+                            std::time::Duration::from_secs(10),
+                            warn,
+                            "Rejected hardware codec report: {err}"
+                        ),
+                    }
                 }
             }
         }
@@ -2321,8 +2332,7 @@ pub async fn get_hwcodec_config_from_server() -> ResultType<()> {
     if let Some(Data::HwCodecConfig(v)) = c.next_timeout(50).await? {
         match v {
             Some(v) => {
-                scrap::hwcodec::HwCodecConfig::set(v);
-                return Ok(());
+                return scrap::hwcodec::HwCodecConfig::set(&v);
             }
             None => {
                 bail!("hwcodec config is none");
@@ -2589,6 +2599,12 @@ mod test {
             .await
             .unwrap();
         probe.await.unwrap().unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    #[test]
+    fn invalid_hardware_codec_report_is_rejected() {
+        assert!(scrap::hwcodec::HwCodecConfig::set("{").is_err());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

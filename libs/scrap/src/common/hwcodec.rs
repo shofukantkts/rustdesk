@@ -521,9 +521,13 @@ struct HwCodecConfig2 {
 // sciter and unilink: get from ipc server
 impl HwCodecConfig {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    pub fn set(config: String) {
-        let config = serde_json::from_str(&config).unwrap_or_default();
-        log::info!("set hwcodec config");
+    pub fn set(config: &str) -> ResultType<()> {
+        let config: Self = serde_json::from_str(config).context("Invalid hardware codec report")?;
+        log::info!(
+            "Accepted hardware codec probe report: {} RAM encoder(s), {} RAM decoder(s)",
+            config.ram_encode.len(),
+            config.ram_decode.len()
+        );
         log::debug!("{config:?}");
         #[cfg(any(windows, target_os = "macos"))]
         hbb_common::config::common_store(
@@ -534,6 +538,7 @@ impl HwCodecConfig {
         );
         *CONFIG.lock().unwrap() = Some(config);
         *CONFIG_SET_BY_IPC.lock().unwrap() = true;
+        Ok(())
     }
 
     pub fn get() -> HwCodecConfig {
