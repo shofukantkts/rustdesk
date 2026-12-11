@@ -3,9 +3,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const ENV_KEY: &str = "RUSTDESK_VIDEO_TIMING";
+
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("RUSTDESK_VIDEO_TIMING").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| std::env::var(ENV_KEY).as_deref() == Ok("1"))
 }
 
 pub(crate) fn begin() -> Option<Instant> {

@@ -1130,6 +1130,9 @@ fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
             }
 
             append_audio_latency_envs(&mut envs, |key| std::env::var(key).ok());
+            if crate::video_timing::enabled() {
+                envs.push((crate::video_timing::ENV_KEY, "1".to_owned()));
+            }
             #[cfg(feature = "drm")]
             if desktop.is_login_wayland() && drm_capture_enabled() {
                 envs.push((ENV_DRM_CAPTURE, "Y".to_owned()));
