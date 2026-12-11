@@ -727,7 +727,6 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut mid_data = Vec::new();
     let mut capture_timing = crate::video_timing::Stage::default();
     let mut conversion_timing = crate::video_timing::Stage::default();
-    let mut encode_timing = crate::video_timing::Stage::default();
     let mut repeat_encode_counter = 0;
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
@@ -892,7 +891,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                         &mut encoder_warmed_up,
                         capture_width,
                         capture_height,
-                        &mut encode_timing,
                     )?;
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
@@ -959,7 +957,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
-                            &mut encode_timing,
                         )?
                         .send_conn_ids;
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
@@ -1318,7 +1315,6 @@ fn handle_one_frame(
     encoder_warmed_up: &mut bool,
     width: usize,
     height: usize,
-    encode_timing: &mut crate::video_timing::Stage,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
@@ -1335,7 +1331,14 @@ fn handle_one_frame(
     *first_frame = false;
     let encode_started = crate::video_timing::begin();
     let encoded = encoder.encode_to_message(frame, ms);
-    encode_timing.finish("encode_call", display, encode_started);
+    if let Some(started) = encode_started {
+        thread_local! {
+            static ENCODE_TIMING: std::cell::RefCell<crate::video_timing::Stage> = Default::default();
+        }
+        ENCODE_TIMING.with(|timing| {
+            timing.borrow_mut().record("encode_call", display, started.elapsed());
+        });
+    }
     match encoded {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
