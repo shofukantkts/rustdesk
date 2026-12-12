@@ -69,7 +69,11 @@ jobs:
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
-        run: brew install llvm pkg-config gnu-sed
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          command -v pkg-config >/dev/null || brew install pkgconf
+          brew install gnu-sed
 
       - name: Install NASM 2 on macOS
         if: runner.os == 'macOS'
@@ -163,7 +167,7 @@ jobs:
           python3 build.py "${args[@]}"
           app=flutter/build/macos/Build/Products/Release/RustDesk.app
           bash .github/scripts/sign-macos-app.sh "$app" - flutter/macos/Runner/Release.entitlements
-          lipo -verify_arch "$MAC_ARCH" "$app/Contents/MacOS/RustDesk"
+          lipo "$app/Contents/MacOS/RustDesk" -verify_arch "$MAC_ARCH"
           mkdir "$RUNNER_TEMP/rustdesk-image"
           ditto "$app" "$RUNNER_TEMP/rustdesk-image/RustDesk.app"
           hdiutil create -format UDZO -volname RustDesk -srcfolder "$RUNNER_TEMP/rustdesk-image" \
