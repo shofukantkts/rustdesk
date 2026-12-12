@@ -27,7 +27,8 @@ jobs:
     name: ${{ matrix.platform }} ${{ matrix.arch }}
     needs: bridge
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 65
+    # The Intel runner reached Xcode linking just before the 65-minute limit.
+    timeout-minutes: ${{ matrix.triplet == 'x64-osx' && 100 || 65 }}
     strategy:
       fail-fast: false
       matrix:
