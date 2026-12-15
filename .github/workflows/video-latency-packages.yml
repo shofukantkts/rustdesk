@@ -148,13 +148,16 @@ jobs:
           # Only the shared Rust library is consumed by the Linux Flutter bundle.
           sed -i 's/crate-type = \["cdylib", "staticlib", "rlib"\]/crate-type = ["cdylib"]/' Cargo.toml
           python3 build.py --flutter --hwcodec --unix-file-copy-paste
-          deb=rustdesk-1.5.4.deb
+          shopt -s nullglob
+          debs=(rustdesk-*.deb)
+          test "${#debs[@]}" -eq 1
+          deb="${debs[0]}"
           test "$(dpkg-deb -f "$deb" Architecture)" = amd64
           dpkg-deb -x "$deb" "$RUNNER_TEMP/rustdesk-package"
           test -e "$RUNNER_TEMP/rustdesk-package/usr/lib/rustdesk/libdrmtap.so.0"
           grep -aqF /usr/lib/rustdesk/libdrmtap.so.0 \
             "$RUNNER_TEMP/rustdesk-package/usr/share/rustdesk/lib/librustdesk.so"
-          mv "$deb" rustdesk-1.5.4-video-latency-linux-amd64.deb
+          mv "$deb" "${deb%.deb}-video-latency-linux-amd64.deb"
 
       - name: Build and verify macOS image
         if: runner.os == 'macOS'
@@ -180,7 +183,7 @@ jobs:
         with:
           name: rustdesk-video-latency-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
           path: |
-            rustdesk-1.5.4-video-latency-*.deb
+            rustdesk-*-video-latency-*.deb
             rustdesk-1.5.4-video-latency-*.dmg
           if-no-files-found: error
           retention-days: 14
