@@ -1577,7 +1577,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
         let custom_fps = custom_fps.lock().unwrap().clone();
         let mut custom_fps = custom_fps.unwrap_or(30);
-        if custom_fps < 5 || custom_fps > 120 {
+        if custom_fps < 5 || custom_fps > 60 {
             custom_fps = 30;
         }
         let inactive_threshold = 15;
@@ -3270,7 +3270,7 @@ mod tests {
             },
         );
 
-        for (manual_fps, expected) in [(None, 20), (Some(90), 90), (None, 20)] {
+        for (manual_fps, expected) in [(None, 20), (Some(60), 60), (None, 20)] {
             if let Some(fps) = manual_fps {
                 let lc = &remote.handler.lc;
                 let msg = lc.write().unwrap().set_custom_fps(fps, false);

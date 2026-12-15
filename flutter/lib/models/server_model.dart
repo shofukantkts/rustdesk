@@ -35,9 +35,9 @@ class ServerModel with ChangeNotifier {
   bool _showElevation = false;
   bool hideCm = false;
   // When hide_cm is on, the CM window still floats up for connections
-  // authenticated with the temporary (random) password.
-  bool hasTemporaryPasswordClient() =>
-      _clients.any((c) => c.authType == 2); // 2 = temporary password
+  // awaiting approval or authenticated with the temporary (random) password.
+  bool hasTemporaryPasswordClient() => _clients
+      .any((c) => !c.authorized || c.authType == 1 || c.authType == 2);
   int _connectStatus = 0; // Rendezvous Server status
   String _verificationMethod = "";
   String _temporaryPasswordLength = "";

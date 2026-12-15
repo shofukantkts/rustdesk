@@ -1,6 +1,9 @@
 {
   "default-settings": {
     "direct-server": "Y",
+    "approve-mode": "password",
+    "verification-method": "use-permanent-password",
+    "allow-hide-cm": "Y",
     "custom-rendezvous-server": "",
     "relay-server": "",
     "api-server": "",

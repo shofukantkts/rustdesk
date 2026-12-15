@@ -23,7 +23,7 @@ fn ordinary_congestion_waits_between_bounded_cuts() {
 
 #[test]
 fn automatic_floor_preserves_lower_custom_limits() {
-    for limit in [1, 3, 5, 30, 60, 120] {
+    for limit in [1, 3, 5, 30, 60] {
         for abr in [false, true] {
             for timeout in [false, true] {
                 let mut qos = super::smoke::session(limit, Quality::Balanced);

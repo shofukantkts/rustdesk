@@ -3426,6 +3426,8 @@ impl LoginConfigHandler {
                 let mut custom_fps = custom_fps.parse().unwrap_or(30);
                 if !allow_more && custom_fps > 30 {
                     custom_fps = 30;
+                } else if custom_fps > 60 {
+                    custom_fps = 60;
                 }
                 msg.custom_fps = custom_fps;
                 *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
@@ -3619,6 +3621,7 @@ impl LoginConfigHandler {
     /// * `fps` - The given fps.
     /// * `save_config` - Save the config.
     pub fn set_custom_fps(&mut self, fps: i32, save_config: bool) -> Message {
+        let fps = fps.clamp(5, 60);
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
             custom_fps: fps,
