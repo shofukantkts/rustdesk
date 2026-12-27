@@ -8,6 +8,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
+import 'package:flutter_hbb/mobile/widgets/ios_uu_overlays.dart';
 import 'package:flutter_hbb/mobile/widgets/remote_keyboard_panel.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_keyboard_visibility/flutter_keyboard_visibility.dart';
@@ -77,6 +78,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   var _showEdit = false; // use soft keyboard
   bool _showKeyboardPanel = false;
   RemoteKeyboardTab _keyboardTab = RemoteKeyboardTab.inputMethod;
+  bool _iosQuickBarCollapsed = false;
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
@@ -85,6 +87,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   SessionID get sessionId => gFFI.sessionId;
   // The controlled peer's platform does not limit this local iOS panel.
   bool get _supportsRemoteKeyboardPanel => isIOS;
+  bool get _useIosUuOverlay => isIOS;
 
   final TextEditingController _textController =
       TextEditingController(text: initText);
@@ -502,9 +505,115 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       );
     }
     if (_showGestureHelp) return getGestureHelp();
+    if (_useIosUuOverlay) return Offstage();
     return _showBar && gFFI.ffiModel.pi.displays.isNotEmpty
         ? getBottomAppBar()
         : Offstage();
+  }
+
+  void _showIosQuickActions() {
+    final ffiModel = gFFI.ffiModel;
+    final isTouch = ffiModel.touchMode;
+    final qm = gFFI.qualityMonitorModel;
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF1E1E1E),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(height: 8),
+              Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.white24,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.tv, color: Colors.white),
+                title: Text(translate('Display'),
+                    style: const TextStyle(color: Colors.white)),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  setState(() => _showEdit = false);
+                  showOptions(context, widget.id, gFFI.dialogManager);
+                },
+              ),
+              if (!ffiModel.viewOnly &&
+                  ffiModel.keyboard &&
+                  !ffiModel.isPeerAndroid)
+                ListTile(
+                  leading: Icon(
+                    isTouch ? Icons.touch_app : Icons.mouse,
+                    color: Colors.white,
+                  ),
+                  title: Text(
+                    translate(isTouch ? 'Touch mode' : 'Mouse mode'),
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    setState(() => _showGestureHelp = !_showGestureHelp);
+                  },
+                ),
+              ListTile(
+                leading: Icon(
+                  qm.show ? Icons.speed : Icons.speed_outlined,
+                  color: Colors.white,
+                ),
+                title: Text(
+                  translate('Show quality monitor'),
+                  style: const TextStyle(color: Colors.white),
+                ),
+                trailing: Switch(
+                  value: qm.show,
+                  onChanged: (_) async {
+                    Navigator.pop(sheetContext);
+                    await bind.sessionToggleOption(
+                        sessionId: sessionId, value: 'show-quality-monitor');
+                    qm.checkShowQualityMonitor(sessionId);
+                  },
+                ),
+                onTap: () async {
+                  Navigator.pop(sheetContext);
+                  await bind.sessionToggleOption(
+                      sessionId: sessionId, value: 'show-quality-monitor');
+                  qm.checkShowQualityMonitor(sessionId);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.more_horiz, color: Colors.white),
+                title: Text(translate('More'),
+                    style: const TextStyle(color: Colors.white)),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  setState(() => _showEdit = false);
+                  showActions(widget.id);
+                },
+              ),
+              const Divider(color: Colors.white12, height: 1),
+              ListTile(
+                leading:
+                    const Icon(Icons.power_settings_new, color: Colors.redAccent),
+                title: Text(translate('Disconnect'),
+                    style: const TextStyle(color: Colors.redAccent)),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  clientClose(sessionId, gFFI);
+                },
+              ),
+              const SizedBox(height: 6),
+            ],
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -512,7 +621,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
     final showActionButton = !_showKeyboardPanel &&
-        (!_showBar || keyboardIsVisible || _showGestureHelp);
+        ((_useIosUuOverlay && _showGestureHelp) ||
+            (!_useIosUuOverlay &&
+                (!_showBar || keyboardIsVisible || _showGestureHelp)));
 
     return WillPopScope(
       onWillPop: () async {
@@ -734,11 +845,54 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         child: Stack(children: () {
           final paints = [
             ImagePaint(ffiModel: gFFI.ffiModel),
-            Positioned(
-              top: 10,
-              right: 10,
-              child: QualityMonitor(gFFI.qualityMonitorModel),
-            ),
+            if (_useIosUuOverlay)
+              Positioned(
+                top: 10,
+                left: 10,
+                child: IosStatusHud(
+                  qualityMonitorModel: gFFI.qualityMonitorModel,
+                  ffiModel: gFFI.ffiModel,
+                ),
+              )
+            else
+              Positioned(
+                top: 10,
+                right: 10,
+                child: QualityMonitor(gFFI.qualityMonitorModel),
+              ),
+            if (_useIosUuOverlay &&
+                gFFI.ffiModel.pi.displays.isNotEmpty &&
+                !_showKeyboardPanel &&
+                !_showGestureHelp)
+              Positioned(
+                right: 8,
+                top: 0,
+                bottom: 0,
+                child: Center(
+                  child: IosQuickBar(
+                    collapsed: _iosQuickBarCollapsed,
+                    showKeyboardButton: !gFFI.ffiModel.viewOnly &&
+                        gFFI.ffiModel.keyboard,
+                    showShortcutButtons: !gFFI.ffiModel.viewOnly &&
+                        gFFI.ffiModel.keyboard &&
+                        !gFFI.ffiModel.isPeerAndroid,
+                    onToggleCollapsed: () {
+                      setState(
+                          () => _iosQuickBarCollapsed = !_iosQuickBarCollapsed);
+                    },
+                    onOpenActions: _showIosQuickActions,
+                    onOpenKeyboard: openKeyboard,
+                    onShowDesktop: () => sendIosShowDesktop(
+                      inputModel,
+                      isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                    ),
+                    onSwitchWindows: () => sendIosSwitchWindows(
+                      inputModel,
+                      isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                    ),
+                  ),
+                ),
+              ),
             KeyHelpTools(
                 keyboardIsVisible: keyboardIsVisible,
                 showGestureHelp: _showGestureHelp,

@@ -793,5 +793,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Switch windows", "切换窗口"),
         ("Lock screen", "锁屏"),
         ("Combined key mode", "组合键模式"),
+        ("Actions", "操作"),
+        ("Keyboard", "键盘"),
     ].iter().cloned().collect();
 }
