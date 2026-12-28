@@ -84,7 +84,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _showKeyboardPanel = false;
   RemoteKeyboardTab _keyboardTab = RemoteKeyboardTab.inputMethod;
   RemoteKeyboardTab _lastKeyboardTab = RemoteKeyboardTab.inputMethod;
-  bool _iosQuickBarCollapsed = false;
+  bool _iosQuickBarCollapsed = true;
+  Timer? _iosQuickBarAutoCollapseTimer;
   bool _iosDirectAsciiInput = true;
   bool _iosShowStatusHud = true;
   bool _iosCellularAutoLimit = true;
@@ -226,6 +227,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _keyboardMeasurement?.cancel();
     _rotationTimer?.cancel();
+    _iosQuickBarAutoCollapseTimer?.cancel();
+    gFFI.ffiModel.cancelIosReconnectLoading();
     if (isIOS) _iosNetworkChannel.setMethodCallHandler(null);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
     // after several awaits (canvas save, image update, the `enable_soft_keyboard`
@@ -1241,6 +1244,30 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       !gFFI.canvasModel.cursorEmbedded &&
       !gFFI.inputModel.relativeMouseMode.value;
 
+  void _startIosQuickBarAutoCollapse() {
+    _iosQuickBarAutoCollapseTimer?.cancel();
+    _iosQuickBarAutoCollapseTimer = Timer(const Duration(seconds: 2), () {
+      if (!mounted || _iosQuickBarCollapsed) return;
+      setState(() => _iosQuickBarCollapsed = true);
+    });
+  }
+
+  void _collapseIosQuickBar() {
+    _iosQuickBarAutoCollapseTimer?.cancel();
+    _iosQuickBarAutoCollapseTimer = null;
+    if (_iosQuickBarCollapsed) return;
+    setState(() => _iosQuickBarCollapsed = true);
+  }
+
+  void _toggleIosQuickBar() {
+    if (_iosQuickBarCollapsed) {
+      setState(() => _iosQuickBarCollapsed = false);
+      _startIosQuickBarAutoCollapse();
+    } else {
+      _collapseIosQuickBar();
+    }
+  }
+
   Widget getBodyForMobile() {
     final keyboardIsVisible = keyboardVisibilityController.isVisible;
     final isPortrait = MediaQuery.orientationOf(context) == Orientation.portrait;
@@ -1299,6 +1326,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 gFFI.ffiModel.pi.displays.isNotEmpty &&
                 !_showKeyboardPanel &&
                 !_showGestureHelp &&
+                !isPortrait &&
+                !_iosQuickBarCollapsed)
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onTap: _collapseIosQuickBar,
+                ),
+              ),
+            if (_useIosUuOverlay &&
+                gFFI.ffiModel.pi.displays.isNotEmpty &&
+                !_showKeyboardPanel &&
+                !_showGestureHelp &&
                 !isPortrait)
               Positioned(
                 right: 8,
@@ -1312,22 +1351,34 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     showShortcutButtons: !gFFI.ffiModel.viewOnly &&
                         gFFI.ffiModel.keyboard &&
                         !gFFI.ffiModel.isPeerAndroid,
-                    onToggleCollapsed: () {
-                      setState(
-                          () => _iosQuickBarCollapsed = !_iosQuickBarCollapsed);
+                    onToggleCollapsed: _toggleIosQuickBar,
+                    onOpenActions: () {
+                      _collapseIosQuickBar();
+                      _showIosQuickActions();
                     },
-                    onOpenActions: _showIosQuickActions,
-                    onOpenKeyboard: openKeyboard,
-                    onShowDesktop: () => sendIosShowDesktop(
-                      inputModel,
-                      isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
-                    ),
-                    onSwitchWindows: () => sendIosOverview(
-                      inputModel,
-                      isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
-                      isLinux: gFFI.ffiModel.isPeerLinux,
-                    ),
-                    onDisconnect: closeConnection,
+                    onOpenKeyboard: () {
+                      _collapseIosQuickBar();
+                      openKeyboard();
+                    },
+                    onShowDesktop: () {
+                      _collapseIosQuickBar();
+                      sendIosShowDesktop(
+                        inputModel,
+                        isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                      );
+                    },
+                    onSwitchWindows: () {
+                      _collapseIosQuickBar();
+                      sendIosOverview(
+                        inputModel,
+                        isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                        isLinux: gFFI.ffiModel.isPeerLinux,
+                      );
+                    },
+                    onDisconnect: () {
+                      _collapseIosQuickBar();
+                      closeConnection();
+                    },
                   ),
                 ),
               ),

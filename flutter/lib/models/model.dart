@@ -127,6 +127,8 @@ class FfiModel with ChangeNotifier {
   bool _androidDocumentPickerActive = false;
   bool _androidDocumentPickerInterruptedConnection = false;
   bool _iosAppBackgrounded = false;
+  Timer? _iosReconnectLoadingTimer;
+  bool _iosReconnectPending = false;
   bool _iosBackgroundInterruptedConnection = false;
   bool _iosConnectHapticSent = false;
   bool _viewOnly = false;
@@ -1091,6 +1093,30 @@ class FfiModel with ChangeNotifier {
     }
   }
 
+  void _scheduleIosReconnectLoading(OverlayDialogManager dialogManager) {
+    if (!isIOS || _pi.isSet.isFalse) {
+      dialogManager.dismissAll();
+      dialogManager.showLoading(translate('Connecting...'),
+          onCancel: closeConnection);
+      return;
+    }
+    if (_iosReconnectPending) return;
+    _iosReconnectPending = true;
+    _iosReconnectLoadingTimer?.cancel();
+    _iosReconnectLoadingTimer = Timer(const Duration(milliseconds: 2200), () {
+      if (!_iosReconnectPending || parent.target?.closed == true) return;
+      dialogManager.dismissAll();
+      dialogManager.showLoading(translate('Connecting...'),
+          onCancel: closeConnection);
+    });
+  }
+
+  void cancelIosReconnectLoading() {
+    _iosReconnectPending = false;
+    _iosReconnectLoadingTimer?.cancel();
+    _iosReconnectLoadingTimer = null;
+  }
+
   /// Show a message box with [type], [title] and [text].
   showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
@@ -1101,9 +1127,7 @@ class FfiModel with ChangeNotifier {
       }
       _timer?.cancel();
       _timer = null;
-      dialogManager.dismissAll();
-      dialogManager.showLoading(translate('Connecting...'),
-          onCancel: closeConnection);
+      _scheduleIosReconnectLoading(dialogManager);
       if (_reconnects <= 1) {
         _reconnects = 2;
         reconnect(dialogManager, sessionId, false);
@@ -1170,13 +1194,20 @@ class FfiModel with ChangeNotifier {
       bool forceRelay) {
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
+    if (isIOS) {
+      parent.target?.canvasModel.saveIosReconnectViewState();
+    }
     _iosConnectHapticSent = false;
     _cancelPendingMonitorRestore();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
-    dialogManager.dismissAll();
-    dialogManager.showLoading(translate('Connecting...'),
-        onCancel: closeConnection);
+    if (isIOS && _pi.isSet.isTrue) {
+      _scheduleIosReconnectLoading(dialogManager);
+    } else {
+      dialogManager.dismissAll();
+      dialogManager.showLoading(translate('Connecting...'),
+          onCancel: closeConnection);
+    }
   }
 
   Future<void> showRelayHintDialog(
@@ -1509,6 +1540,7 @@ class FfiModel with ChangeNotifier {
           _iosConnectHapticSent = true;
           HapticFeedback.lightImpact();
         }
+        cancelIosReconnectLoading();
         _reconnects = 1;
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();
@@ -2332,6 +2364,7 @@ class CanvasModel with ChangeNotifier {
   bool isMobileCanvasChanged = false;
   final Map<Orientation, (double x, double y, double scale)>
       _iosOrientationViewStates = {};
+  (double, double, double, int, int)? _iosSavedReconnectViewState;
 
   final ScrollController _horizontal = ScrollController();
   final ScrollController _vertical = ScrollController();
@@ -2767,6 +2800,37 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
+  void saveIosReconnectViewState() {
+    if (!isIOS) return;
+    final image = parent.target?.imageModel.image;
+    if (image == null || image.width <= 0 || image.height <= 0) return;
+    _iosSavedReconnectViewState = (_x, _y, _scale, image.width, image.height);
+  }
+
+  bool restoreIosReconnectViewState() {
+    if (!isIOS) return false;
+    final saved = _iosSavedReconnectViewState;
+    if (saved == null) return false;
+    _iosSavedReconnectViewState = null;
+    final image = parent.target?.imageModel.image;
+    if (image == null || image.width != saved.$4 || image.height != saved.$5) {
+      return false;
+    }
+    _size = getSize();
+    var nextScale = saved.$3;
+    final fitScale = min(_size.width / image.width, _size.height / image.height);
+    if (nextScale < fitScale) {
+      nextScale = fitScale;
+    }
+    _x = saved.$1;
+    _y = saved.$2;
+    _scale = nextScale;
+    _clampIosCanvasOffset();
+    isMobileCanvasChanged = true;
+    notifyListeners();
+    return true;
+  }
+
   void saveIosOrientationViewState(Orientation orientation) {
     if (!isIOS) return;
     if (_scaleBeforeMobileSoftKeyboard != null ||
@@ -2895,6 +2959,7 @@ class CanvasModel with ChangeNotifier {
     _offsetBeforeMobileSoftKeyboard = null;
     _scaleBeforeMobileSoftKeyboard = null;
     _iosOrientationViewStates.clear();
+    _iosSavedReconnectViewState = null;
   }
 
   updateScrollPercent() {
@@ -4158,9 +4223,14 @@ class FFI {
       ffiModel.waitForFirstImage.value = false;
       ffiModel.cancelPendingRestoreTimer();
       ffiModel.resetRestartReconnectState();
+      ffiModel.cancelIosReconnectLoading();
       dialogManager.dismissAll();
       try {
-        await canvasModel.updateViewStyle();
+        final restored =
+            isIOS && canvasModel.restoreIosReconnectViewState();
+        if (!restored) {
+          await canvasModel.updateViewStyle();
+        }
         await canvasModel.updateScrollStyle();
         await canvasModel.initializeEdgeScrollEdgeThickness();
         for (final cb in imageModel.callbacksOnFirstImage) {
