@@ -2772,6 +2772,11 @@ class CanvasModel with ChangeNotifier {
 
   void saveIosOrientationViewState(Orientation orientation) {
     if (!isIOS) return;
+    if (_scaleBeforeMobileSoftKeyboard != null ||
+        _mobileBottomOverlayHeight > 0 ||
+        MediaQueryData.fromView(ui.window).viewInsets.bottom > 0) {
+      return;
+    }
     _iosOrientationViewStates[orientation] = (_x, _y, _scale);
   }
 
@@ -2779,10 +2784,19 @@ class CanvasModel with ChangeNotifier {
     if (!isIOS) return false;
     final saved = _iosOrientationViewStates[orientation];
     if (saved == null) return false;
+    _size = getSize();
+    final image = parent.target?.imageModel.image;
+    var nextScale = saved.$3;
+    if (image != null && image.width > 0 && image.height > 0) {
+      final fitScale =
+          min(_size.width / image.width, _size.height / image.height);
+      if (nextScale < fitScale) {
+        nextScale = fitScale;
+      }
+    }
     _x = saved.$1;
     _y = saved.$2;
-    _scale = saved.$3;
-    _size = getSize();
+    _scale = nextScale;
     _clampIosCanvasOffset();
     isMobileCanvasChanged = true;
     notifyListeners();
@@ -2921,6 +2935,11 @@ class CanvasModel with ChangeNotifier {
   void restoreMobileOffsetAfterSoftKeyboard() {
     _timerMobileRestoreCanvasOffset?.cancel();
     _timerMobileFocusCanvasCursor?.cancel();
+    if (isIOS && _mobileBottomOverlayHeight > 0) {
+      // Switching keyboard panel tabs (inputMethod <-> computer/shortcuts)
+      // while the panel stays open: keep current zoom/pan stable.
+      return;
+    }
     final targetOffset = _offsetBeforeMobileSoftKeyboard;
     final targetScale = _scaleBeforeMobileSoftKeyboard;
     if (targetOffset == null || targetScale == null) {
@@ -2928,9 +2947,21 @@ class CanvasModel with ChangeNotifier {
     }
     _timerMobileRestoreCanvasOffset = Timer(Duration(milliseconds: 100), () {
       updateSize();
+      var nextScale = targetScale;
+      if (isIOS) {
+        final image = parent.target?.imageModel.image;
+        if (image != null && image.width > 0 && image.height > 0) {
+          final fitScale =
+              min(_size.width / image.width, _size.height / image.height);
+          if (nextScale < fitScale) {
+            nextScale = fitScale;
+          }
+        }
+      }
       _x = targetOffset.dx;
       _y = targetOffset.dy;
-      _scale = targetScale;
+      _scale = nextScale;
+      _clampIosCanvasOffset();
       _offsetBeforeMobileSoftKeyboard = null;
       _scaleBeforeMobileSoftKeyboard = null;
       notifyListeners();
