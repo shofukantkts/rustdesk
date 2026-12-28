@@ -5,7 +5,6 @@ import Network
 @main
 @objc class AppDelegate: FlutterAppDelegate {
   private let pathMonitor = NWPathMonitor()
-  private let pathMonitorQueue = DispatchQueue(label: "rustdesk.ios.network_monitor")
   private var networkChannel: FlutterMethodChannel?
   private var isCellular: Bool = false
   private var networkType: String = ""
@@ -59,15 +58,13 @@ import Network
       if self.isCellular != cellular || self.networkType != currentType {
         self.isCellular = cellular
         self.networkType = currentType
-        DispatchQueue.main.async {
-          self.networkChannel?.invokeMethod(
-            "onNetworkChanged",
-            arguments: ["isCellular": cellular, "networkType": currentType]
-          )
-        }
+        self.networkChannel?.invokeMethod(
+          "onNetworkChanged",
+          arguments: ["isCellular": cellular, "networkType": currentType]
+        )
       }
     }
-    pathMonitor.start(queue: pathMonitorQueue)
+    pathMonitor.start(queue: .main)
   }
 
   public func dummyMethodToEnforceBundling() {

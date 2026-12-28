@@ -44,6 +44,18 @@ void sendIosShowDesktop(InputModel inputModel, {required bool isMac}) {
   }
 }
 
+void sendIosOverview(InputModel inputModel,
+    {required bool isMac, required bool isLinux}) {
+  if (isLinux) {
+    // GNOME overview on Zorin.
+    sendIosQuickChord(inputModel, 'VK_F1', alt: true);
+  } else if (isMac) {
+    sendIosQuickChord(inputModel, 'VK_UP', ctrl: true);
+  } else {
+    sendIosQuickChord(inputModel, 'VK_TAB', command: true);
+  }
+}
+
 void sendIosSwitchWindows(InputModel inputModel, {required bool isMac}) {
   if (isMac) {
     sendIosQuickChord(inputModel, 'VK_TAB', command: true);

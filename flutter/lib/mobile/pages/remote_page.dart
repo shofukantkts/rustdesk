@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -70,6 +71,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
   Timer? _iosKeyboardWorkaroundTimer;
+  Timer? _keyboardMeasurement;
+  Timer? _rotationTimer;
 
   final _blockableOverlayState = BlockableOverlayState();
 
@@ -221,6 +224,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   Future<void> dispose() async {
     WidgetsBinding.instance.removeObserver(this);
+    _keyboardMeasurement?.cancel();
+    _rotationTimer?.cancel();
+    if (isIOS) _iosNetworkChannel.setMethodCallHandler(null);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
     // after several awaits (canvas save, image update, the `enable_soft_keyboard`
     // platform call), so if the app is backgrounded while this page is disposing,
@@ -610,24 +616,37 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   double? _lockedKeyboardTotalHeight(BuildContext context) {
     final media = MediaQuery.of(context);
-    final portrait = media.size.height > media.size.width;
+    final portrait = media.orientation == Orientation.portrait;
     return portrait ? _lastPortraitKeyboardHeight : _lastLandscapeKeyboardHeight;
   }
 
   Widget _bottomWidget() {
     if (_showKeyboardPanel && _supportsRemoteKeyboardPanel) {
       final media = MediaQuery.of(context);
-      final bottomInset = media.viewInsets.bottom;
-      if (bottomInset > 100.0) {
-        final measuredTotal = bottomInset + 40.0;
-        if (media.size.height > media.size.width) {
-          _lastPortraitKeyboardHeight = measuredTotal;
-        } else {
-          _lastLandscapeKeyboardHeight = measuredTotal;
-        }
+      final input = _keyboardTab == RemoteKeyboardTab.inputMethod;
+      final inset = media.viewInsets.bottom;
+      final locked = _lockedKeyboardTotalHeight(context);
+      const header = RemoteKeyboardPanel.headerHeight;
+      // Save settled measurements only, never intermediate dismissal frames.
+      _keyboardMeasurement?.cancel();
+      if (input && inset >= 140 && inset + header <= media.size.height - 72 &&
+          locked != inset + header) {
+        _keyboardMeasurement = Timer(const Duration(milliseconds: 120), () {
+          if (!mounted || !_showKeyboardPanel ||
+              _keyboardTab != RemoteKeyboardTab.inputMethod) return;
+          setState(() {
+            if (media.orientation == Orientation.portrait) {
+              _lastPortraitKeyboardHeight = inset + header;
+            } else {
+              _lastLandscapeKeyboardHeight = inset + header;
+            }
+          });
+        });
       }
+      // Reserve the previous height while the native keyboard animates in.
+      final reserved = input ? math.max(inset, (locked ?? header) - header) : 0.0;
       return Padding(
-        padding: EdgeInsets.only(bottom: bottomInset),
+        padding: EdgeInsets.only(bottom: reserved),
         child: RemoteKeyboardPanel(
           tab: _keyboardTab,
           inputModel: inputModel,
@@ -636,7 +655,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           onTabSelected: _selectKeyboardTab,
           onClose: _closeKeyboardPanel,
           onHeightChanged: _onKeyboardPanelHeightChanged,
-          lockedTotalHeight: _lockedKeyboardTotalHeight(context),
+          lockedTotalHeight: locked,
+          reservedInset: reserved,
         ),
       );
     }
@@ -786,7 +806,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             }
 
             return SafeArea(
-              child: Padding(
+              child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -1053,18 +1073,22 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         ? getBodyForDesktopWithListener()
                         : SafeArea(
                             child:
-                                OrientationBuilder(builder: (ctx, orientation) {
+                                OrientationBuilder(builder: (ctx, availableOrientation) {
+                              final orientation = isIOS
+                                  ? MediaQuery.orientationOf(ctx)
+                                  : availableOrientation;
                               if (_currentOrientation != orientation) {
                                 final prevOrientation = _currentOrientation;
                                 if (isIOS && prevOrientation != null) {
                                   gFFI.canvasModel
                                       .saveIosOrientationViewState(prevOrientation);
                                 }
-                                Timer(const Duration(milliseconds: 200), () {
+                                _currentOrientation = orientation;
+                                _rotationTimer?.cancel();
+                                _rotationTimer = Timer(const Duration(milliseconds: 200), () {
                                   if (!mounted) return;
                                   gFFI.dialogManager
                                       .resetMobileActionsOverlay(ffi: gFFI);
-                                  _currentOrientation = orientation;
                                   final restored = isIOS &&
                                       gFFI.canvasModel
                                           .restoreIosOrientationViewState(
@@ -1219,8 +1243,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Widget getBodyForMobile() {
     final keyboardIsVisible = keyboardVisibilityController.isVisible;
-    final isPortrait =
-        MediaQuery.sizeOf(context).height > MediaQuery.sizeOf(context).width;
+    final isPortrait = MediaQuery.orientationOf(context) == Orientation.portrait;
     return Container(
         color: MyTheme.canvasColor,
         child: Stack(children: () {
@@ -1264,8 +1287,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     inputModel,
                     isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
                   ),
-                  onSwitchWindows: () => sendIosSwitchWindows(
+                  onSwitchWindows: () => sendIosOverview(
                     inputModel,
+                    isLinux: gFFI.ffiModel.isPeerLinux,
                     isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
                   ),
                   onDisconnect: closeConnection,
@@ -1298,9 +1322,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       inputModel,
                       isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
                     ),
-                    onSwitchWindows: () => sendIosSwitchWindows(
+                    onSwitchWindows: () => sendIosOverview(
                       inputModel,
                       isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                      isLinux: gFFI.ffiModel.isPeerLinux,
                     ),
                     onDisconnect: closeConnection,
                   ),

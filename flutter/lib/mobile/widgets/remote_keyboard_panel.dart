@@ -9,6 +9,9 @@ import 'package:flutter_hbb/models/input_model.dart';
 enum RemoteKeyboardTab { inputMethod, shortcuts, computer }
 
 class RemoteKeyboardPanel extends StatefulWidget {
+  static const headerHeight = 40.0;
+  final double reservedInset;
+
   const RemoteKeyboardPanel({
     super.key,
     required this.tab,
@@ -19,6 +22,7 @@ class RemoteKeyboardPanel extends StatefulWidget {
     required this.onClose,
     required this.onHeightChanged,
     this.lockedTotalHeight,
+    this.reservedInset = 0,
   });
 
   final RemoteKeyboardTab tab;
@@ -35,7 +39,7 @@ class RemoteKeyboardPanel extends StatefulWidget {
 }
 
 class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
-  static const _headerHeight = 40.0;
+  static const _headerHeight = RemoteKeyboardPanel.headerHeight;
   static const _headerColor = Color(0xFF1F1F26);
   static const _panelColor = Color(0xFF0E0E13);
   static const _keyColor = Color(0xFF2B2B34);
@@ -146,15 +150,14 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   double _panelHeight(BuildContext context) {
     if (widget.tab == RemoteKeyboardTab.inputMethod) return _headerHeight;
     final media = MediaQuery.of(context);
-    final availableHeight =
-        math.max(0.0, media.size.height - media.viewInsets.bottom);
+    final availableHeight = media.size.height - media.viewPadding.bottom;
     final portrait = media.size.height > media.size.width;
     final maxHeight = math.max(_headerHeight, availableHeight - 72.0);
     final minimumHeight = math.min(portrait ? 240.0 : 180.0, maxHeight);
     final locked = widget.lockedTotalHeight;
     if (locked != null && locked > _headerHeight) {
-      final adjusted = math.max(0.0, locked - media.padding.bottom);
-      return adjusted.clamp(minimumHeight, maxHeight).toDouble();
+      final adjusted = math.max(0.0, locked - media.viewPadding.bottom);
+      return adjusted.clamp(math.min(140.0, maxHeight), maxHeight).toDouble();
     }
     final preferredHeight = math.min(
         availableHeight * (portrait ? 0.40 : 0.54), portrait ? 320.0 : 240.0);
@@ -162,7 +165,9 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   }
 
   void _reportHeight(BuildContext context, double panelHeight) {
-    final height = panelHeight + MediaQuery.paddingOf(context).bottom;
+    final height = panelHeight + (widget.reservedInset > 0
+        ? widget.reservedInset
+        : MediaQuery.viewPaddingOf(context).bottom);
     if (_reportedHeight == height) return;
     _reportedHeight = height;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -180,6 +185,8 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
       color: _panelColor,
       child: SafeArea(
         top: false,
+        bottom: widget.reservedInset == 0,
+        maintainBottomViewPadding: widget.reservedInset == 0,
         child: SizedBox(
           height: panelHeight,
           child: Column(

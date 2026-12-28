@@ -2410,12 +2410,9 @@ class CanvasModel with ChangeNotifier {
     if (isMobile) {
       // Account for horizontal safe area insets on both orientations.
       w = w - mediaData.padding.left - mediaData.padding.right;
-      // Vertically, subtract the bottom keyboard inset (viewInsets.bottom) and any
-      // bottom overlay (e.g. key-help tools or the iOS keyboard panel) so the
-      // canvas is not covered.
+      // The iOS panel reports the entire occupied area, including the IME.
       h = h -
-          mediaData.viewInsets.bottom -
-          _mobileBottomOverlayHeight -
+          max(mediaData.viewInsets.bottom, _mobileBottomOverlayHeight) -
           (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ??
               0);
       // Orientation-specific handling:
