@@ -82,6 +82,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _iosQuickBarCollapsed = false;
   bool _iosDirectAsciiInput = true;
   bool _iosShowStatusHud = true;
+  bool _iosCellularAutoLimit = true;
+  bool _iosOnCellular = false;
+  bool _iosCellularThrottleApplied = false;
+  String? _iosSavedImageQuality;
+  static const MethodChannel _iosNetworkChannel =
+      MethodChannel('rustdesk/ios_network');
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
@@ -144,10 +150,56 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _waylandKeyboardGateWorker = ever(gFFI.ffiModel.pi.isSet, (bool isSet) {
       if (isSet) {
         _initWaylandKeyboardGateIfNeeded();
+        _applyIosCellularThrottleIfNeeded();
       }
     });
     if (gFFI.ffiModel.pi.isSet.value) {
       _initWaylandKeyboardGateIfNeeded();
+    }
+    if (isIOS) {
+      _initIosNetworkMonitor();
+    }
+  }
+
+  Future<void> _initIosNetworkMonitor() async {
+    _iosNetworkChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onNetworkChanged') {
+        final args = call.arguments;
+        final cellular = args is Map && args['isCellular'] == true;
+        if (_iosOnCellular != cellular) {
+          _iosOnCellular = cellular;
+          await _applyIosCellularThrottleIfNeeded();
+        }
+      }
+    });
+    try {
+      final result = await _iosNetworkChannel.invokeMethod<bool>('isCellular');
+      _iosOnCellular = result == true;
+      await _applyIosCellularThrottleIfNeeded();
+    } catch (_) {}
+  }
+
+  Future<void> _applyIosCellularThrottleIfNeeded() async {
+    if (!isIOS || !gFFI.ffiModel.pi.isSet.value) return;
+    if (_iosCellularAutoLimit && _iosOnCellular) {
+      if (_iosCellularThrottleApplied) return;
+      _iosCellularThrottleApplied = true;
+      try {
+        _iosSavedImageQuality ??=
+            await bind.sessionGetImageQuality(sessionId: sessionId);
+        await bind.sessionSetCustomFps(sessionId: sessionId, fps: 30);
+        await bind.sessionSetImageQuality(sessionId: sessionId, value: 'low');
+      } catch (_) {}
+    } else if (_iosCellularThrottleApplied) {
+      _iosCellularThrottleApplied = false;
+      try {
+        await bind.sessionSetCustomFps(sessionId: sessionId, fps: 60);
+        final restoreQuality = _iosSavedImageQuality;
+        if (restoreQuality != null && restoreQuality.isNotEmpty) {
+          await bind.sessionSetImageQuality(
+              sessionId: sessionId, value: restoreQuality);
+        }
+      } catch (_) {}
     }
   }
 
@@ -628,6 +680,32 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 ),
                 onTap: () {
                   setState(() => _iosShowStatusHud = !_iosShowStatusHud);
+                  Navigator.pop(sheetContext);
+                },
+              ),
+              ListTile(
+                leading: Icon(
+                  _iosCellularAutoLimit
+                      ? Icons.signal_cellular_alt
+                      : Icons.signal_cellular_off,
+                  color: Colors.white,
+                ),
+                title: const Text(
+                  '流量自动限流 (30fps/低画质)',
+                  style: TextStyle(color: Colors.white),
+                ),
+                trailing: Switch(
+                  value: _iosCellularAutoLimit,
+                  onChanged: (value) {
+                    setState(() => _iosCellularAutoLimit = value);
+                    _applyIosCellularThrottleIfNeeded();
+                    Navigator.pop(sheetContext);
+                  },
+                ),
+                onTap: () {
+                  setState(
+                      () => _iosCellularAutoLimit = !_iosCellularAutoLimit);
+                  _applyIosCellularThrottleIfNeeded();
                   Navigator.pop(sheetContext);
                 },
               ),
