@@ -795,5 +795,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Combined key mode", "组合键模式"),
         ("Actions", "操作"),
         ("Keyboard", "键盘"),
+        ("Direct ASCII input", "英文/符号直出"),
     ].iter().cloned().collect();
 }

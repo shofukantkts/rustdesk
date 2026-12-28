@@ -79,6 +79,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _showKeyboardPanel = false;
   RemoteKeyboardTab _keyboardTab = RemoteKeyboardTab.inputMethod;
   bool _iosQuickBarCollapsed = false;
+  bool _iosDirectAsciiInput = true;
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
@@ -327,11 +328,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
 
     // Input the new string.
-    if (newStr.length > 1) {
+    if (newStr.length > 1 ||
+        (_iosDirectAsciiInput && _isPrintableAsciiChar(newStr))) {
       bind.sessionInputString(sessionId: sessionId, value: newStr);
     } else {
       inputChar(newStr);
     }
+  }
+
+  bool _isPrintableAsciiChar(String value) {
+    if (value.length != 1) return false;
+    final code = value.codeUnitAt(0);
+    return code >= 0x21 && code <= 0x7E;
   }
 
   void _handleNonIOSSoftKeyboardInput(String newValue) {
@@ -560,6 +568,26 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   onTap: () {
                     Navigator.pop(sheetContext);
                     setState(() => _showGestureHelp = !_showGestureHelp);
+                  },
+                ),
+              if (!ffiModel.viewOnly && ffiModel.keyboard)
+                ListTile(
+                  leading: const Icon(Icons.translate, color: Colors.white),
+                  title: Text(
+                    translate('Direct ASCII input'),
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                  trailing: Switch(
+                    value: _iosDirectAsciiInput,
+                    onChanged: (value) {
+                      setState(() => _iosDirectAsciiInput = value);
+                      Navigator.pop(sheetContext);
+                    },
+                  ),
+                  onTap: () {
+                    setState(
+                        () => _iosDirectAsciiInput = !_iosDirectAsciiInput);
+                    Navigator.pop(sheetContext);
                   },
                 ),
               ListTile(
