@@ -1904,12 +1904,12 @@ fn process_chr(en: &mut Enigo, chr: u32, down: bool, _hotkey: bool) {
 
 fn process_unicode(en: &mut Enigo, chr: u32) {
     // On Wayland with uinput mode:
-    // - ASCII printable: input via key sequence (custom keyboard path)
-    // - Non-ASCII: input via clipboard paste
+    // - ASCII printable when fcitx5 is inactive: input via key sequence
+    // - Non-ASCII OR fcitx5 active (State() == 2): input via clipboard paste
     #[cfg(target_os = "linux")]
     if !crate::platform::linux::is_x11() && wayland_use_uinput() {
         if let Ok(c) = char::try_from(chr) {
-            if is_ascii_printable(c) {
+            if is_ascii_printable(c) && !is_fcitx5_active() {
                 en.key_sequence(&c.to_string());
             } else {
                 input_char_via_clipboard_server(en, c);
@@ -1925,11 +1925,12 @@ fn process_unicode(en: &mut Enigo, chr: u32) {
 
 fn process_seq(en: &mut Enigo, sequence: &str) {
     // On Wayland with uinput mode:
-    // - pure ASCII printable sequence: input via key sequence (custom keyboard path)
-    // - any non-ASCII present: input whole sequence via clipboard to preserve order
+    // - pure ASCII printable sequence when fcitx5 is inactive: input via key sequence
+    // - any non-ASCII present OR fcitx5 active (State() == 2): input via clipboard paste
+    //   (Shift+Insert) to preserve order and avoid IME interception of ASCII/punctuation.
     #[cfg(target_os = "linux")]
     if !crate::platform::linux::is_x11() && wayland_use_uinput() {
-        if sequence.chars().all(is_ascii_printable) {
+        if sequence.chars().all(is_ascii_printable) && !is_fcitx5_active() {
             en.key_sequence(sequence);
         } else {
             input_text_via_clipboard_server(en, sequence);
@@ -2071,6 +2072,48 @@ pub(super) fn set_clipboard_for_paste_sync(text: &str) -> bool {
 #[inline]
 pub(super) fn is_ascii_printable(c: char) -> bool {
     c as u32 >= 0x20 && c as u32 <= 0x7E
+}
+
+/// Detect whether fcitx5 is currently in active (non-direct/Chinese) input state
+/// via D-Bus `org.fcitx.Fcitx.Controller1.State() == 2`, matching uu-remote-linux.
+/// Cached briefly to avoid spawning gdbus on every character.
+#[cfg(target_os = "linux")]
+fn is_fcitx5_active() -> bool {
+    const CACHE_TTL: Duration = Duration::from_millis(500);
+    lazy_static::lazy_static! {
+        static ref FCITX5_STATE_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    }
+
+    let now = Instant::now();
+    if let Ok(guard) = FCITX5_STATE_CACHE.lock() {
+        if let Some((ts, active)) = *guard {
+            if now.duration_since(ts) < CACHE_TTL {
+                return active;
+            }
+        }
+    }
+
+    let active = std::process::Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.fcitx.Fcitx5",
+            "--object-path",
+            "/controller",
+            "--method",
+            "org.fcitx.Fcitx.Controller1.State",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("(2,)"))
+        .unwrap_or(false);
+
+    if let Ok(mut guard) = FCITX5_STATE_CACHE.lock() {
+        *guard = Some((now, active));
+    }
+    active
 }
 
 /// Input a single character via clipboard + Shift+Insert in server process.
