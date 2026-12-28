@@ -3,8 +3,18 @@ name: iOS Only Build
 # Manual trigger only: builds just the rustdesk iOS ipa on a free macOS
 # runner (no other platform jobs). Unsigned output (--no-codesign); install
 # on a device with a free Apple ID (re-sign every 7 days) or a paid account.
+#
+# Uses a pre-release ("ios-ci-cache") to persist prebuilt arm64-ios vcpkg
+# installed/ and liblibrustdesk.a across runs, avoiding GitHub Actions cache
+# 400/outage errors and skipping Rust/vcpkg builds on Dart-only changes.
 on:
   workflow_dispatch:
+    inputs:
+      force_rebuild_cache:
+        description: "Force rebuilding cached vcpkg and liblibrustdesk.a Release assets"
+        type: boolean
+        required: false
+        default: false
 
 env:
   RUST_VERSION: "1.75"
@@ -13,6 +23,7 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
   VERSION: "1.5.1"
+  CACHE_RELEASE_TAG: "ios-ci-cache"
 
 jobs:
   generate-bridge:
@@ -26,6 +37,8 @@ jobs:
     name: build rustdesk ios ipa
     runs-on: macos-latest
     needs: [generate-bridge]
+    permissions:
+      contents: write
     steps:
       - name: Export GitHub Actions cache environment variables
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
@@ -34,35 +47,97 @@ jobs:
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
 
-      - name: Install dependencies
-        run: |
-          brew install nasm yasm
-
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           submodules: recursive
 
-      - name: Install flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          channel: "stable"
-          flutter-version: ${{ env.FLUTTER_VERSION }}
+          name: bridge-artifact
+          path: ./
 
-      - name: Patch flutter
+      - name: Compute iOS prebuilt cache keys
+        id: cache-keys
+        shell: bash
         run: |
-          cd $(dirname $(dirname $(which flutter)))
-          if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
-            git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          set -euo pipefail
+          VCPKG_HASH="$(printf '%s\n' "$VCPKG_COMMIT_ID" | cat - vcpkg.json | shasum -a 256 | cut -c1-12)"
+          VCPKG_ASSET="vcpkg-arm64-ios-${VCPKG_COMMIT_ID:0:8}-${VCPKG_HASH}.tar.gz"
+
+          RUSTLIB_HASH="$(
+            {
+              printf '%s\n' "mac_rust=${MAC_RUST_VERSION}" "vcpkg=${VCPKG_COMMIT_ID}" "features=flutter,hwcodec"
+              shasum -a 256 Cargo.toml Cargo.lock vcpkg.json build.rs
+              git ls-tree -r HEAD src/ libs/ | sort
+              shasum -a 256 src/bridge_generated.rs src/bridge_generated.io.rs
+            } | shasum -a 256 | cut -c1-16
+          )"
+          RUSTLIB_ASSET="liblibrustdesk-arm64-ios-${RUSTLIB_HASH}.tar.gz"
+
+          echo "vcpkg_asset=${VCPKG_ASSET}" >> "$GITHUB_OUTPUT"
+          echo "rustlib_asset=${RUSTLIB_ASSET}" >> "$GITHUB_OUTPUT"
+          echo "Computed VCPKG_ASSET=${VCPKG_ASSET}"
+          echo "Computed RUSTLIB_ASSET=${RUSTLIB_ASSET}"
+
+      - name: Restore prebuilt liblibrustdesk.a from Release cache
+        id: rustlib-cache
+        if: ${{ inputs.force_rebuild_cache != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="${{ steps.cache-keys.outputs.rustlib_asset }}"
+          if gh release download "$CACHE_RELEASE_TAG" --pattern "$ASSET" --dir "$RUNNER_TEMP" --clobber 2>/dev/null; then
+            mkdir -p target/aarch64-apple-ios/release
+            tar -xzf "$RUNNER_TEMP/$ASSET" -C target/aarch64-apple-ios/release
+            rm -f "$RUNNER_TEMP/$ASSET"
+            ls -lh target/aarch64-apple-ios/release/liblibrustdesk.a
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "Restored prebuilt liblibrustdesk.a from Release asset: $ASSET"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            echo "No prebuilt liblibrustdesk.a found for: $ASSET"
+          fi
+
+      - name: Install native build dependencies
+        if: ${{ steps.rustlib-cache.outputs.hit != 'true' }}
+        run: |
+          brew install nasm yasm
+
+      - name: Restore prebuilt vcpkg (arm64-ios) from Release cache
+        id: vcpkg-cache
+        if: ${{ steps.rustlib-cache.outputs.hit != 'true' && inputs.force_rebuild_cache != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="${{ steps.cache-keys.outputs.vcpkg_asset }}"
+          if gh release download "$CACHE_RELEASE_TAG" --pattern "$ASSET" --dir "$RUNNER_TEMP" --clobber 2>/dev/null; then
+            mkdir -p "$RUNNER_TEMP/vcpkg-cache"
+            tar -xzf "$RUNNER_TEMP/$ASSET" -C "$RUNNER_TEMP/vcpkg-cache"
+            rm -f "$RUNNER_TEMP/$ASSET"
+            echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg-cache" >> "$GITHUB_ENV"
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "Restored prebuilt vcpkg from Release asset: $ASSET"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            echo "No prebuilt vcpkg found for: $ASSET"
           fi
 
       - name: Setup vcpkg with Github Actions binary cache
+        if: ${{ steps.rustlib-cache.outputs.hit != 'true' && steps.vcpkg-cache.outputs.hit != 'true' }}
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
           doNotCache: false
 
       - name: Install vcpkg dependencies
+        if: ${{ steps.rustlib-cache.outputs.hit != 'true' && steps.vcpkg-cache.outputs.hit != 'true' }}
+        shell: bash
         run: |
           if ! $VCPKG_ROOT/vcpkg \
             install \
@@ -78,30 +153,80 @@ jobs:
             exit 1
           fi
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-arm64-ios-rel-out.log" || true
+
+      - name: Save prebuilt vcpkg (arm64-ios) to Release cache
+        if: ${{ steps.rustlib-cache.outputs.hit != 'true' && steps.vcpkg-cache.outputs.hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="${{ steps.cache-keys.outputs.vcpkg_asset }}"
+          if ! gh release view "$CACHE_RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$CACHE_RELEASE_TAG" \
+              --title "iOS CI Prebuilt Cache" \
+              --notes "Automated cache for iOS Only Build (vcpkg arm64-ios and liblibrustdesk.a)." \
+              --prerelease \
+              --latest=false
+          fi
+          tar -czf "$RUNNER_TEMP/$ASSET" -C "$VCPKG_ROOT" installed
+          ls -lh "$RUNNER_TEMP/$ASSET"
+          gh release upload "$CACHE_RELEASE_TAG" "$RUNNER_TEMP/$ASSET" --clobber
+          rm -f "$RUNNER_TEMP/$ASSET"
 
       - name: Install Rust toolchain
+        if: ${{ steps.rustlib-cache.outputs.hit != 'true' }}
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.MAC_RUST_VERSION }}
           targets: aarch64-apple-ios
           components: "rustfmt"
 
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - name: Cache Rust target
+        if: ${{ steps.rustlib-cache.outputs.hit != 'true' }}
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           prefix-key: rustdesk-lib-cache-ios
           key: aarch64-apple-ios
 
-      - name: Restore bridge files
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: bridge-artifact
-          path: ./
-
       - name: Build rustdesk lib
+        if: ${{ steps.rustlib-cache.outputs.hit != 'true' }}
         run: |
           rustup target add aarch64-apple-ios
           cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
+
+      - name: Save prebuilt liblibrustdesk.a to Release cache
+        if: ${{ steps.rustlib-cache.outputs.hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="${{ steps.cache-keys.outputs.rustlib_asset }}"
+          if ! gh release view "$CACHE_RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$CACHE_RELEASE_TAG" \
+              --title "iOS CI Prebuilt Cache" \
+              --notes "Automated cache for iOS Only Build (vcpkg arm64-ios and liblibrustdesk.a)." \
+              --prerelease \
+              --latest=false
+          fi
+          tar -czf "$RUNNER_TEMP/$ASSET" -C target/aarch64-apple-ios/release liblibrustdesk.a
+          ls -lh "$RUNNER_TEMP/$ASSET"
+          gh release upload "$CACHE_RELEASE_TAG" "$RUNNER_TEMP/$ASSET" --clobber
+          rm -f "$RUNNER_TEMP/$ASSET"
+
+      - name: Install flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+
+      - name: Patch flutter
+        run: |
+          cd $(dirname $(dirname $(which flutter)))
+          if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
+            git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
 
       - name: Build rustdesk ipa
         shell: bash
