@@ -113,8 +113,9 @@ class _RawTouchGestureDetectorRegionState
   Offset? _iosPointerDownPos;
   DateTime? _iosLastTapUpAt;
   Offset _iosLastTapUpPos = Offset.zero;
-  bool _iosTripleTapHandled = false;
-  bool _iosDoubleTapHandled = false;
+  Future<void> _iosClickChain = Future.value();
+  bool _iosHandleSinglePointerTap() =>
+      isIOS && !widget.isCamera && !ffiModel.isPeerMobile;
   Offset _iosThreeFingerDelta = Offset.zero;
   bool _iosThreeFingerSwitched = false;
   bool _iosScrollHapticSent = false;
@@ -136,25 +137,27 @@ class _RawTouchGestureDetectorRegionState
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
-  Future<void> _sendIosClicks(Offset localPos, int count) async {
-    if (handleTouch) {
-      if (!ffi.cursorModel.isInRemoteRect(localPos)) return;
-      await ffi.cursorModel.move(localPos.dx, localPos.dy);
-    }
-    for (var i = 0; i < count; i++) {
-      await inputModel.tapDown(MouseButtons.left);
-      await Future.delayed(const Duration(milliseconds: 18));
-      await inputModel.tapUp(MouseButtons.left);
-      if (i + 1 < count) {
-        await Future.delayed(const Duration(milliseconds: 35));
+  void _enqueueIosClicks(Offset localPos, int count) {
+    _iosClickChain = _iosClickChain.then((_) async {
+      if (handleTouch) {
+        if (!ffi.cursorModel.isInRemoteRect(localPos)) return;
+        await ffi.cursorModel.move(localPos.dx, localPos.dy);
+      } else if (ffi.cursorModel.shouldBlock(localPos.dx, localPos.dy)) {
+        return;
       }
-    }
+      for (var i = 0; i < count; i++) {
+        await inputModel.tapDown(MouseButtons.left);
+        await Future.delayed(const Duration(milliseconds: 18));
+        await inputModel.tapUp(MouseButtons.left);
+        if (i + 1 < count) {
+          await Future.delayed(const Duration(milliseconds: 35));
+        }
+      }
+    }).catchError((_) {});
   }
 
   void _onIosPointerDown(PointerDownEvent e) {
-    if (!isIOS || widget.isCamera || ffiModel.isPeerMobile) return;
-    _iosTripleTapHandled = false;
-    _iosDoubleTapHandled = false;
+    if (!_iosHandleSinglePointerTap()) return;
     _iosActivePointers.add(e.pointer);
     if (_iosActivePointers.length > 1) {
       _iosTapCount = 0;
@@ -167,7 +170,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   void _onIosPointerUp(PointerUpEvent e) {
-    if (!isIOS || widget.isCamera || ffiModel.isPeerMobile) return;
+    if (!_iosHandleSinglePointerTap()) return;
     _iosActivePointers.remove(e.pointer);
     final downAt = _iosPointerDownAt;
     final downPos = _iosPointerDownPos;
@@ -175,6 +178,10 @@ class _RawTouchGestureDetectorRegionState
     _iosPointerDownPos = null;
     if (_iosActivePointers.isNotEmpty || downAt == null || downPos == null) {
       _iosTapCount = 0;
+      return;
+    }
+    // Filter duplicate touch tap events on iOS (Magic Mouse issue).
+    if (inputModel.shouldIgnoreTouchTap(e.position)) {
       return;
     }
     final now = DateTime.now();
@@ -186,24 +193,31 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     final lastUp = _iosLastTapUpAt;
-    if (lastUp != null &&
-        now.difference(lastUp).inMilliseconds <= 650 &&
-        (e.localPosition - _iosLastTapUpPos).distance <= 60.0) {
+    final gapMs =
+        lastUp == null ? null : now.difference(lastUp).inMilliseconds;
+    final nearLast = lastUp != null &&
+        (e.localPosition - _iosLastTapUpPos).distance <= 60.0;
+    if (gapMs != null && gapMs <= 650 && nearLast) {
       _iosTapCount += 1;
     } else {
       _iosTapCount = 1;
     }
     _iosLastTapUpAt = now;
     _iosLastTapUpPos = e.localPosition;
-    if (_iosTapCount == 2) {
-      _iosDoubleTapHandled = true;
-      _sendIosClicks(e.localPosition, 2);
+
+    // Desktop double-click thresholds are typically 400ms (GNOME) to 500ms (Win/macOS).
+    // If the previous tap is still within threshold, send only 1 more click so the
+    // remote click counter increments strictly 1 -> 2 -> 3 without overshooting.
+    // If the gap exceeded 360ms, re-send the full count cleanly.
+    final withinDesktopThreshold = gapMs != null && gapMs <= 360;
+    if (_iosTapCount == 1) {
+      _enqueueIosClicks(e.localPosition, 1);
+    } else if (_iosTapCount == 2) {
+      _enqueueIosClicks(e.localPosition, withinDesktopThreshold ? 1 : 2);
     } else if (_iosTapCount >= 3) {
       _iosTapCount = 0;
       _iosLastTapUpAt = null;
-      _iosDoubleTapHandled = true;
-      _iosTripleTapHandled = true;
-      _sendIosClicks(e.localPosition, 3);
+      _enqueueIosClicks(e.localPosition, withinDesktopThreshold ? 1 : 3);
       HapticFeedback.lightImpact();
     }
   }
@@ -260,7 +274,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTapUp(TapUpDetails d) async {
-    if (_iosTripleTapHandled) {
+    if (_iosHandleSinglePointerTap()) {
       _lastTapDownDetails = null;
       return;
     }
@@ -287,8 +301,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTap() async {
-    if (_iosTripleTapHandled || _iosDoubleTapHandled) {
-      _iosTripleTapHandled = false;
+    if (_iosHandleSinglePointerTap()) {
       return;
     }
     if (isNotTouchBasedDevice()) {
@@ -324,8 +337,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onDoubleTap() async {
-    if (_iosDoubleTapHandled) {
-      _iosDoubleTapHandled = false;
+    if (_iosHandleSinglePointerTap()) {
       return;
     }
     if (isNotTouchBasedDevice()) {
@@ -704,7 +716,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   _IosTwoFingerGesture _classifyIosTwoFingerGesture(ScaleUpdateDetails d) {
-    const movementSlop = 12.0;
+    const movementSlop = 5.0;
     const directionRatio = 1.0;
     const scrollScaleSlop = 0.08;
     const pinchScaleSlop = 0.12;
@@ -738,9 +750,12 @@ class _RawTouchGestureDetectorRegionState
   }
 
   void _scrollFromIosTwoFingerDrag(double dy) {
-    _iosTwoFingerScrollIntegral += dy / 8;
-    final steps = _iosTwoFingerScrollIntegral.truncate();
-    if (steps != 0) {
+    // Linear, high-sensitivity accumulation preserving fractional deltas so
+    // small two-finger movements feel immediate and steady without stepping jumps.
+    _iosTwoFingerScrollIntegral += dy / 5.0;
+    final rawSteps = _iosTwoFingerScrollIntegral.truncate();
+    if (rawSteps != 0) {
+      final steps = rawSteps.clamp(-2, 2);
       _iosTwoFingerScrollIntegral -= steps;
       inputModel.scroll(steps);
       if (!_iosScrollHapticSent) {
@@ -832,21 +847,16 @@ class _RawTouchGestureDetectorRegionState
               return;
             }
           }
-          _mouseScrollIntegral += d.delta.dy / 4;
-          if (_mouseScrollIntegral > 1) {
-            inputModel.scroll(1);
+          _mouseScrollIntegral += d.delta.dy / 5.0;
+          final rawSteps = _mouseScrollIntegral.truncate();
+          if (rawSteps != 0) {
+            final steps = rawSteps.clamp(-2, 2);
+            _mouseScrollIntegral -= steps;
+            inputModel.scroll(steps);
             if (isIOS && !_iosScrollHapticSent) {
               _iosScrollHapticSent = true;
               HapticFeedback.selectionClick();
             }
-            _mouseScrollIntegral = 0;
-          } else if (_mouseScrollIntegral < -1) {
-            inputModel.scroll(-1);
-            if (isIOS && !_iosScrollHapticSent) {
-              _iosScrollHapticSent = true;
-              HapticFeedback.selectionClick();
-            }
-            _mouseScrollIntegral = 0;
           }
         };
 
