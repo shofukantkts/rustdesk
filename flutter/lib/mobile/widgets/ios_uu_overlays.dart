@@ -75,11 +75,11 @@ class _IosStatusHudState extends State<IosStatusHud> {
   final Stopwatch _stopwatch = Stopwatch()..start();
   Timer? _tickTimer;
 
-  static const Color _textColor = Color(0xFFD0D5DD);
+  static const Color _textColor = Color(0x99D0D5DD);
   static const List<Shadow> _textShadows = [
     Shadow(
-      color: Color(0xAA000000),
-      blurRadius: 2.5,
+      color: Color(0x66000000),
+      blurRadius: 2.0,
       offset: Offset(0, 0.5),
     ),
   ];
@@ -122,8 +122,8 @@ class _IosStatusHudState extends State<IosStatusHud> {
     final ms = int.tryParse(delayText ?? '');
     if (ms == null) return _textColor;
     if (ms < 80) return _textColor;
-    if (ms < 150) return const Color(0xFFFDE68A);
-    return const Color(0xFFFCA5A5);
+    if (ms < 150) return const Color(0xAAFDE68A);
+    return const Color(0xAAFCA5A5);
   }
 
   String _transportLabel() {
@@ -147,7 +147,7 @@ class _IosStatusHudState extends State<IosStatusHud> {
       overflow: TextOverflow.ellipsis,
       style: TextStyle(
         color: color,
-        fontSize: 11,
+        fontSize: 10,
         height: 1.25,
         fontFamily: 'monospace',
         fontWeight: FontWeight.w500,

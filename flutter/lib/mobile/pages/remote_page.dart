@@ -337,6 +337,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
 
     // Input the new string.
+    if (newStr.isEmpty) {
+      return;
+    }
     if (newStr.length > 1 ||
         (_iosDirectAsciiInput && _isPrintableAsciiChar(newStr))) {
       bind.sessionInputString(sessionId: sessionId, value: newStr);
@@ -348,7 +351,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _isPrintableAsciiChar(String value) {
     if (value.length != 1) return false;
     final code = value.codeUnitAt(0);
-    return code >= 0x21 && code <= 0x7E;
+    return code >= 0x20 && code <= 0x7E;
   }
 
   void _handleNonIOSSoftKeyboardInput(String newValue) {

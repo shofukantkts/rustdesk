@@ -107,8 +107,12 @@ class _RawTouchGestureDetectorRegionState
   Offset _doubleFinerTapPosition = Offset.zero;
   bool _iosLongPressDragActive = false;
   Offset _iosLastLongPressDragPos = Offset.zero;
-  DateTime? _iosLastDoubleTapAt;
-  Offset _iosLastDoubleTapPos = Offset.zero;
+  final Set<int> _iosActivePointers = <int>{};
+  int _iosTapCount = 0;
+  DateTime? _iosPointerDownAt;
+  Offset? _iosPointerDownPos;
+  DateTime? _iosLastTapUpAt;
+  Offset _iosLastTapUpPos = Offset.zero;
   bool _iosTripleTapHandled = false;
   Offset _iosThreeFingerDelta = Offset.zero;
   bool _iosThreeFingerSwitched = false;
@@ -130,11 +134,101 @@ class _RawTouchGestureDetectorRegionState
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
+  void _sendIosSelectAll() {
+    final isMac = ffiModel.pi.platform == kPeerPlatformMacOS;
+    final saved = (
+      inputModel.ctrl,
+      inputModel.shift,
+      inputModel.alt,
+      inputModel.command,
+    );
+    inputModel.ctrl = !isMac;
+    inputModel.shift = false;
+    inputModel.alt = false;
+    inputModel.command = isMac;
+    try {
+      inputModel.inputKey('VK_A');
+    } finally {
+      inputModel.ctrl = saved.$1;
+      inputModel.shift = saved.$2;
+      inputModel.alt = saved.$3;
+      inputModel.command = saved.$4;
+    }
+  }
+
+  void _onIosPointerDown(PointerDownEvent e) {
+    if (!isIOS || widget.isCamera || ffiModel.isPeerMobile) return;
+    _iosTripleTapHandled = false;
+    _iosActivePointers.add(e.pointer);
+    if (_iosActivePointers.length > 1) {
+      _iosTapCount = 0;
+      _iosPointerDownAt = null;
+      _iosPointerDownPos = null;
+      return;
+    }
+    _iosPointerDownAt = DateTime.now();
+    _iosPointerDownPos = e.localPosition;
+  }
+
+  void _onIosPointerUp(PointerUpEvent e) {
+    if (!isIOS || widget.isCamera || ffiModel.isPeerMobile) return;
+    _iosActivePointers.remove(e.pointer);
+    final downAt = _iosPointerDownAt;
+    final downPos = _iosPointerDownPos;
+    _iosPointerDownAt = null;
+    _iosPointerDownPos = null;
+    if (_iosActivePointers.isNotEmpty || downAt == null || downPos == null) {
+      _iosTapCount = 0;
+      return;
+    }
+    final now = DateTime.now();
+    final isQuickTap = now.difference(downAt).inMilliseconds <= 250 &&
+        (e.localPosition - downPos).distance <= 24.0;
+    if (!isQuickTap) {
+      _iosTapCount = 0;
+      _iosLastTapUpAt = null;
+      return;
+    }
+    final lastUp = _iosLastTapUpAt;
+    if (lastUp != null &&
+        now.difference(lastUp).inMilliseconds <= 450 &&
+        (e.localPosition - _iosLastTapUpPos).distance <= 48.0) {
+      _iosTapCount += 1;
+    } else {
+      _iosTapCount = 1;
+    }
+    _iosLastTapUpAt = now;
+    _iosLastTapUpPos = e.localPosition;
+    if (_iosTapCount >= 3) {
+      _iosTapCount = 0;
+      _iosLastTapUpAt = null;
+      _iosTripleTapHandled = true;
+      _sendIosSelectAll();
+      HapticFeedback.lightImpact();
+    }
+  }
+
+  void _onIosPointerCancel(PointerCancelEvent e) {
+    if (!isIOS || widget.isCamera || ffiModel.isPeerMobile) return;
+    _iosActivePointers.remove(e.pointer);
+    _iosTapCount = 0;
+    _iosPointerDownAt = null;
+    _iosPointerDownPos = null;
+  }
+
   @override
   Widget build(BuildContext context) {
-    return RawGestureDetector(
+    final detector = RawGestureDetector(
       child: widget.child,
       gestures: makeGestures(context),
+    );
+    if (!isIOS) return detector;
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: _onIosPointerDown,
+      onPointerUp: _onIosPointerUp,
+      onPointerCancel: _onIosPointerCancel,
+      child: detector,
     );
   }
 
@@ -151,37 +245,6 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTapDown(TapDownDetails d) async {
-    if (isIOS && !widget.isCamera && !ffiModel.isPeerMobile) {
-      final lastDouble = _iosLastDoubleTapAt;
-      if (lastDouble != null &&
-          DateTime.now().difference(lastDouble).inMilliseconds <= 400 &&
-          (d.localPosition - _iosLastDoubleTapPos).distance <= 40.0) {
-        _iosLastDoubleTapAt = null;
-        final isMac = ffiModel.pi.platform == kPeerPlatformMacOS;
-        final saved = (
-          inputModel.ctrl,
-          inputModel.shift,
-          inputModel.alt,
-          inputModel.command,
-        );
-        inputModel.ctrl = !isMac;
-        inputModel.shift = false;
-        inputModel.alt = false;
-        inputModel.command = isMac;
-        try {
-          inputModel.inputKey('VK_A');
-        } finally {
-          inputModel.ctrl = saved.$1;
-          inputModel.shift = saved.$2;
-          inputModel.alt = saved.$3;
-          inputModel.command = saved.$4;
-        }
-        await HapticFeedback.lightImpact();
-        _iosTripleTapHandled = true;
-        _lastTapDownDetails = null;
-        return;
-      }
-    }
     lastDeviceKind = d.kind;
     _lastTapDownGlobalPosition = d.globalPosition;
     if (isNotTouchBasedDevice()) {
@@ -279,10 +342,6 @@ class _RawTouchGestureDetectorRegionState
     }
     await inputModel.tap(MouseButtons.left);
     await inputModel.tap(MouseButtons.left);
-    if (isIOS && !widget.isCamera && !ffiModel.isPeerMobile) {
-      _iosLastDoubleTapAt = DateTime.now();
-      _iosLastDoubleTapPos = _lastPosOfDoubleTapDown;
-    }
   }
 
   onLongPressDown(LongPressDownDetails d) async {

@@ -966,12 +966,7 @@ class FfiModel with ChangeNotifier {
       showElevationError(sessionId, type, title, text, dialogManager);
     } else if (type == 'relay-hint' || type == 'relay-hint2') {
       if (isIOS) {
-        if (_pi.isSet.isTrue) {
-          reconnect(dialogManager, sessionId, false);
-        } else {
-          msgBox(sessionId, type, title, text, link, dialogManager,
-              hasCancel: false);
-        }
+        reconnect(dialogManager, sessionId, false);
       } else {
         showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
       }
@@ -1097,7 +1092,7 @@ class FfiModel with ChangeNotifier {
   showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
       {bool? hasCancel}) async {
-    if (isIOS && _pi.isSet.isTrue && hasRetry) {
+    if (isIOS && hasRetry) {
       if (_iosAppBackgrounded) {
         _iosBackgroundInterruptedConnection = true;
       }
