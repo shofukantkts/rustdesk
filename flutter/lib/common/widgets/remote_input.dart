@@ -136,15 +136,19 @@ class _RawTouchGestureDetectorRegionState
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
-  Future<void> _sendIosDoubleClick() async {
-    await inputModel.tap(MouseButtons.left);
-    await inputModel.tap(MouseButtons.left);
-  }
-
-  Future<void> _sendIosTripleClick() async {
-    await inputModel.tap(MouseButtons.left);
-    await inputModel.tap(MouseButtons.left);
-    await inputModel.tap(MouseButtons.left);
+  Future<void> _sendIosClicks(Offset localPos, int count) async {
+    if (handleTouch) {
+      if (!ffi.cursorModel.isInRemoteRect(localPos)) return;
+      await ffi.cursorModel.move(localPos.dx, localPos.dy);
+    }
+    for (var i = 0; i < count; i++) {
+      await inputModel.tapDown(MouseButtons.left);
+      await Future.delayed(const Duration(milliseconds: 18));
+      await inputModel.tapUp(MouseButtons.left);
+      if (i + 1 < count) {
+        await Future.delayed(const Duration(milliseconds: 35));
+      }
+    }
   }
 
   void _onIosPointerDown(PointerDownEvent e) {
@@ -193,13 +197,13 @@ class _RawTouchGestureDetectorRegionState
     _iosLastTapUpPos = e.localPosition;
     if (_iosTapCount == 2) {
       _iosDoubleTapHandled = true;
-      _sendIosDoubleClick();
+      _sendIosClicks(e.localPosition, 2);
     } else if (_iosTapCount >= 3) {
       _iosTapCount = 0;
       _iosLastTapUpAt = null;
       _iosDoubleTapHandled = true;
       _iosTripleTapHandled = true;
-      _sendIosTripleClick();
+      _sendIosClicks(e.localPosition, 3);
       HapticFeedback.lightImpact();
     }
   }
@@ -283,7 +287,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTap() async {
-    if (_iosTripleTapHandled) {
+    if (_iosTripleTapHandled || _iosDoubleTapHandled) {
       _iosTripleTapHandled = false;
       return;
     }
