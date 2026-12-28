@@ -114,6 +114,7 @@ class _RawTouchGestureDetectorRegionState
   DateTime? _iosLastTapUpAt;
   Offset _iosLastTapUpPos = Offset.zero;
   bool _iosTripleTapHandled = false;
+  bool _iosDoubleTapHandled = false;
   Offset _iosThreeFingerDelta = Offset.zero;
   bool _iosThreeFingerSwitched = false;
   _IosTwoFingerGesture _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
@@ -134,6 +135,11 @@ class _RawTouchGestureDetectorRegionState
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
+  Future<void> _sendIosDoubleClick() async {
+    await inputModel.tap(MouseButtons.left);
+    await inputModel.tap(MouseButtons.left);
+  }
+
   Future<void> _sendIosTripleClick() async {
     await inputModel.tap(MouseButtons.left);
     await inputModel.tap(MouseButtons.left);
@@ -143,6 +149,7 @@ class _RawTouchGestureDetectorRegionState
   void _onIosPointerDown(PointerDownEvent e) {
     if (!isIOS || widget.isCamera || ffiModel.isPeerMobile) return;
     _iosTripleTapHandled = false;
+    _iosDoubleTapHandled = false;
     _iosActivePointers.add(e.pointer);
     if (_iosActivePointers.length > 1) {
       _iosTapCount = 0;
@@ -166,8 +173,8 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     final now = DateTime.now();
-    final isQuickTap = now.difference(downAt).inMilliseconds <= 250 &&
-        (e.localPosition - downPos).distance <= 24.0;
+    final isQuickTap = now.difference(downAt).inMilliseconds <= 350 &&
+        (e.localPosition - downPos).distance <= 30.0;
     if (!isQuickTap) {
       _iosTapCount = 0;
       _iosLastTapUpAt = null;
@@ -175,17 +182,21 @@ class _RawTouchGestureDetectorRegionState
     }
     final lastUp = _iosLastTapUpAt;
     if (lastUp != null &&
-        now.difference(lastUp).inMilliseconds <= 450 &&
-        (e.localPosition - _iosLastTapUpPos).distance <= 48.0) {
+        now.difference(lastUp).inMilliseconds <= 650 &&
+        (e.localPosition - _iosLastTapUpPos).distance <= 60.0) {
       _iosTapCount += 1;
     } else {
       _iosTapCount = 1;
     }
     _iosLastTapUpAt = now;
     _iosLastTapUpPos = e.localPosition;
-    if (_iosTapCount >= 3) {
+    if (_iosTapCount == 2) {
+      _iosDoubleTapHandled = true;
+      _sendIosDoubleClick();
+    } else if (_iosTapCount >= 3) {
       _iosTapCount = 0;
       _iosLastTapUpAt = null;
+      _iosDoubleTapHandled = true;
       _iosTripleTapHandled = true;
       _sendIosTripleClick();
       HapticFeedback.lightImpact();
@@ -308,6 +319,10 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onDoubleTap() async {
+    if (_iosDoubleTapHandled) {
+      _iosDoubleTapHandled = false;
+      return;
+    }
     if (isNotTouchBasedDevice()) {
       return;
     }
