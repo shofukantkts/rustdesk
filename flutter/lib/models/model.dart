@@ -128,6 +128,7 @@ class FfiModel with ChangeNotifier {
   bool _androidDocumentPickerInterruptedConnection = false;
   bool _iosAppBackgrounded = false;
   bool _iosBackgroundInterruptedConnection = false;
+  bool _iosConnectHapticSent = false;
   bool _viewOnly = false;
   bool _showMyCursor = false;
   WeakReference<FFI> parent;
@@ -262,6 +263,7 @@ class FfiModel with ChangeNotifier {
     _androidDocumentPickerActive = false;
     _androidDocumentPickerInterruptedConnection = false;
     _iosBackgroundInterruptedConnection = false;
+    _iosConnectHapticSent = false;
     resetRestartReconnectState();
     clearPermissions();
     waitForImageTimer?.cancel();
@@ -1019,6 +1021,7 @@ class FfiModel with ChangeNotifier {
       return;
     }
     _iosBackgroundInterruptedConnection = false;
+    _iosConnectHapticSent = false;
     _timer?.cancel();
     _timer = null;
     _reconnects = 1;
@@ -1167,6 +1170,7 @@ class FfiModel with ChangeNotifier {
       bool forceRelay) {
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
+    _iosConnectHapticSent = false;
     _cancelPendingMonitorRestore();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
@@ -1501,6 +1505,10 @@ class FfiModel with ChangeNotifier {
             () => parent.target?._applyPendingMonitorRestore());
       }
       if (displays.isNotEmpty) {
+        if (isIOS && !_iosConnectHapticSent) {
+          _iosConnectHapticSent = true;
+          HapticFeedback.lightImpact();
+        }
         _reconnects = 1;
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();

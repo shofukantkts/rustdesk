@@ -738,6 +738,7 @@ class _RawTouchGestureDetectorRegionState
     if (steps != 0) {
       _iosTwoFingerScrollIntegral -= steps;
       inputModel.scroll(steps);
+      HapticFeedback.selectionClick();
     }
   }
 
@@ -824,9 +825,11 @@ class _RawTouchGestureDetectorRegionState
           _mouseScrollIntegral += d.delta.dy / 4;
           if (_mouseScrollIntegral > 1) {
             inputModel.scroll(1);
+            if (isIOS) HapticFeedback.selectionClick();
             _mouseScrollIntegral = 0;
           } else if (_mouseScrollIntegral < -1) {
             inputModel.scroll(-1);
+            if (isIOS) HapticFeedback.selectionClick();
             _mouseScrollIntegral = 0;
           }
         };
