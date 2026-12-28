@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 
@@ -32,11 +33,13 @@ class RemoteKeyboardPanel extends StatefulWidget {
 }
 
 class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
-  static const _headerHeight = 56.0;
-  static const _headerColor = Color(0xFF272730);
-  static const _panelColor = Color(0xFF050509);
-  static const _keyColor = Color(0xFF282830);
-  static const _selectedColor = Color(0xFF5A9BFF);
+  static const _headerHeight = 48.0;
+  static const _headerColor = Color(0xFF1F1F26);
+  static const _panelColor = Color(0xFF0E0E13);
+  static const _keyColor = Color(0xFF2B2B34);
+  static const _keyBorderColor = Color(0x1FFFFFFF);
+  static const _selectedColor = Color(0xFF3B82F6);
+  final Set<String> _heldModifiers = <String>{};
   static const _shiftedKeys = <String, String>{
     'VK_1': '!',
     'VK_2': '@',
@@ -108,8 +111,34 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   @override
   void dispose() {
     _keyRepeatTimer?.cancel();
+    _releaseHeldModifiers();
     _pageController.dispose();
     super.dispose();
+  }
+
+  void _releaseHeldModifiers() {
+    if (_heldModifiers.isEmpty) return;
+    for (final key in _heldModifiers.toList()) {
+      _setModifierState(key, false);
+    }
+    _heldModifiers.clear();
+  }
+
+  void _setModifierState(String key, bool pressed) {
+    switch (key) {
+      case 'VK_CONTROL':
+        widget.inputModel.ctrl = pressed;
+        break;
+      case 'VK_SHIFT':
+        widget.inputModel.shift = pressed;
+        break;
+      case 'VK_MENU':
+        widget.inputModel.alt = pressed;
+        break;
+      case 'Meta':
+        widget.inputModel.command = pressed;
+        break;
+    }
   }
 
   double _panelHeight(BuildContext context) {
@@ -291,25 +320,28 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
       final compact = constraints.maxWidth < 600;
       return GridView.builder(
         padding:
-            EdgeInsets.fromLTRB(compact ? 8 : 32, 10, compact ? 8 : 32, 24),
+            EdgeInsets.fromLTRB(compact ? 10 : 24, 10, compact ? 10 : 24, 18),
         physics: const BouncingScrollPhysics(),
         itemCount: shortcuts.length,
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: columns,
-          crossAxisSpacing: 10,
-          mainAxisSpacing: 10,
-          childAspectRatio: compact ? 1.35 : 1.65,
+          crossAxisSpacing: 8,
+          mainAxisSpacing: 8,
+          childAspectRatio: compact ? 1.85 : 2.15,
         ),
         itemBuilder: (context, index) {
           final shortcut = shortcuts[index];
           return Material(
             color: _keyColor,
-            borderRadius: BorderRadius.circular(6),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: const BorderSide(color: _keyBorderColor, width: 0.5),
+            ),
             child: InkWell(
-              borderRadius: BorderRadius.circular(6),
+              borderRadius: BorderRadius.circular(10),
               onTap: shortcut.onPressed,
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
@@ -317,17 +349,22 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
                       fit: BoxFit.scaleDown,
                       child: Text(
                         shortcut.label,
-                        style:
-                            const TextStyle(color: Colors.white, fontSize: 21),
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: compact ? 15 : 17,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 2),
+                    const SizedBox(height: 3),
                     FittedBox(
                       fit: BoxFit.scaleDown,
                       child: Text(
                         shortcut.description,
-                        style:
-                            const TextStyle(color: Colors.white, fontSize: 16),
+                        style: TextStyle(
+                          color: const Color(0xFFCBD5E1),
+                          fontSize: compact ? 12 : 13,
+                        ),
                       ),
                     ),
                   ],
@@ -406,9 +443,9 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
           Expanded(
             child: Padding(
               padding: EdgeInsets.symmetric(horizontal: keySpacing),
-              child: _keyCap(
+              child: _modifierKeyCap(
                 modifier.$1,
-                onTap: () => _toggleModifier(modifier.$2),
+                keyCode: modifier.$2,
                 active: modifier.$3,
               ),
             ),
@@ -418,12 +455,13 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
 
     if (compact) {
       return SizedBox(
-        height: 82,
+        height: 70,
         child: Padding(
           padding: EdgeInsets.symmetric(horizontal: sidePadding, vertical: 2),
           child: Column(
             children: [
-              SizedBox(height: 36, child: _buildCombinedKeyToggle()),
+              SizedBox(height: 30, child: _buildCombinedKeyToggle()),
+              const SizedBox(height: 3),
               Expanded(child: modifierRow),
             ],
           ),
@@ -432,12 +470,12 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     }
 
     return SizedBox(
-      height: 48,
+      height: 42,
       child: Padding(
         padding: EdgeInsets.symmetric(horizontal: sidePadding, vertical: 3),
         child: Row(
           children: [
-            SizedBox(width: 190, child: _buildCombinedKeyToggle()),
+            SizedBox(width: 170, child: _buildCombinedKeyToggle()),
             Expanded(child: modifierRow),
           ],
         ),
@@ -551,15 +589,17 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
                         flex: key.flex,
                         child: Padding(
                           padding: EdgeInsets.symmetric(horizontal: keySpacing),
-                          child: _keyCap(
-                            key.label,
-                            onTap: () => key.key == 'VK_SHIFT'
-                                ? _toggleModifier(key.key)
-                                : _sendKey(key.key),
-                            active: key.key == 'VK_SHIFT' &&
-                                widget.inputModel.shift,
-                            repeat: key.repeat,
-                          ),
+                          child: key.key == 'VK_SHIFT'
+                              ? _modifierKeyCap(
+                                  key.label,
+                                  keyCode: key.key,
+                                  active: widget.inputModel.shift,
+                                )
+                              : _keyCap(
+                                  key.label,
+                                  onTap: () => _sendKey(key.key),
+                                  repeat: key.repeat,
+                                ),
                         ),
                       ),
                   ],
@@ -571,6 +611,65 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     );
   }
 
+  Widget _modifierKeyCap(String label,
+      {required String keyCode, bool active = false}) {
+    final isHeld = _heldModifiers.contains(keyCode);
+    final highlighted = active || isHeld;
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (_) {
+        if (_combinedKeyMode) return;
+        HapticFeedback.selectionClick();
+        setState(() {
+          _heldModifiers.add(keyCode);
+          _setModifierState(keyCode, true);
+        });
+      },
+      onPointerUp: (_) {
+        if (_combinedKeyMode) return;
+        setState(() {
+          _heldModifiers.remove(keyCode);
+          _setModifierState(keyCode, false);
+        });
+      },
+      onPointerCancel: (_) {
+        if (_combinedKeyMode) return;
+        setState(() {
+          _heldModifiers.remove(keyCode);
+          _setModifierState(keyCode, false);
+        });
+      },
+      child: Material(
+        color: highlighted ? _selectedColor : _keyColor,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(
+            color: highlighted ? _selectedColor : _keyBorderColor,
+            width: 0.5,
+          ),
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: _combinedKeyMode ? () => _toggleModifier(keyCode) : null,
+          child: Center(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                label,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _keyCap(String label,
       {required VoidCallback onTap, bool active = false, bool repeat = false}) {
     return Listener(
@@ -578,9 +677,15 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
       onPointerCancel: repeat ? (_) => _stopKeyRepeat() : null,
       child: Material(
         color: active ? _selectedColor : _keyColor,
-        borderRadius: BorderRadius.circular(6),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(
+            color: active ? _selectedColor : _keyBorderColor,
+            width: 0.5,
+          ),
+        ),
         child: InkWell(
-          borderRadius: BorderRadius.circular(6),
+          borderRadius: BorderRadius.circular(8),
           onTap: onTap,
           onLongPress: repeat ? () => _startKeyRepeat(onTap) : null,
           child: Center(
@@ -589,7 +694,11 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
               child: Text(
                 label,
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white, fontSize: 20),
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
             ),
           ),
