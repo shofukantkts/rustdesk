@@ -660,6 +660,12 @@ pub fn session_input_string(session_id: SessionID, value: String) {
     }
 }
 
+pub fn session_send_clipboard_image(session_id: SessionID, png_bytes: Vec<u8>) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.send_clipboard_image(png_bytes);
+    }
+}
+
 // chat_client_mode
 pub fn session_send_chat(session_id: SessionID, text: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {

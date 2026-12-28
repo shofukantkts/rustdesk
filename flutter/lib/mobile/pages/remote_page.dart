@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -568,6 +570,31 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.canvasModel.setMobileBottomOverlayHeight(height);
   }
 
+  Future<void> _pasteMediaToRemoteClipboard() async {
+    try {
+      final picker = ImagePicker();
+      final file = await picker.pickImage(source: ImageSource.gallery);
+      if (file == null) return;
+      final rawBytes = await file.readAsBytes();
+      final codec = await ui.instantiateImageCodec(rawBytes);
+      final frame = await codec.getNextFrame();
+      final pngData =
+          await frame.image.toByteData(format: ui.ImageByteFormat.png);
+      frame.image.dispose();
+      if (pngData == null) return;
+      final pngBytes = pngData.buffer.asUint8List();
+      await bind.sessionSendClipboardImage(
+          sessionId: sessionId, pngBytes: pngBytes);
+      HapticFeedback.lightImpact();
+      await Future.delayed(const Duration(milliseconds: 150));
+      final isMac = gFFI.ffiModel.pi.platform == kPeerPlatformMacOS;
+      sendIosQuickChord(inputModel, 'VK_V', ctrl: !isMac, command: isMac);
+      showToast(translate('Copied'));
+    } catch (e) {
+      debugPrint('pasteMediaToRemoteClipboard failed: $e');
+    }
+  }
+
   Widget _bottomWidget() {
     if (_showKeyboardPanel && _supportsRemoteKeyboardPanel) {
       return Padding(
@@ -640,6 +667,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   onTap: () {
                     Navigator.pop(sheetContext);
                     setState(() => _showGestureHelp = !_showGestureHelp);
+                  },
+                ),
+              if (!ffiModel.viewOnly && ffiModel.keyboard)
+                ListTile(
+                  leading: const Icon(Icons.photo_library_outlined,
+                      color: Colors.white),
+                  title: const Text(
+                    '粘贴图片到远程',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    _pasteMediaToRemoteClipboard();
                   },
                 ),
               if (!ffiModel.viewOnly && ffiModel.keyboard)

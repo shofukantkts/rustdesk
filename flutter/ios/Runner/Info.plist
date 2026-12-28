@@ -73,7 +73,7 @@
   <key>NSCameraUsageDescription</key>
   <string>This app needs camera access to scan QR codes</string>
   <key>NSPhotoLibraryUsageDescription</key>
-  <string>This app needs photo library access to get QR codes from image</string>
+  <string>This app needs photo library access to paste selected images to the remote clipboard</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>

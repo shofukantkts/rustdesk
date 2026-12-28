@@ -910,6 +910,19 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg_out));
     }
 
+    pub fn send_clipboard_image(&self, png_bytes: Vec<u8>) {
+        if png_bytes.is_empty() {
+            return;
+        }
+        let mut cb = Clipboard::new();
+        cb.compress = false;
+        cb.content = png_bytes.into();
+        cb.format = ClipboardFormat::ImagePng.into();
+        let mut msg_out = Message::new();
+        msg_out.set_clipboard(cb);
+        self.send(Data::Message(msg_out));
+    }
+
     #[cfg(any(target_os = "ios"))]
     pub fn handle_flutter_raw_key_event(
         &self,
