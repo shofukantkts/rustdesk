@@ -134,26 +134,10 @@ class _RawTouchGestureDetectorRegionState
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
-  void _sendIosSelectAll() {
-    final isMac = ffiModel.pi.platform == kPeerPlatformMacOS;
-    final saved = (
-      inputModel.ctrl,
-      inputModel.shift,
-      inputModel.alt,
-      inputModel.command,
-    );
-    inputModel.ctrl = !isMac;
-    inputModel.shift = false;
-    inputModel.alt = false;
-    inputModel.command = isMac;
-    try {
-      inputModel.inputKey('VK_A');
-    } finally {
-      inputModel.ctrl = saved.$1;
-      inputModel.shift = saved.$2;
-      inputModel.alt = saved.$3;
-      inputModel.command = saved.$4;
-    }
+  Future<void> _sendIosTripleClick() async {
+    await inputModel.tap(MouseButtons.left);
+    await inputModel.tap(MouseButtons.left);
+    await inputModel.tap(MouseButtons.left);
   }
 
   void _onIosPointerDown(PointerDownEvent e) {
@@ -203,7 +187,7 @@ class _RawTouchGestureDetectorRegionState
       _iosTapCount = 0;
       _iosLastTapUpAt = null;
       _iosTripleTapHandled = true;
-      _sendIosSelectAll();
+      _sendIosTripleClick();
       HapticFeedback.lightImpact();
     }
   }
