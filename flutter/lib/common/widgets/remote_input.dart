@@ -107,6 +107,11 @@ class _RawTouchGestureDetectorRegionState
   Offset _doubleFinerTapPosition = Offset.zero;
   bool _iosLongPressDragActive = false;
   Offset _iosLastLongPressDragPos = Offset.zero;
+  DateTime? _iosLastDoubleTapAt;
+  Offset _iosLastDoubleTapPos = Offset.zero;
+  bool _iosTripleTapHandled = false;
+  Offset _iosThreeFingerDelta = Offset.zero;
+  bool _iosThreeFingerSwitched = false;
   _IosTwoFingerGesture _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
   Offset _iosTwoFingerDelta = Offset.zero;
   double _iosTwoFingerScrollIntegral = 0;
@@ -146,6 +151,37 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTapDown(TapDownDetails d) async {
+    if (isIOS && !widget.isCamera && !ffiModel.isPeerMobile) {
+      final lastDouble = _iosLastDoubleTapAt;
+      if (lastDouble != null &&
+          DateTime.now().difference(lastDouble).inMilliseconds <= 400 &&
+          (d.localPosition - _iosLastDoubleTapPos).distance <= 40.0) {
+        _iosLastDoubleTapAt = null;
+        final isMac = ffiModel.pi.platform == kPeerPlatformMacOS;
+        final saved = (
+          inputModel.ctrl,
+          inputModel.shift,
+          inputModel.alt,
+          inputModel.command,
+        );
+        inputModel.ctrl = !isMac;
+        inputModel.shift = false;
+        inputModel.alt = false;
+        inputModel.command = isMac;
+        try {
+          inputModel.inputKey('VK_A');
+        } finally {
+          inputModel.ctrl = saved.$1;
+          inputModel.shift = saved.$2;
+          inputModel.alt = saved.$3;
+          inputModel.command = saved.$4;
+        }
+        await HapticFeedback.lightImpact();
+        _iosTripleTapHandled = true;
+        _lastTapDownDetails = null;
+        return;
+      }
+    }
     lastDeviceKind = d.kind;
     _lastTapDownGlobalPosition = d.globalPosition;
     if (isNotTouchBasedDevice()) {
@@ -161,6 +197,10 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTapUp(TapUpDetails d) async {
+    if (_iosTripleTapHandled) {
+      _lastTapDownDetails = null;
+      return;
+    }
     final TapDownDetails? lastTapDownDetails = _lastTapDownDetails;
     _lastTapDownDetails = null;
     if (isNotTouchBasedDevice()) {
@@ -184,6 +224,10 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTap() async {
+    if (_iosTripleTapHandled) {
+      _iosTripleTapHandled = false;
+      return;
+    }
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -235,6 +279,10 @@ class _RawTouchGestureDetectorRegionState
     }
     await inputModel.tap(MouseButtons.left);
     await inputModel.tap(MouseButtons.left);
+    if (isIOS && !widget.isCamera && !ffiModel.isPeerMobile) {
+      _iosLastDoubleTapAt = DateTime.now();
+      _iosLastDoubleTapPos = _lastPosOfDoubleTapDown;
+    }
   }
 
   onLongPressDown(LongPressDownDetails d) async {
@@ -668,9 +716,52 @@ class _RawTouchGestureDetectorRegionState
   }
 
   get onHoldDragCancel => null;
+  void _sendIosAppSwitch({required bool reverse}) {
+    final isMac = ffiModel.pi.platform == kPeerPlatformMacOS;
+    final saved = (
+      inputModel.ctrl,
+      inputModel.shift,
+      inputModel.alt,
+      inputModel.command,
+    );
+    inputModel.ctrl = false;
+    inputModel.shift = reverse;
+    inputModel.alt = !isMac;
+    inputModel.command = isMac;
+    try {
+      inputModel.inputKey('VK_TAB');
+    } finally {
+      inputModel.ctrl = saved.$1;
+      inputModel.shift = saved.$2;
+      inputModel.alt = saved.$3;
+      inputModel.command = saved.$4;
+    }
+  }
+
+  get onThreeFingerVerticalDragStart => ffi.ffiModel.isPeerAndroid
+      ? null
+      : (DragStartDetails d) {
+          _iosThreeFingerDelta = Offset.zero;
+          _iosThreeFingerSwitched = false;
+        };
+
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
       ? null
-      : (d) {
+      : (DragUpdateDetails d) {
+          if (isIOS && !widget.isCamera) {
+            _iosThreeFingerDelta += d.delta;
+            final dx = _iosThreeFingerDelta.dx.abs();
+            final dy = _iosThreeFingerDelta.dy.abs();
+            if (!_iosThreeFingerSwitched && dx >= 36.0 && dx > dy * 1.1) {
+              _iosThreeFingerSwitched = true;
+              HapticFeedback.lightImpact();
+              _sendIosAppSwitch(reverse: _iosThreeFingerDelta.dx < 0);
+              return;
+            }
+            if (_iosThreeFingerSwitched || dx >= dy) {
+              return;
+            }
+          }
           _mouseScrollIntegral += d.delta.dy / 4;
           if (_mouseScrollIntegral > 1) {
             inputModel.scroll(1);
@@ -737,6 +828,7 @@ class _RawTouchGestureDetectorRegionState
           ..onTwoFingerScaleStart = onTwoFingerScaleStart
           ..onTwoFingerScaleUpdate = onTwoFingerScaleUpdate
           ..onTwoFingerScaleEnd = onTwoFingerScaleEnd
+          ..onThreeFingerVerticalDragStart = onThreeFingerVerticalDragStart
           ..onThreeFingerVerticalDragUpdate = onThreeFingerVerticalDragUpdate;
       }),
     };

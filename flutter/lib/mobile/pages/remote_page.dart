@@ -1545,8 +1545,9 @@ void showOptions(
   }
 
   List<TToggleMenu> privacyModeList = [];
-  if ((gFFI.ffiModel.pi.features.privacyMode && gFFI.ffiModel.keyboard) ||
-      privacyModeState.isNotEmpty) {
+  if (!isIOS &&
+      ((gFFI.ffiModel.pi.features.privacyMode && gFFI.ffiModel.keyboard) ||
+          privacyModeState.isNotEmpty)) {
     privacyModeList = toolbarPrivacyMode(privacyModeState, context, id, gFFI);
     if (privacyModeList.length == 1) {
       displayToggles.add(privacyModeList[0]);
@@ -1696,7 +1697,7 @@ void showOptions(
 }
 
 TTextMenu? getVirtualDisplayMenu(FFI ffi, String id) {
-  if (!showVirtualDisplayMenu(ffi)) {
+  if (isIOS || !showVirtualDisplayMenu(ffi)) {
     return null;
   }
   return TTextMenu(
