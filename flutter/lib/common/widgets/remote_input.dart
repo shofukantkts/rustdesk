@@ -592,23 +592,31 @@ class _RawTouchGestureDetectorRegionState
   }
 
   _IosTwoFingerGesture _classifyIosTwoFingerGesture(ScaleUpdateDetails d) {
-    const movementSlop = 18.0;
-    const directionRatio = 1.4;
-    const scrollScaleSlop = 0.018;
-    const pinchScaleSlop = 0.035;
+    const movementSlop = 12.0;
+    const directionRatio = 1.0;
+    const scrollScaleSlop = 0.08;
+    const pinchScaleSlop = 0.12;
 
     final dx = _iosTwoFingerDelta.dx.abs();
     final dy = _iosTwoFingerDelta.dy.abs();
     final scaleChange = (d.scale - 1).abs();
     final verticalIntent = dy >= movementSlop && dy >= dx * directionRatio;
+    final atFitScale =
+        ffi.canvasModel.scale <= (ffi.imageModel.minScale + 0.02);
 
-    // Lock one intent for the rest of this two-finger contact. A vertical
-    // drag only becomes a wheel event while the span stays near its start.
+    // Prefer intentional pinch only once span changes noticeably.
+    if (scaleChange >= pinchScaleSlop) {
+      return _IosTwoFingerGesture.pinch;
+    }
+    // Lock natural two-finger vertical swipes to remote wheel scrolling,
+    // allowing modest span jitter from finger movement.
     if (verticalIntent && scaleChange <= scrollScaleSlop) {
       return _IosTwoFingerGesture.verticalScroll;
     }
-    if (scaleChange >= pinchScaleSlop) {
-      return _IosTwoFingerGesture.pinch;
+    // When not zoomed in, there is nothing to pan; treat two-finger movement
+    // as wheel scrolling unless it becomes a clear pinch.
+    if (atFitScale && _iosTwoFingerDelta.distance >= movementSlop) {
+      return _IosTwoFingerGesture.verticalScroll;
     }
     if (_iosTwoFingerDelta.distance >= movementSlop &&
         scaleChange <= scrollScaleSlop) {
