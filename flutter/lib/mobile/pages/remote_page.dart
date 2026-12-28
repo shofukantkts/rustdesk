@@ -80,6 +80,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   RemoteKeyboardTab _keyboardTab = RemoteKeyboardTab.inputMethod;
   bool _iosQuickBarCollapsed = false;
   bool _iosDirectAsciiInput = true;
+  bool _iosShowStatusHud = true;
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
@@ -530,7 +531,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void _showIosQuickActions() {
     final ffiModel = gFFI.ffiModel;
     final isTouch = ffiModel.touchMode;
-    final qm = gFFI.qualityMonitorModel;
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: const Color(0xFF1E1E1E),
@@ -600,7 +600,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 ),
               ListTile(
                 leading: Icon(
-                  qm.show ? Icons.speed : Icons.speed_outlined,
+                  _iosShowStatusHud ? Icons.speed : Icons.speed_outlined,
                   color: Colors.white,
                 ),
                 title: Text(
@@ -608,19 +608,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   style: const TextStyle(color: Colors.white),
                 ),
                 trailing: Switch(
-                  value: qm.show,
-                  onChanged: (_) async {
+                  value: _iosShowStatusHud,
+                  onChanged: (value) {
+                    setState(() => _iosShowStatusHud = value);
                     Navigator.pop(sheetContext);
-                    await bind.sessionToggleOption(
-                        sessionId: sessionId, value: 'show-quality-monitor');
-                    qm.checkShowQualityMonitor(sessionId);
                   },
                 ),
-                onTap: () async {
+                onTap: () {
+                  setState(() => _iosShowStatusHud = !_iosShowStatusHud);
                   Navigator.pop(sheetContext);
-                  await bind.sessionToggleOption(
-                      sessionId: sessionId, value: 'show-quality-monitor');
-                  qm.checkShowQualityMonitor(sessionId);
                 },
               ),
               ListTile(
@@ -877,6 +873,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 child: IosStatusHud(
                   qualityMonitorModel: gFFI.qualityMonitorModel,
                   ffiModel: gFFI.ffiModel,
+                  visible: _iosShowStatusHud,
                 ),
               )
             else

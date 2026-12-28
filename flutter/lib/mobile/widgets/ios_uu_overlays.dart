@@ -53,15 +53,18 @@ void sendIosSwitchWindows(InputModel inputModel, {required bool isMac}) {
 }
 
 /// Compact top-left live status HUD modeled after UU Remote's iOS overlay.
-/// Controlled by the existing [QualityMonitorModel.show] toggle.
+/// Transparent background with subtle text shadow so it stays legible on both
+/// light and dark remote content without blocking the screen.
 class IosStatusHud extends StatefulWidget {
   final QualityMonitorModel qualityMonitorModel;
   final FfiModel ffiModel;
+  final bool visible;
 
   const IosStatusHud({
     Key? key,
     required this.qualityMonitorModel,
     required this.ffiModel,
+    this.visible = true,
   }) : super(key: key);
 
   @override
@@ -72,11 +75,20 @@ class _IosStatusHudState extends State<IosStatusHud> {
   final Stopwatch _stopwatch = Stopwatch()..start();
   Timer? _tickTimer;
 
+  static const Color _textColor = Color(0xFFD0D5DD);
+  static const List<Shadow> _textShadows = [
+    Shadow(
+      color: Color(0xAA000000),
+      blurRadius: 2.5,
+      offset: Offset(0, 0.5),
+    ),
+  ];
+
   @override
   void initState() {
     super.initState();
     _tickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && widget.qualityMonitorModel.show) {
+      if (mounted && widget.visible) {
         setState(() {});
       }
     });
@@ -108,10 +120,10 @@ class _IosStatusHudState extends State<IosStatusHud> {
 
   Color _delayColor(String? delayText) {
     final ms = int.tryParse(delayText ?? '');
-    if (ms == null) return Colors.white;
-    if (ms < 80) return const Color(0xFF4ADE80);
-    if (ms < 150) return const Color(0xFFFBBF24);
-    return const Color(0xFFF87171);
+    if (ms == null) return _textColor;
+    if (ms < 80) return _textColor;
+    if (ms < 150) return const Color(0xFFFDE68A);
+    return const Color(0xFFFCA5A5);
   }
 
   String _transportLabel() {
@@ -128,7 +140,7 @@ class _IosStatusHudState extends State<IosStatusHud> {
     return path;
   }
 
-  Widget _line(String text, {Color color = Colors.white}) {
+  Widget _line(String text, {Color color = _textColor}) {
     return Text(
       text,
       maxLines: 1,
@@ -140,17 +152,18 @@ class _IosStatusHudState extends State<IosStatusHud> {
         fontFamily: 'monospace',
         fontWeight: FontWeight.w500,
         fontFeatures: const [FontFeature.tabularFigures()],
+        shadows: _textShadows,
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    if (!widget.visible) return const SizedBox.shrink();
     return ChangeNotifierProvider.value(
       value: widget.qualityMonitorModel,
       child: Consumer<QualityMonitorModel>(
         builder: (context, qm, _) {
-          if (!qm.show) return const SizedBox.shrink();
           final d = qm.data;
           final fpsIsZero =
               (d.fps ?? '').replaceAll(' ', '').replaceAll('0', '').isEmpty;
@@ -160,17 +173,8 @@ class _IosStatusHudState extends State<IosStatusHud> {
           final bitrateText = _formatBitrate(d.targetBitrate);
 
           return IgnorePointer(
-            child: Container(
-              constraints: const BoxConstraints(maxWidth: 150),
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-              decoration: BoxDecoration(
-                color: Colors.black.withOpacity(0.58),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: Colors.white.withOpacity(0.12),
-                  width: 0.5,
-                ),
-              ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -181,8 +185,7 @@ class _IosStatusHudState extends State<IosStatusHud> {
                   if (d.speed != null && d.speed!.isNotEmpty) _line(d.speed!),
                   _line(delayText, color: _delayColor(fpsIsZero ? '0' : d.delay)),
                   if (bitrateText != null) _line('Max $bitrateText'),
-                  if (d.chroma != null && d.chroma!.isNotEmpty)
-                    _line(d.chroma!, color: Colors.white70),
+                  if (d.chroma != null && d.chroma!.isNotEmpty) _line(d.chroma!),
                 ],
               ),
             ),
