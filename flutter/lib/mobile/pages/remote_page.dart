@@ -78,6 +78,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   var _showEdit = false; // use soft keyboard
   bool _showKeyboardPanel = false;
   RemoteKeyboardTab _keyboardTab = RemoteKeyboardTab.inputMethod;
+  RemoteKeyboardTab _lastKeyboardTab = RemoteKeyboardTab.inputMethod;
   bool _iosQuickBarCollapsed = false;
   bool _iosDirectAsciiInput = true;
   bool _iosShowStatusHud = true;
@@ -419,7 +420,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     inputModel.inputKey(char);
   }
 
-  void openKeyboard() {
+  void openKeyboard({bool forceInputMethod = false}) {
+    if (!forceInputMethod &&
+        _supportsRemoteKeyboardPanel &&
+        _lastKeyboardTab != RemoteKeyboardTab.inputMethod) {
+      _selectKeyboardTab(_lastKeyboardTab);
+      return;
+    }
     final allowWaylandKeyboard =
         mainGetPeerBoolOptionSync(widget.id, kPeerOptionAllowWaylandKeyboard);
     if (shouldShowWaylandKeyboardPrompt(
@@ -449,6 +456,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _textController.text = _value;
     setState(() {
       _keyboardTab = RemoteKeyboardTab.inputMethod;
+      _lastKeyboardTab = RemoteKeyboardTab.inputMethod;
       _showKeyboardPanel = _supportsRemoteKeyboardPanel;
       _showEdit = false;
     });
@@ -473,8 +481,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   void _selectKeyboardTab(RemoteKeyboardTab tab) {
     if (!_supportsRemoteKeyboardPanel) return;
+    _lastKeyboardTab = tab;
     if (tab == RemoteKeyboardTab.inputMethod) {
-      openKeyboard();
+      openKeyboard(forceInputMethod: true);
       return;
     }
     _timer?.cancel();
@@ -717,10 +726,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                 OrientationBuilder(builder: (ctx, orientation) {
                               if (_currentOrientation != orientation) {
                                 Timer(const Duration(milliseconds: 200), () {
+                                  if (!mounted) return;
                                   gFFI.dialogManager
                                       .resetMobileActionsOverlay(ffi: gFFI);
                                   _currentOrientation = orientation;
                                   gFFI.canvasModel.updateViewStyle();
+                                  if (_showKeyboardPanel &&
+                                      _supportsRemoteKeyboardPanel) {
+                                    setState(() {});
+                                  }
                                 });
                               }
                               return Container(

@@ -117,6 +117,7 @@ class _RawTouchGestureDetectorRegionState
   bool _iosDoubleTapHandled = false;
   Offset _iosThreeFingerDelta = Offset.zero;
   bool _iosThreeFingerSwitched = false;
+  bool _iosScrollHapticSent = false;
   _IosTwoFingerGesture _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
   Offset _iosTwoFingerDelta = Offset.zero;
   double _iosTwoFingerScrollIntegral = 0;
@@ -614,6 +615,7 @@ class _RawTouchGestureDetectorRegionState
       _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
       _iosTwoFingerDelta = Offset.zero;
       _iosTwoFingerScrollIntegral = 0;
+      _iosScrollHapticSent = false;
       _iosTwoFingerHadMouseDown =
           _touchModePanStarted && !inputModel.relativeMouseMode.value;
       _scale = 1;
@@ -737,7 +739,10 @@ class _RawTouchGestureDetectorRegionState
     if (steps != 0) {
       _iosTwoFingerScrollIntegral -= steps;
       inputModel.scroll(steps);
-      HapticFeedback.selectionClick();
+      if (!_iosScrollHapticSent) {
+        _iosScrollHapticSent = true;
+        HapticFeedback.selectionClick();
+      }
     }
   }
 
@@ -748,6 +753,7 @@ class _RawTouchGestureDetectorRegionState
       _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
       _iosTwoFingerDelta = Offset.zero;
       _iosTwoFingerScrollIntegral = 0;
+      _iosScrollHapticSent = false;
       _iosTwoFingerHadMouseDown = false;
     }
     if (isNotTouchBasedDevice()) {
@@ -802,6 +808,7 @@ class _RawTouchGestureDetectorRegionState
       : (DragStartDetails d) {
           _iosThreeFingerDelta = Offset.zero;
           _iosThreeFingerSwitched = false;
+          _iosScrollHapticSent = false;
         };
 
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
@@ -824,11 +831,17 @@ class _RawTouchGestureDetectorRegionState
           _mouseScrollIntegral += d.delta.dy / 4;
           if (_mouseScrollIntegral > 1) {
             inputModel.scroll(1);
-            if (isIOS) HapticFeedback.selectionClick();
+            if (isIOS && !_iosScrollHapticSent) {
+              _iosScrollHapticSent = true;
+              HapticFeedback.selectionClick();
+            }
             _mouseScrollIntegral = 0;
           } else if (_mouseScrollIntegral < -1) {
             inputModel.scroll(-1);
-            if (isIOS) HapticFeedback.selectionClick();
+            if (isIOS && !_iosScrollHapticSent) {
+              _iosScrollHapticSent = true;
+              HapticFeedback.selectionClick();
+            }
             _mouseScrollIntegral = 0;
           }
         };
