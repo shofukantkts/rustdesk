@@ -2330,6 +2330,8 @@ class CanvasModel with ChangeNotifier {
   // `isMobileCanvasChanged` is used to avoid canvas reset when changing the input method
   // after showing the soft keyboard.
   bool isMobileCanvasChanged = false;
+  final Map<Orientation, (double x, double y, double scale)>
+      _iosOrientationViewStates = {};
 
   final ScrollController _horizontal = ScrollController();
   final ScrollController _vertical = ScrollController();
@@ -2768,6 +2770,25 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
+  void saveIosOrientationViewState(Orientation orientation) {
+    if (!isIOS) return;
+    _iosOrientationViewStates[orientation] = (_x, _y, _scale);
+  }
+
+  bool restoreIosOrientationViewState(Orientation orientation) {
+    if (!isIOS) return false;
+    final saved = _iosOrientationViewStates[orientation];
+    if (saved == null) return false;
+    _x = saved.$1;
+    _y = saved.$2;
+    _scale = saved.$3;
+    _size = getSize();
+    _clampIosCanvasOffset();
+    isMobileCanvasChanged = true;
+    notifyListeners();
+    return true;
+  }
+
   void _clampIosCanvasOffset() {
     if (!isIOS) return;
     final image = parent.target?.imageModel.image;
@@ -2862,6 +2883,7 @@ class CanvasModel with ChangeNotifier {
     _timerMobileRestoreCanvasOffset?.cancel();
     _offsetBeforeMobileSoftKeyboard = null;
     _scaleBeforeMobileSoftKeyboard = null;
+    _iosOrientationViewStates.clear();
   }
 
   updateScrollPercent() {

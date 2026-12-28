@@ -725,12 +725,23 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             child:
                                 OrientationBuilder(builder: (ctx, orientation) {
                               if (_currentOrientation != orientation) {
+                                final prevOrientation = _currentOrientation;
+                                if (isIOS && prevOrientation != null) {
+                                  gFFI.canvasModel
+                                      .saveIosOrientationViewState(prevOrientation);
+                                }
                                 Timer(const Duration(milliseconds: 200), () {
                                   if (!mounted) return;
                                   gFFI.dialogManager
                                       .resetMobileActionsOverlay(ffi: gFFI);
                                   _currentOrientation = orientation;
-                                  gFFI.canvasModel.updateViewStyle();
+                                  final restored = isIOS &&
+                                      gFFI.canvasModel
+                                          .restoreIosOrientationViewState(
+                                              orientation);
+                                  if (!restored) {
+                                    gFFI.canvasModel.updateViewStyle();
+                                  }
                                   if (_showKeyboardPanel &&
                                       _supportsRemoteKeyboardPanel) {
                                     setState(() {});
