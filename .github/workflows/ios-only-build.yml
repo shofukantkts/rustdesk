@@ -17,6 +17,8 @@ env:
 jobs:
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
+    with:
+      include-flutter-3-44: false
     permissions:
       contents: read
 
