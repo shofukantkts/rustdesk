@@ -189,6 +189,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (isIOS) {
+      if (state == AppLifecycleState.paused ||
+          state == AppLifecycleState.inactive) {
+        gFFI.ffiModel.setIosAppBackgrounded(true);
+      } else if (state == AppLifecycleState.resumed) {
+        gFFI.ffiModel.onIosAppResumed();
+      }
+    }
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
     }

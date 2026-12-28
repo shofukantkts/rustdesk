@@ -105,6 +105,8 @@ class _RawTouchGestureDetectorRegionState
   Offset _lastPosOfDoubleTapDown = Offset.zero;
   bool _touchModePanStarted = false;
   Offset _doubleFinerTapPosition = Offset.zero;
+  bool _iosLongPressDragActive = false;
+  Offset _iosLastLongPressDragPos = Offset.zero;
   _IosTwoFingerGesture _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
   Offset _iosTwoFingerDelta = Offset.zero;
   double _iosTwoFingerScrollIntegral = 0;
@@ -254,6 +256,7 @@ class _RawTouchGestureDetectorRegionState
       }
     } else {
       _lastTapDownPositionForMouseMode = d.localPosition;
+      _cacheLongPressPosition = d.localPosition;
     }
   }
 
@@ -261,8 +264,20 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
+    if (_iosLongPressDragActive) {
+      _iosLongPressDragActive = false;
+      await inputModel.sendMouse('up', MouseButtons.left);
+      return;
+    }
     if (handleTouch) {
       await inputModel.tapUp(MouseButtons.left);
+    }
+  }
+
+  onLongPressCancel() async {
+    if (_iosLongPressDragActive) {
+      _iosLongPressDragActive = false;
+      await inputModel.sendMouse('up', MouseButtons.left);
     }
   }
 
@@ -272,6 +287,24 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (!ffi.ffiModel.isPeerMobile) {
+      // On iOS, long-press starts a left-button drag with haptic feedback
+      // (instead of right-click; two-finger tap triggers right-click).
+      if (isIOS && !widget.isCamera) {
+        if (handleTouch) {
+          final isMoved = await ffi.cursorModel
+              .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
+          if (!isMoved) {
+            return;
+          }
+        } else if (shouldBlockMouseModeEvent()) {
+          return;
+        }
+        await HapticFeedback.mediumImpact();
+        _iosLongPressDragActive = true;
+        _iosLastLongPressDragPos = _cacheLongPressPosition;
+        await inputModel.sendMouse('down', MouseButtons.left);
+        return;
+      }
       if (handleTouch) {
         final isMoved = await ffi.cursorModel
             .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
@@ -292,7 +325,20 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onLongPressMoveUpdate(LongPressMoveUpdateDetails d) async {
-    if (!ffiModel.isPeerMobile || isNotTouchBasedDevice()) {
+    if (isNotTouchBasedDevice()) {
+      return;
+    }
+    if (_iosLongPressDragActive) {
+      final delta = d.localPosition - _iosLastLongPressDragPos;
+      _iosLastLongPressDragPos = d.localPosition;
+      if (inputModel.relativeMouseMode.value) {
+        await inputModel.sendMobileRelativeMouseMove(delta.dx, delta.dy);
+      } else {
+        await ffi.cursorModel.updatePan(delta, d.localPosition, handleTouch);
+      }
+      return;
+    }
+    if (!ffiModel.isPeerMobile) {
       return;
     }
     if (handleTouch) {
@@ -651,6 +697,7 @@ class _RawTouchGestureDetectorRegionState
         instance
           ..onLongPressDown = onLongPressDown
           ..onLongPressUp = onLongPressUp
+          ..onLongPressCancel = onLongPressCancel
           ..onLongPress = onLongPress
           ..onLongPressMoveUpdate = onLongPressMoveUpdate;
       }),

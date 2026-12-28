@@ -126,6 +126,8 @@ class FfiModel with ChangeNotifier {
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
   bool _androidDocumentPickerInterruptedConnection = false;
+  bool _iosAppBackgrounded = false;
+  bool _iosBackgroundInterruptedConnection = false;
   bool _viewOnly = false;
   bool _showMyCursor = false;
   WeakReference<FFI> parent;
@@ -259,6 +261,7 @@ class FfiModel with ChangeNotifier {
     _timer = null;
     _androidDocumentPickerActive = false;
     _androidDocumentPickerInterruptedConnection = false;
+    _iosBackgroundInterruptedConnection = false;
     resetRestartReconnectState();
     clearPermissions();
     waitForImageTimer?.cancel();
@@ -1000,6 +1003,24 @@ class FfiModel with ChangeNotifier {
     reconnect(parent.target!.dialogManager, sessionId, false);
   }
 
+  void setIosAppBackgrounded(bool backgrounded) {
+    if (!isIOS) return;
+    _iosAppBackgrounded = backgrounded;
+  }
+
+  void onIosAppResumed() {
+    if (!isIOS) return;
+    _iosAppBackgrounded = false;
+    if (!_iosBackgroundInterruptedConnection || parent.target?.closed == true) {
+      return;
+    }
+    _iosBackgroundInterruptedConnection = false;
+    _timer?.cancel();
+    _timer = null;
+    _reconnects = 1;
+    reconnect(parent.target!.dialogManager, sessionId, false);
+  }
+
   /// Auto-retry check for "Remote desktop is offline" error.
   /// returns true to auto-retry, false otherwise.
   bool shouldAutoRetryOnOffline(
@@ -1067,6 +1088,28 @@ class FfiModel with ChangeNotifier {
   showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
       {bool? hasCancel}) async {
+    if (isIOS && _pi.isSet.isTrue && hasRetry) {
+      if (_iosAppBackgrounded) {
+        _iosBackgroundInterruptedConnection = true;
+      }
+      _timer?.cancel();
+      _timer = null;
+      dialogManager.dismissAll();
+      dialogManager.showLoading(translate('Connecting...'),
+          onCancel: closeConnection);
+      if (_reconnects <= 1) {
+        _reconnects = 2;
+        reconnect(dialogManager, sessionId, false);
+      } else {
+        final delay = min(_reconnects, 8);
+        _reconnects = min(_reconnects * 2, 8);
+        _timer = Timer(Duration(seconds: delay), () {
+          if (parent.target?.closed == true) return;
+          reconnect(dialogManager, sessionId, false);
+        });
+      }
+      return;
+    }
     final noteAllowed = parent.target != null &&
         allowAskForNoteAtEndOfConnection(parent.target, false) &&
         (title == "Connection Error" || type == "restarting");
@@ -2032,7 +2075,7 @@ class ImageModel with ChangeNotifier {
     final size = parent.target!.canvasModel.getSize();
     final xscale = size.width / _image!.width;
     final yscale = size.height / _image!.height;
-    return min(xscale, yscale) / 1.5;
+    return isIOS ? min(xscale, yscale) : min(xscale, yscale) / 1.5;
   }
 
   updateUserTextureRender() {
@@ -2713,8 +2756,30 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
+  void _clampIosCanvasOffset() {
+    if (!isIOS) return;
+    final image = parent.target?.imageModel.image;
+    if (image == null) return;
+    final size = getSize();
+    final scaledW = image.width * _scale;
+    final scaledH = image.height * _scale;
+    if (scaledW <= size.width) {
+      _x = (size.width - scaledW) / 2;
+    } else {
+      _x = _x.clamp(size.width - scaledW, 0.0).toDouble();
+    }
+    final adjust = getAdjustY();
+    if (scaledH <= size.height) {
+      _y = (size.height - scaledH) / 2 - adjust;
+    } else {
+      final top = (_y + adjust).clamp(size.height - scaledH, 0.0).toDouble();
+      _y = top - adjust;
+    }
+  }
+
   panX(double dx) {
     _x += dx;
+    _clampIosCanvasOffset();
     if (isMobile) {
       isMobileCanvasChanged = true;
     }
@@ -2732,6 +2797,7 @@ class CanvasModel with ChangeNotifier {
 
   panY(double dy) {
     _y += dy;
+    _clampIosCanvasOffset();
     if (isMobile) {
       isMobileCanvasChanged = true;
     }
@@ -2754,6 +2820,7 @@ class CanvasModel with ChangeNotifier {
     // (focalPoint.dy - _y_1 - adjust) / s1 + displayOriginY = (focalPoint.dy - _y_2 - adjust) / s2 + displayOriginY
     // _y_2 = focalPoint.dy - adjust - (focalPoint.dy - _y_1 - adjust) / s1 * s2
     _y = focalPoint.dy - adjust - (focalPoint.dy - _y - adjust) / s * _scale;
+    _clampIosCanvasOffset();
     if (isMobile) {
       isMobileCanvasChanged = true;
     }
