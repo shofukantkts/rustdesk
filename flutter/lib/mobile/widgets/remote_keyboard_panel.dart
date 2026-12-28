@@ -33,7 +33,7 @@ class RemoteKeyboardPanel extends StatefulWidget {
 }
 
 class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
-  static const _headerHeight = 48.0;
+  static const _headerHeight = 40.0;
   static const _headerColor = Color(0xFF1F1F26);
   static const _panelColor = Color(0xFF0E0E13);
   static const _keyColor = Color(0xFF2B2B34);
@@ -149,8 +149,8 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     final portrait = media.size.height > media.size.width;
     final maxHeight = math.max(_headerHeight, availableHeight - 72.0);
     final preferredHeight = math.min(
-        availableHeight * (portrait ? 0.58 : 0.72), portrait ? 520.0 : 360.0);
-    final minimumHeight = math.min(portrait ? 360.0 : 220.0, maxHeight);
+        availableHeight * (portrait ? 0.40 : 0.54), portrait ? 320.0 : 240.0);
+    final minimumHeight = math.min(portrait ? 240.0 : 180.0, maxHeight);
     return preferredHeight.clamp(minimumHeight, maxHeight).toDouble();
   }
 
@@ -380,47 +380,54 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   Widget _buildComputerKeyboard() {
     return LayoutBuilder(builder: (context, constraints) {
       final compact = constraints.maxWidth < 600;
-      final sidePadding = compact ? 6.0 : 42.0;
-      final keySpacing = compact ? 2.0 : 4.0;
-      return Column(
-        children: [
-          _buildKeyboardControls(compact, sidePadding, keySpacing),
-          Expanded(
-            child: PageView(
-              controller: _pageController,
-              onPageChanged: (page) => setState(() => _keyboardPage = page),
-              children: [
-                _buildKeyPage(_pageOneRows, sidePadding, keySpacing),
-                _buildKeyPage(_pageTwoRows, sidePadding, keySpacing),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.only(bottom: 7, top: 4),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                for (var page = 0; page < 2; page++)
-                  GestureDetector(
-                    onTap: () => _pageController.animateToPage(page,
-                        duration: const Duration(milliseconds: 180),
-                        curve: Curves.easeOut),
-                    child: Container(
-                      width: 32,
-                      height: 6,
-                      margin: const EdgeInsets.symmetric(horizontal: 4),
-                      decoration: BoxDecoration(
-                        color: page == _keyboardPage
-                            ? Colors.white
-                            : const Color(0xFF77777F),
-                        borderRadius: BorderRadius.circular(8),
+      final sidePadding = compact ? 12.0 : 16.0;
+      final keySpacing = compact ? 2.0 : 3.0;
+      final maxKeyboardWidth =
+          compact ? double.infinity : math.min(constraints.maxWidth * 0.82, 640.0);
+      return Center(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxKeyboardWidth),
+          child: Column(
+            children: [
+              _buildKeyboardControls(compact, sidePadding, keySpacing),
+              Expanded(
+                child: PageView(
+                  controller: _pageController,
+                  onPageChanged: (page) => setState(() => _keyboardPage = page),
+                  children: [
+                    _buildKeyPage(_pageOneRows, sidePadding, keySpacing),
+                    _buildKeyPage(_pageTwoRows, sidePadding, keySpacing),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 5, top: 2),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    for (var page = 0; page < 2; page++)
+                      GestureDetector(
+                        onTap: () => _pageController.animateToPage(page,
+                            duration: const Duration(milliseconds: 180),
+                            curve: Curves.easeOut),
+                        child: Container(
+                          width: 28,
+                          height: 5,
+                          margin: const EdgeInsets.symmetric(horizontal: 4),
+                          decoration: BoxDecoration(
+                            color: page == _keyboardPage
+                                ? Colors.white
+                                : const Color(0xFF77777F),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-              ],
-            ),
+                  ],
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       );
     });
   }
@@ -455,13 +462,13 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
 
     if (compact) {
       return SizedBox(
-        height: 70,
+        height: 58,
         child: Padding(
           padding: EdgeInsets.symmetric(horizontal: sidePadding, vertical: 2),
           child: Column(
             children: [
-              SizedBox(height: 30, child: _buildCombinedKeyToggle()),
-              const SizedBox(height: 3),
+              SizedBox(height: 24, child: _buildCombinedKeyToggle()),
+              const SizedBox(height: 2),
               Expanded(child: modifierRow),
             ],
           ),
@@ -470,12 +477,12 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     }
 
     return SizedBox(
-      height: 42,
+      height: 36,
       child: Padding(
-        padding: EdgeInsets.symmetric(horizontal: sidePadding, vertical: 3),
+        padding: EdgeInsets.symmetric(horizontal: sidePadding, vertical: 2),
         child: Row(
           children: [
-            SizedBox(width: 170, child: _buildCombinedKeyToggle()),
+            SizedBox(width: 150, child: _buildCombinedKeyToggle()),
             Expanded(child: modifierRow),
           ],
         ),
@@ -581,7 +588,7 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
           for (final row in rows)
             Expanded(
               child: Padding(
-                padding: const EdgeInsets.only(bottom: 5),
+                padding: const EdgeInsets.only(bottom: 3),
                 child: Row(
                   children: [
                     for (final key in row)
@@ -724,6 +731,7 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
       _sendKey(key);
       return;
     }
+    HapticFeedback.selectionClick();
     setState(() {
       switch (key) {
         case 'VK_CONTROL':
@@ -755,6 +763,7 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   }
 
   void _sendKey(String key) {
+    HapticFeedback.selectionClick();
     final model = widget.inputModel;
     final isPlainShift =
         model.shift && !model.ctrl && !model.alt && !model.command;
@@ -762,6 +771,7 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   }
 
   void _sendShortcutKey(String key) {
+    HapticFeedback.selectionClick();
     final model = widget.inputModel;
     final saved = (model.ctrl, model.shift, model.alt, model.command);
     model.ctrl = false;
@@ -780,6 +790,7 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
 
   void _sendChord(String key,
       {bool ctrl = false, bool alt = false, bool command = false}) {
+    HapticFeedback.selectionClick();
     final model = widget.inputModel;
     final saved = (model.ctrl, model.shift, model.alt, model.command);
     model.ctrl = ctrl;
