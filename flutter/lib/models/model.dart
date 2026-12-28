@@ -965,7 +965,16 @@ class FfiModel with ChangeNotifier {
     } else if (type == 'elevation-error') {
       showElevationError(sessionId, type, title, text, dialogManager);
     } else if (type == 'relay-hint' || type == 'relay-hint2') {
-      showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
+      if (isIOS) {
+        if (_pi.isSet.isTrue) {
+          reconnect(dialogManager, sessionId, false);
+        } else {
+          msgBox(sessionId, type, title, text, link, dialogManager,
+              hasCancel: false);
+        }
+      } else {
+        showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
+      }
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
     } else if (title == 'Privacy mode') {

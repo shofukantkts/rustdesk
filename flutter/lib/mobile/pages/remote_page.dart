@@ -633,17 +633,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   showActions(widget.id);
                 },
               ),
-              const Divider(color: Colors.white12, height: 1),
-              ListTile(
-                leading:
-                    const Icon(Icons.power_settings_new, color: Colors.redAccent),
-                title: Text(translate('Disconnect'),
-                    style: const TextStyle(color: Colors.redAccent)),
-                onTap: () {
-                  Navigator.pop(sheetContext);
-                  clientClose(sessionId, gFFI);
-                },
-              ),
               const SizedBox(height: 6),
             ],
           ),
@@ -926,6 +915,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       inputModel,
                       isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
                     ),
+                    onDisconnect: closeConnection,
                   ),
                 ),
               ),

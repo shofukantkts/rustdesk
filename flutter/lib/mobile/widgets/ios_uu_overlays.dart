@@ -203,6 +203,7 @@ class IosQuickBar extends StatelessWidget {
   final VoidCallback onOpenKeyboard;
   final VoidCallback onShowDesktop;
   final VoidCallback onSwitchWindows;
+  final VoidCallback onDisconnect;
 
   const IosQuickBar({
     Key? key,
@@ -214,12 +215,14 @@ class IosQuickBar extends StatelessWidget {
     required this.onOpenKeyboard,
     required this.onShowDesktop,
     required this.onSwitchWindows,
+    required this.onDisconnect,
   }) : super(key: key);
 
   Widget _buildItem({
     required IconData icon,
     required String label,
     required VoidCallback onTap,
+    Color color = Colors.white,
   }) {
     return InkWell(
       onTap: onTap,
@@ -231,15 +234,15 @@ class IosQuickBar extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, color: Colors.white, size: 22),
+              Icon(icon, color: color, size: 22),
               const SizedBox(height: 3),
               Text(
                 label,
                 maxLines: 2,
                 textAlign: TextAlign.center,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Colors.white,
+                style: TextStyle(
+                  color: color,
                   fontSize: 10,
                   height: 1.15,
                   fontWeight: FontWeight.w500,
@@ -320,6 +323,12 @@ class IosQuickBar extends StatelessWidget {
                 onTap: onSwitchWindows,
               ),
             ],
+            _buildItem(
+              icon: Icons.power_settings_new,
+              label: translate('Disconnect'),
+              color: Colors.redAccent,
+              onTap: onDisconnect,
+            ),
             InkWell(
               onTap: onToggleCollapsed,
               borderRadius: BorderRadius.circular(8),
