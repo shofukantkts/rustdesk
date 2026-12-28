@@ -87,7 +87,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _iosCellularAutoLimit = true;
   bool _iosOnCellular = false;
   bool _iosCellularThrottleApplied = false;
+  String _iosNetworkLabel = '';
   String? _iosSavedImageQuality;
+  double? _lastPortraitKeyboardHeight;
+  double? _lastLandscapeKeyboardHeight;
   static const MethodChannel _iosNetworkChannel =
       MethodChannel('rustdesk/ios_network');
 
@@ -168,15 +171,25 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (call.method == 'onNetworkChanged') {
         final args = call.arguments;
         final cellular = args is Map && args['isCellular'] == true;
-        if (_iosOnCellular != cellular) {
-          _iosOnCellular = cellular;
+        final label = args is Map && args['networkType'] is String
+            ? args['networkType'] as String
+            : (cellular ? 'Cellular' : '');
+        final changed = _iosOnCellular != cellular || _iosNetworkLabel != label;
+        _iosOnCellular = cellular;
+        _iosNetworkLabel = label;
+        if (changed) {
+          if (mounted) setState(() {});
           await _applyIosCellularThrottleIfNeeded();
         }
       }
     });
     try {
       final result = await _iosNetworkChannel.invokeMethod<bool>('isCellular');
+      final label =
+          await _iosNetworkChannel.invokeMethod<String>('networkType');
       _iosOnCellular = result == true;
+      _iosNetworkLabel = label ?? (_iosOnCellular ? 'Cellular' : '');
+      if (mounted) setState(() {});
       await _applyIosCellularThrottleIfNeeded();
     } catch (_) {}
   }
@@ -595,12 +608,26 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
+  double? _lockedKeyboardTotalHeight(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final portrait = media.size.height > media.size.width;
+    return portrait ? _lastPortraitKeyboardHeight : _lastLandscapeKeyboardHeight;
+  }
+
   Widget _bottomWidget() {
     if (_showKeyboardPanel && _supportsRemoteKeyboardPanel) {
+      final media = MediaQuery.of(context);
+      final bottomInset = media.viewInsets.bottom;
+      if (bottomInset > 100.0) {
+        final measuredTotal = bottomInset + 40.0;
+        if (media.size.height > media.size.width) {
+          _lastPortraitKeyboardHeight = measuredTotal;
+        } else {
+          _lastLandscapeKeyboardHeight = measuredTotal;
+        }
+      }
       return Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
-        ),
+        padding: EdgeInsets.only(bottom: bottomInset),
         child: RemoteKeyboardPanel(
           tab: _keyboardTab,
           inputModel: inputModel,
@@ -609,6 +636,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           onTabSelected: _selectKeyboardTab,
           onClose: _closeKeyboardPanel,
           onHeightChanged: _onKeyboardPanelHeightChanged,
+          lockedTotalHeight: _lockedKeyboardTotalHeight(context),
         ),
       );
     }
@@ -619,149 +647,333 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         : Offstage();
   }
 
-  void _showIosQuickActions() {
-    final ffiModel = gFFI.ffiModel;
-    final isTouch = ffiModel.touchMode;
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: const Color(0xFF1E1E1E),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (sheetContext) {
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+  Widget _buildIosModeSegment({
+    required IconData icon,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          decoration: BoxDecoration(
+            color: selected ? const Color(0xFF3B82F6) : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const SizedBox(height: 8),
-              Container(
-                width: 36,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Colors.white24,
-                  borderRadius: BorderRadius.circular(2),
+              Icon(
+                icon,
+                size: 18,
+                color: selected ? Colors.white : const Color(0xFFCBD5E1),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  color: selected ? Colors.white : const Color(0xFFCBD5E1),
+                  fontSize: 13,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                 ),
               ),
-              ListTile(
-                leading: const Icon(Icons.tv, color: Colors.white),
-                title: Text(translate('Display'),
-                    style: const TextStyle(color: Colors.white)),
-                onTap: () {
-                  Navigator.pop(sheetContext);
-                  setState(() => _showEdit = false);
-                  showOptions(context, widget.id, gFFI.dialogManager);
-                },
-              ),
-              if (!ffiModel.viewOnly &&
-                  ffiModel.keyboard &&
-                  !ffiModel.isPeerAndroid)
-                ListTile(
-                  leading: Icon(
-                    isTouch ? Icons.touch_app : Icons.mouse,
-                    color: Colors.white,
-                  ),
-                  title: Text(
-                    translate(isTouch ? 'Touch mode' : 'Mouse mode'),
-                    style: const TextStyle(color: Colors.white),
-                  ),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    setState(() => _showGestureHelp = !_showGestureHelp);
-                  },
-                ),
-              if (!ffiModel.viewOnly && ffiModel.keyboard)
-                ListTile(
-                  leading: const Icon(Icons.photo_library_outlined,
-                      color: Colors.white),
-                  title: const Text(
-                    '粘贴图片到远程',
-                    style: TextStyle(color: Colors.white),
-                  ),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    _pasteMediaToRemoteClipboard();
-                  },
-                ),
-              if (!ffiModel.viewOnly && ffiModel.keyboard)
-                ListTile(
-                  leading: const Icon(Icons.translate, color: Colors.white),
-                  title: Text(
-                    translate('Direct ASCII input'),
-                    style: const TextStyle(color: Colors.white),
-                  ),
-                  trailing: Switch(
-                    value: _iosDirectAsciiInput,
-                    onChanged: (value) {
-                      setState(() => _iosDirectAsciiInput = value);
-                      Navigator.pop(sheetContext);
-                    },
-                  ),
-                  onTap: () {
-                    setState(
-                        () => _iosDirectAsciiInput = !_iosDirectAsciiInput);
-                    Navigator.pop(sheetContext);
-                  },
-                ),
-              ListTile(
-                leading: Icon(
-                  _iosShowStatusHud ? Icons.speed : Icons.speed_outlined,
-                  color: Colors.white,
-                ),
-                title: Text(
-                  translate('Show quality monitor'),
-                  style: const TextStyle(color: Colors.white),
-                ),
-                trailing: Switch(
-                  value: _iosShowStatusHud,
-                  onChanged: (value) {
-                    setState(() => _iosShowStatusHud = value);
-                    Navigator.pop(sheetContext);
-                  },
-                ),
-                onTap: () {
-                  setState(() => _iosShowStatusHud = !_iosShowStatusHud);
-                  Navigator.pop(sheetContext);
-                },
-              ),
-              ListTile(
-                leading: Icon(
-                  _iosCellularAutoLimit
-                      ? Icons.signal_cellular_alt
-                      : Icons.signal_cellular_off,
-                  color: Colors.white,
-                ),
-                title: const Text(
-                  '流量自动限流 (30fps/低画质)',
-                  style: TextStyle(color: Colors.white),
-                ),
-                trailing: Switch(
-                  value: _iosCellularAutoLimit,
-                  onChanged: (value) {
-                    setState(() => _iosCellularAutoLimit = value);
-                    _applyIosCellularThrottleIfNeeded();
-                    Navigator.pop(sheetContext);
-                  },
-                ),
-                onTap: () {
-                  setState(
-                      () => _iosCellularAutoLimit = !_iosCellularAutoLimit);
-                  _applyIosCellularThrottleIfNeeded();
-                  Navigator.pop(sheetContext);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.more_horiz, color: Colors.white),
-                title: Text(translate('More'),
-                    style: const TextStyle(color: Colors.white)),
-                onTap: () {
-                  Navigator.pop(sheetContext);
-                  setState(() => _showEdit = false);
-                  showActions(widget.id);
-                },
-              ),
-              const SizedBox(height: 6),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildIosActionCard({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return Expanded(
+      child: Material(
+        color: const Color(0xFF26262E),
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, color: Colors.white, size: 22),
+                const SizedBox(height: 6),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildIosSwitchRow({
+    required IconData icon,
+    required String title,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    return InkWell(
+      onTap: () => onChanged(!value),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        child: Row(
+          children: [
+            Icon(icon, color: Colors.white70, size: 20),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                title,
+                style: const TextStyle(color: Colors.white, fontSize: 14),
+              ),
+            ),
+            Switch(
+              value: value,
+              onChanged: onChanged,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showIosQuickActions() {
+    final ffiModel = gFFI.ffiModel;
+    final canControl = !ffiModel.viewOnly && ffiModel.keyboard;
+    final canSwitchMode = canControl && !ffiModel.isPeerAndroid;
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF17171D),
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (sheetContext, setSheetState) {
+            final isTouch = ffiModel.touchMode;
+            void setTouchMode(bool touch) {
+              if (ffiModel.touchMode == touch) return;
+              HapticFeedback.selectionClick();
+              ffiModel.toggleTouchMode();
+              bind.mainSetLocalOption(
+                key: kOptionTouchMode,
+                value: ffiModel.touchMode ? 'Y' : 'N',
+              );
+              setSheetState(() {});
+              if (mounted) setState(() {});
+            }
+
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: Colors.white24,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        const Text(
+                          '操作',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 17,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const Spacer(),
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            foregroundColor: Colors.redAccent,
+                            backgroundColor:
+                                Colors.redAccent.withOpacity(0.14),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 6),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(20),
+                            ),
+                          ),
+                          onPressed: () {
+                            Navigator.pop(sheetContext);
+                            closeConnection();
+                          },
+                          icon: const Icon(Icons.power_settings_new, size: 16),
+                          label: Text(
+                            translate('Disconnect'),
+                            style: const TextStyle(
+                                fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (canSwitchMode) ...[
+                      const SizedBox(height: 14),
+                      Container(
+                        padding: const EdgeInsets.all(4),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF26262E),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          children: [
+                            _buildIosModeSegment(
+                              icon: Icons.touch_app,
+                              label: '屏幕触控',
+                              selected: isTouch,
+                              onTap: () => setTouchMode(true),
+                            ),
+                            const SizedBox(width: 4),
+                            _buildIosModeSegment(
+                              icon: Icons.mouse,
+                              label: '鼠标指针',
+                              selected: !isTouch,
+                              onTap: () => setTouchMode(false),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        _buildIosActionCard(
+                          icon: Icons.tv,
+                          label: translate('Display'),
+                          onTap: () {
+                            Navigator.pop(sheetContext);
+                            setState(() => _showEdit = false);
+                            showOptions(context, widget.id, gFFI.dialogManager);
+                          },
+                        ),
+                        if (canControl) ...[
+                          const SizedBox(width: 8),
+                          _buildIosActionCard(
+                            icon: Icons.photo_library_outlined,
+                            label: '粘贴图片',
+                            onTap: () {
+                              Navigator.pop(sheetContext);
+                              _pasteMediaToRemoteClipboard();
+                            },
+                          ),
+                        ],
+                        if (canSwitchMode) ...[
+                          const SizedBox(width: 8),
+                          _buildIosActionCard(
+                            icon: Icons.help_outline,
+                            label: '手势说明',
+                            onTap: () {
+                              Navigator.pop(sheetContext);
+                              setState(
+                                  () => _showGestureHelp = !_showGestureHelp);
+                            },
+                          ),
+                        ],
+                        const SizedBox(width: 8),
+                        _buildIosActionCard(
+                          icon: Icons.more_horiz,
+                          label: translate('More'),
+                          onTap: () {
+                            Navigator.pop(sheetContext);
+                            setState(() => _showEdit = false);
+                            showActions(widget.id);
+                          },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Container(
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF26262E),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Column(
+                        children: [
+                          if (canControl) ...[
+                            _buildIosSwitchRow(
+                              icon: Icons.translate,
+                              title: translate('Direct ASCII input'),
+                              value: _iosDirectAsciiInput,
+                              onChanged: (value) {
+                                HapticFeedback.selectionClick();
+                                setState(() => _iosDirectAsciiInput = value);
+                                setSheetState(() {});
+                              },
+                            ),
+                            const Divider(
+                                height: 0.5,
+                                thickness: 0.5,
+                                indent: 46,
+                                color: Colors.white12),
+                          ],
+                          _buildIosSwitchRow(
+                            icon: _iosShowStatusHud
+                                ? Icons.speed
+                                : Icons.speed_outlined,
+                            title: translate('Show quality monitor'),
+                            value: _iosShowStatusHud,
+                            onChanged: (value) {
+                              HapticFeedback.selectionClick();
+                              setState(() => _iosShowStatusHud = value);
+                              setSheetState(() {});
+                            },
+                          ),
+                          const Divider(
+                              height: 0.5,
+                              thickness: 0.5,
+                              indent: 46,
+                              color: Colors.white12),
+                          _buildIosSwitchRow(
+                            icon: _iosCellularAutoLimit
+                                ? Icons.signal_cellular_alt
+                                : Icons.signal_cellular_off,
+                            title: '流量自动限流 (30fps/低画质)',
+                            value: _iosCellularAutoLimit,
+                            onChanged: (value) {
+                              HapticFeedback.selectionClick();
+                              setState(() => _iosCellularAutoLimit = value);
+                              _applyIosCellularThrottleIfNeeded();
+                              setSheetState(() {});
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
         );
       },
     );
@@ -1007,6 +1219,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Widget getBodyForMobile() {
     final keyboardIsVisible = keyboardVisibilityController.isVisible;
+    final isPortrait =
+        MediaQuery.sizeOf(context).height > MediaQuery.sizeOf(context).width;
     return Container(
         color: MyTheme.canvasColor,
         child: Stack(children: () {
@@ -1020,6 +1234,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   qualityMonitorModel: gFFI.qualityMonitorModel,
                   ffiModel: gFFI.ffiModel,
                   visible: _iosShowStatusHud,
+                  networkLabel: _iosNetworkLabel,
                 ),
               )
             else
@@ -1031,7 +1246,36 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             if (_useIosUuOverlay &&
                 gFFI.ffiModel.pi.displays.isNotEmpty &&
                 !_showKeyboardPanel &&
-                !_showGestureHelp)
+                !_showGestureHelp &&
+                isPortrait)
+              Positioned(
+                left: 10,
+                right: 10,
+                bottom: 8,
+                child: IosPortraitBottomBar(
+                  showKeyboardButton: !gFFI.ffiModel.viewOnly &&
+                      gFFI.ffiModel.keyboard,
+                  showShortcutButtons: !gFFI.ffiModel.viewOnly &&
+                      gFFI.ffiModel.keyboard &&
+                      !gFFI.ffiModel.isPeerAndroid,
+                  onOpenActions: _showIosQuickActions,
+                  onOpenKeyboard: openKeyboard,
+                  onShowDesktop: () => sendIosShowDesktop(
+                    inputModel,
+                    isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                  ),
+                  onSwitchWindows: () => sendIosSwitchWindows(
+                    inputModel,
+                    isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                  ),
+                  onDisconnect: closeConnection,
+                ),
+              ),
+            if (_useIosUuOverlay &&
+                gFFI.ffiModel.pi.displays.isNotEmpty &&
+                !_showKeyboardPanel &&
+                !_showGestureHelp &&
+                !isPortrait)
               Positioned(
                 right: 8,
                 top: 0,

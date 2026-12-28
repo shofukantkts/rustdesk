@@ -59,12 +59,14 @@ class IosStatusHud extends StatefulWidget {
   final QualityMonitorModel qualityMonitorModel;
   final FfiModel ffiModel;
   final bool visible;
+  final String networkLabel;
 
   const IosStatusHud({
     Key? key,
     required this.qualityMonitorModel,
     required this.ffiModel,
     this.visible = true,
+    this.networkLabel = '',
   }) : super(key: key);
 
   @override
@@ -186,6 +188,7 @@ class _IosStatusHudState extends State<IosStatusHud> {
                   _line(delayText, color: _delayColor(fpsIsZero ? '0' : d.delay)),
                   if (bitrateText != null) _line('Max $bitrateText'),
                   if (d.chroma != null && d.chroma!.isNotEmpty) _line(d.chroma!),
+                  if (widget.networkLabel.isNotEmpty) _line(widget.networkLabel),
                 ],
               ),
             ),
@@ -341,6 +344,129 @@ class IosQuickBar extends StatelessWidget {
                   Icons.chevron_right,
                   color: Colors.white70,
                   size: 18,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Portrait bottom 4-slot action bar modeled after UU Remote's iOS layout,
+/// plus a compact top-level disconnect button on the trailing edge.
+class IosPortraitBottomBar extends StatelessWidget {
+  final bool showKeyboardButton;
+  final bool showShortcutButtons;
+  final VoidCallback onOpenActions;
+  final VoidCallback onOpenKeyboard;
+  final VoidCallback onShowDesktop;
+  final VoidCallback onSwitchWindows;
+  final VoidCallback onDisconnect;
+
+  const IosPortraitBottomBar({
+    Key? key,
+    required this.showKeyboardButton,
+    required this.showShortcutButtons,
+    required this.onOpenActions,
+    required this.onOpenKeyboard,
+    required this.onShowDesktop,
+    required this.onSwitchWindows,
+    required this.onDisconnect,
+  }) : super(key: key);
+
+  Widget _buildSlot({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    Color color = Colors.white,
+  }) {
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 2),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, color: color, size: 22),
+              const SizedBox(height: 3),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  style: TextStyle(
+                    color: color,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: const Color(0xD9111115),
+      borderRadius: BorderRadius.circular(16),
+      elevation: 6,
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: Colors.white.withOpacity(0.14),
+            width: 0.5,
+          ),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        child: Row(
+          children: [
+            if (showShortcutButtons) ...[
+              _buildSlot(
+                icon: Icons.grid_view_rounded,
+                label: '展开所有窗口',
+                onTap: onSwitchWindows,
+              ),
+              _buildSlot(
+                icon: Icons.desktop_windows_outlined,
+                label: '显示桌面',
+                onTap: onShowDesktop,
+              ),
+            ],
+            if (showKeyboardButton)
+              _buildSlot(
+                icon: Icons.keyboard,
+                label: '键盘',
+                onTap: onOpenKeyboard,
+              ),
+            _buildSlot(
+              icon: Icons.tune,
+              label: '操作',
+              onTap: onOpenActions,
+            ),
+            Container(
+              width: 0.5,
+              height: 28,
+              margin: const EdgeInsets.symmetric(horizontal: 4),
+              color: Colors.white.withOpacity(0.16),
+            ),
+            InkWell(
+              onTap: onDisconnect,
+              borderRadius: BorderRadius.circular(10),
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                child: Icon(
+                  Icons.power_settings_new,
+                  color: Colors.redAccent,
+                  size: 22,
                 ),
               ),
             ),

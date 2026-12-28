@@ -18,6 +18,7 @@ class RemoteKeyboardPanel extends StatefulWidget {
     required this.onTabSelected,
     required this.onClose,
     required this.onHeightChanged,
+    this.lockedTotalHeight,
   });
 
   final RemoteKeyboardTab tab;
@@ -27,6 +28,7 @@ class RemoteKeyboardPanel extends StatefulWidget {
   final ValueChanged<RemoteKeyboardTab> onTabSelected;
   final VoidCallback onClose;
   final ValueChanged<double> onHeightChanged;
+  final double? lockedTotalHeight;
 
   @override
   State<RemoteKeyboardPanel> createState() => _RemoteKeyboardPanelState();
@@ -148,9 +150,14 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
         math.max(0.0, media.size.height - media.viewInsets.bottom);
     final portrait = media.size.height > media.size.width;
     final maxHeight = math.max(_headerHeight, availableHeight - 72.0);
+    final minimumHeight = math.min(portrait ? 240.0 : 180.0, maxHeight);
+    final locked = widget.lockedTotalHeight;
+    if (locked != null && locked > _headerHeight) {
+      final adjusted = math.max(0.0, locked - media.padding.bottom);
+      return adjusted.clamp(minimumHeight, maxHeight).toDouble();
+    }
     final preferredHeight = math.min(
         availableHeight * (portrait ? 0.40 : 0.54), portrait ? 320.0 : 240.0);
-    final minimumHeight = math.min(portrait ? 240.0 : 180.0, maxHeight);
     return preferredHeight.clamp(minimumHeight, maxHeight).toDouble();
   }
 
