@@ -657,6 +657,21 @@ class IosHostGroups extends ChangeNotifier {
     return quick ? _resolveQuick(group) : _resolveDefault(group);
   }
 
+  int _channelPriorityRank(HostChannel channel) {
+    switch (channel.label.toUpperCase()) {
+      case 'LAN':
+        return 0;
+      case 'TAILNET':
+        return 1;
+      case 'FRP':
+        return 2;
+      case 'ID':
+        return 3;
+      default:
+        return channel.isDirectAddress ? 2 : 3;
+    }
+  }
+
   Future<HostChannelChoice> _resolveDefault(HostGroup group) async {
     final direct = group.channels
         .where((channel) => channel.isDirectAddress)
@@ -669,7 +684,12 @@ class IosHostGroups extends ChangeNotifier {
     final reachable = probes
         .where((probe) => probe.state == HostProbeState.reachable)
         .toList(growable: false)
-      ..sort((left, right) => (left.rttMs ?? 0).compareTo(right.rttMs ?? 0));
+      ..sort((left, right) {
+        final rankCompare = _channelPriorityRank(left.channel)
+            .compareTo(_channelPriorityRank(right.channel));
+        if (rankCompare != 0) return rankCompare;
+        return (left.rttMs ?? 0).compareTo(right.rttMs ?? 0);
+      });
     if (reachable.isNotEmpty) {
       final probe = reachable.first;
       return HostChannelChoice(

@@ -126,6 +126,8 @@ class FfiModel with ChangeNotifier {
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
   bool _androidDocumentPickerInterruptedConnection = false;
+  bool _iosDocumentPickerActive = false;
+  bool _iosDocumentPickerSuppressedInactive = false;
   bool isIosPipActive = false;
   bool _iosAppBackgrounded = false;
   int _iosReconnectEpoch = 0;
@@ -275,6 +277,8 @@ class FfiModel with ChangeNotifier {
     _timer = null;
     _androidDocumentPickerActive = false;
     _androidDocumentPickerInterruptedConnection = false;
+    _iosDocumentPickerActive = false;
+    _iosDocumentPickerSuppressedInactive = false;
     isIosPipActive = false;
     _iosBackgroundInterruptedConnection = false;
     _iosReconnectEpoch++;
@@ -1063,8 +1067,24 @@ class FfiModel with ChangeNotifier {
     reconnect(parent.target!.dialogManager, sessionId, false);
   }
 
-  void setIosAppBackgrounded(bool backgrounded) {
+  void beginIosDocumentPicker() {
     if (!isIOS) return;
+    _iosDocumentPickerActive = true;
+    _iosDocumentPickerSuppressedInactive = false;
+  }
+
+  void endIosDocumentPicker() {
+    if (!isIOS) return;
+    _iosDocumentPickerActive = false;
+  }
+
+  void setIosAppBackgrounded(bool backgrounded, {bool inactive = false}) {
+    if (!isIOS) return;
+    if (backgrounded && inactive && _iosDocumentPickerActive) {
+      _iosDocumentPickerSuppressedInactive = true;
+      return;
+    }
+    _iosDocumentPickerSuppressedInactive = false;
     _iosAppBackgrounded = backgrounded;
     if (backgrounded) {
       _iosReconnectLoadingTimer?.cancel();
@@ -1106,6 +1126,12 @@ class FfiModel with ChangeNotifier {
 
   void onIosAppResumed() {
     if (!isIOS) return;
+    if (!_iosAppBackgrounded &&
+        (_iosDocumentPickerActive || _iosDocumentPickerSuppressedInactive)) {
+      _iosDocumentPickerSuppressedInactive = false;
+      return;
+    }
+    _iosDocumentPickerSuppressedInactive = false;
     if (!isIosPipActive) {
       bind.sessionResetAudio(sessionId: sessionId);
     }

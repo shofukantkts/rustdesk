@@ -25,6 +25,7 @@ import '../../common.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/remote_input.dart';
+import '../../models/file_model.dart';
 import '../../models/input_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
@@ -135,6 +136,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       MethodChannel('rustdesk/ios_network');
   static const MethodChannel _iosPipChannel =
       MethodChannel('rustdesk/ios_pip');
+  static const MethodChannel _iosFilesChannel =
+      MethodChannel('rustdesk/ios_files');
   static const Duration _iosPipFrameInterval =
       Duration(milliseconds: 125);
   static const double _iosInputSensitivityMin = 0.5;
@@ -928,7 +931,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (state == AppLifecycleState.paused ||
           state == AppLifecycleState.inactive) {
         _resetIosKeyboardModifiers();
-        gFFI.ffiModel.setIosAppBackgrounded(true);
+        gFFI.ffiModel.setIosAppBackgrounded(
+            true, inactive: state == AppLifecycleState.inactive);
       } else if (state == AppLifecycleState.resumed) {
         gFFI.ffiModel.onIosAppResumed();
       }
@@ -1356,6 +1360,88 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     } finally {
       image?.dispose();
       codec?.dispose();
+    }
+  }
+
+  Future<void> _pickAndSendFilesToRemote() async {
+    if (!isIOS) return;
+    final ffiModel = gFFI.ffiModel;
+    ffiModel.beginIosDocumentPicker();
+    List<dynamic>? picked;
+    try {
+      picked = await _iosFilesChannel
+          .invokeMethod<List<dynamic>>('pickFilesToSend');
+    } catch (e) {
+      debugPrint('Failed to pick files: $e');
+      if (mounted) showToast('传文件失败');
+      return;
+    } finally {
+      ffiModel.endIosDocumentPicker();
+    }
+    if (!mounted || gFFI.closed) return;
+    if (picked == null || picked.isEmpty) return;
+    final files = <({String path, String name})>[];
+    for (final item in picked) {
+      if (item is! Map) continue;
+      final path = item['path'];
+      final name = item['name'];
+      if (path is! String || path.isEmpty) continue;
+      final fileName =
+          name is String && name.isNotEmpty ? name : path.split('/').last;
+      if (fileName.isEmpty) continue;
+      files.add((path: path, name: fileName));
+    }
+    if (files.isEmpty) return;
+    final remoteDir = await _resolveRemoteFileSendDirectory();
+    if (remoteDir == null) {
+      if (mounted) showToast('传文件失败');
+      return;
+    }
+    final isWindows = gFFI.ffiModel.pi.platform == kPeerPlatformWindows;
+    var started = 0;
+    // Keep temp copies for Rust's async read; iOS purges tmp.
+    for (final file in files) {
+      try {
+        await bind.sessionSendFiles(
+          sessionId: sessionId,
+          actId: JobController.jobID.next(),
+          path: file.path,
+          to: PathUtil.join(remoteDir, file.name, isWindows),
+          fileNum: 0,
+          includeHidden: false,
+          isRemote: false,
+          isDir: false,
+        );
+        started++;
+      } catch (e) {
+        debugPrint('Failed to send ${file.path}: $e');
+      }
+    }
+    if (!mounted) return;
+    if (started > 0) {
+      showToast('已开始发送 $started 个文件');
+    } else {
+      showToast('传文件失败');
+    }
+  }
+
+  Future<String?> _resolveRemoteFileSendDirectory() async {
+    final isWindows = gFFI.ffiModel.pi.platform == kPeerPlatformWindows;
+    try {
+      final dir = await gFFI.fileModel.fileFetcher
+          .fetchDirectory('', false, false)
+          .timeout(const Duration(seconds: 10));
+      if (dir.path.isEmpty) return null;
+      if (dir.entries.any((e) => e.isDirectory && e.name == 'Downloads')) {
+        return PathUtil.join(dir.path, 'Downloads', isWindows);
+      }
+      return dir.path;
+    } catch (e) {
+      debugPrint('Failed to resolve remote directory: $e');
+      return null;
+    } finally {
+      gFFI.fileModel.remoteController.options.value.clear();
+      gFFI.fileModel.remoteController.directory.value.clear();
     }
   }
 
@@ -2068,6 +2154,43 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         ),
                       ),
                     ],
+                    if (ffiModel.permissions['file'] != false) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF26262E),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () {
+                            HapticFeedback.lightImpact();
+                            Navigator.pop(sheetContext);
+                            _pickAndSendFilesToRemote();
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 12),
+                            child: Row(
+                              children: [
+                                const Icon(Icons.folder_outlined,
+                                    color: Colors.white70, size: 20),
+                                const SizedBox(width: 12),
+                                const Expanded(
+                                  child: Text(
+                                    '传文件（文件 App）',
+                                    style: TextStyle(
+                                        color: Colors.white, fontSize: 14),
+                                  ),
+                                ),
+                                const Icon(Icons.chevron_right,
+                                    color: Colors.white38, size: 20),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 12),
                     Row(
                       children: [
@@ -2498,6 +2621,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           ffiModel: gFFI.ffiModel,
                           visible: _iosShowStatusHud,
                           networkLabel: _iosNetworkLabel,
+                          channelLabel: inferHostChannelLabel(widget.id),
                         ),
                       )
                     else

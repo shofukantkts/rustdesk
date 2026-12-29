@@ -73,6 +73,7 @@ class IosStatusHud extends StatefulWidget {
   final FfiModel ffiModel;
   final bool visible;
   final String networkLabel;
+  final String channelLabel;
 
   const IosStatusHud({
     Key? key,
@@ -80,6 +81,7 @@ class IosStatusHud extends StatefulWidget {
     required this.ffiModel,
     this.visible = true,
     this.networkLabel = '',
+    this.channelLabel = '',
   }) : super(key: key);
 
   @override
@@ -143,11 +145,14 @@ class _IosStatusHudState extends State<IosStatusHud> {
 
   String _transportLabel() {
     final direct = widget.ffiModel.direct;
-    final path = direct == true
-        ? 'DIRECT'
-        : direct == false
-            ? 'RELAY'
-            : 'CONN';
+    final channel = widget.channelLabel;
+    final path = channel.isNotEmpty
+        ? (channel == 'LAN' && direct == true ? 'UDP LAN' : channel)
+        : (direct == true
+            ? 'DIRECT'
+            : direct == false
+                ? 'RELAY'
+                : 'CONN');
     final codec = widget.qualityMonitorModel.data.codecFormat;
     if (codec != null && codec.isNotEmpty) {
       return '$path · $codec';

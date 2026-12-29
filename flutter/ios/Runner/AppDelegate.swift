@@ -5,6 +5,7 @@ import AVFoundation
 import AVKit
 import CoreMedia
 import CoreVideo
+import UniformTypeIdentifiers
 
 @available(iOS 15.0, *)
 private final class IosPipDisplayView: UIView {
@@ -82,7 +83,10 @@ private final class IosPipController: NSObject,
     controlTimebase = timebase
   }
 
-  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+  private func handle(
+    _ call: FlutterMethodCall,
+    result: @escaping FlutterResult
+  ) {
     switch call.method {
     case "isSupported":
       result(AVPictureInPictureController.isPictureInPictureSupported())
@@ -391,6 +395,181 @@ private final class IosPipController: NSObject,
   }
 }
 
+@available(iOS 14.0, *)
+private final class IosDocumentPickerBridge: NSObject,
+  UIDocumentPickerDelegate,
+  UIAdaptivePresentationControllerDelegate
+{
+  private let channel: FlutterMethodChannel
+  private weak var fallbackPresenter: UIViewController?
+  private var pendingResult: FlutterResult?
+  private var isExporting = false
+
+  init(viewController: UIViewController) {
+    channel = FlutterMethodChannel(
+      name: "rustdesk/ios_files",
+      binaryMessenger: viewController.binaryMessenger
+    )
+    fallbackPresenter = viewController
+    super.init()
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self.handle(call, result: result)
+    }
+  }
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "pickFilesToSend":
+      pickFilesToSend(result: result)
+    case "exportFileToFiles":
+      guard let arguments = call.arguments as? [String: Any],
+        let path = arguments["path"] as? String,
+        !path.isEmpty
+      else {
+        result(false)
+        return
+      }
+      exportFileToFiles(path: path, result: result)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func topMostViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap {
+      $0 as? UIWindowScene
+    }
+    let window = scenes
+      .first { $0.activationState == .foregroundActive }?
+      .windows.first { $0.isKeyWindow }
+      ?? scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
+      ?? scenes.first?.windows.first
+    var controller = window?.rootViewController ?? fallbackPresenter
+    while let presented = controller?.presentedViewController {
+      controller = presented
+    }
+    return controller
+  }
+
+  private func complete(_ value: Any?) {
+    guard let result = pendingResult else { return }
+    pendingResult = nil
+    isExporting = false
+    result(value)
+  }
+
+  private func pickFilesToSend(result: @escaping FlutterResult) {
+    if pendingResult != nil {
+      result([Any]())
+      return
+    }
+    guard let presenter = topMostViewController(),
+      presenter.presentedViewController == nil
+    else {
+      result([Any]())
+      return
+    }
+    let picker = UIDocumentPickerViewController(
+      forOpeningContentTypes: [.item],
+      asCopy: true
+    )
+    picker.delegate = self
+    picker.allowsMultipleSelection = true
+    picker.modalPresentationStyle = .pageSheet
+    pendingResult = result
+    isExporting = false
+    presenter.present(picker, animated: true) { [weak self, weak picker] in
+      picker?.presentationController?.delegate = self
+    }
+  }
+
+  private func exportFileToFiles(
+    path: String,
+    result: @escaping FlutterResult
+  ) {
+    if pendingResult != nil {
+      result(false)
+      return
+    }
+    let url = URL(fileURLWithPath: path)
+    guard FileManager.default.fileExists(atPath: url.path) else {
+      result(false)
+      return
+    }
+    guard let presenter = topMostViewController(),
+      presenter.presentedViewController == nil
+    else {
+      result(false)
+      return
+    }
+    let picker = UIDocumentPickerViewController(
+      forExporting: [url],
+      asCopy: true
+    )
+    picker.delegate = self
+    picker.modalPresentationStyle = .pageSheet
+    pendingResult = result
+    isExporting = true
+    presenter.present(picker, animated: true) { [weak self, weak picker] in
+      picker?.presentationController?.delegate = self
+    }
+  }
+
+  func documentPicker(
+    _ controller: UIDocumentPickerViewController,
+    didPickDocumentsAt urls: [URL]
+  ) {
+    if isExporting {
+      complete(true)
+      return
+    }
+    let fileManager = FileManager.default
+    var files: [[String: Any]] = []
+    for url in urls {
+      let accessed = url.startAccessingSecurityScopedResource()
+      defer {
+        if accessed {
+          url.stopAccessingSecurityScopedResource()
+        }
+      }
+      let path = url.path
+      guard fileManager.fileExists(atPath: path) else { continue }
+      let attributes = try? fileManager.attributesOfItem(atPath: path)
+      let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+      files.append([
+        "path": path,
+        "name": url.lastPathComponent,
+        "size": size,
+      ])
+    }
+    complete(files)
+  }
+
+  func documentPickerWasCancelled(
+    _ controller: UIDocumentPickerViewController
+  ) {
+    if isExporting {
+      complete(false)
+    } else {
+      complete([[String: Any]]())
+    }
+  }
+
+  func presentationControllerDidDismiss(
+    _ presentationController: UIPresentationController
+  ) {
+    if isExporting {
+      complete(false)
+    } else {
+      complete([[String: Any]]())
+    }
+  }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate {
   private let pathMonitor = NWPathMonitor()
@@ -398,6 +577,7 @@ private final class IosPipController: NSObject,
   private var isCellular: Bool = false
   private var networkType: String = ""
   private var iosPipControllerStorage: AnyObject?
+  private var iosFilesBridgeStorage: AnyObject?
 
   @available(iOS 15.0, *)
   private var iosPipController: IosPipController? {
@@ -409,6 +589,16 @@ private final class IosPipController: NSObject,
     }
   }
 
+  @available(iOS 14.0, *)
+  private var iosFilesBridge: IosDocumentPickerBridge? {
+    get {
+      iosFilesBridgeStorage as? IosDocumentPickerBridge
+    }
+    set {
+      iosFilesBridgeStorage = newValue
+    }
+  }
+
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
@@ -417,7 +607,16 @@ private final class IosPipController: NSObject,
     dummyMethodToEnforceBundling()
     setupNetworkMonitor()
     setupIosPip()
+    setupIosFilesBridge()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  private func setupIosFilesBridge() {
+    if #available(iOS 14.0, *),
+      let controller = window?.rootViewController as? FlutterViewController
+    {
+      iosFilesBridge = IosDocumentPickerBridge(viewController: controller)
+    }
   }
 
   private func setupIosPip() {
