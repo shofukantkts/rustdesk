@@ -156,7 +156,11 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     final added = pointers.add(pointer);
     if (!added || wasHeld) return;
     _heldModifiersUsedByKey.remove(keyCode);
+    _latchedModifiers.remove(keyCode);
     HapticFeedback.selectionClick();
+    if (_physicallyDownModifiers.add(keyCode)) {
+      _sendPhysicalKey(keyCode, down: true);
+    }
     setState(() {
       _setModifierState(keyCode, true);
     });
@@ -167,17 +171,13 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     if (pointers == null || !pointers.remove(pointer)) return;
     if (pointers.isNotEmpty) return;
     _heldModifierPointers.remove(keyCode);
-    final usedByKey = _heldModifiersUsedByKey.remove(keyCode) ?? false;
+    _heldModifiersUsedByKey.remove(keyCode);
+    _latchedModifiers.remove(keyCode);
     if (_physicallyDownModifiers.remove(keyCode)) {
       _sendPhysicalKey(keyCode, down: false);
     }
     setState(() {
       _setModifierState(keyCode, false);
-      if (usedByKey) {
-        _latchedModifiers.remove(keyCode);
-      } else {
-        _latchedModifiers.add(keyCode);
-      }
     });
   }
 

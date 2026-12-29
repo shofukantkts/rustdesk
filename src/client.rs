@@ -2205,6 +2205,14 @@ impl AudioBuffer {
         }
     }
 
+    pub fn clear(&mut self) {
+        let mut buffer = self.0.lock().unwrap();
+        buffer.clear();
+        self.signal_discontinuity();
+        drop(buffer);
+        self.2 = [0; 30];
+    }
+
     fn try_shrink(&mut self, having: usize) {
         extern crate chrono;
         use chrono::prelude::*;
@@ -2494,6 +2502,11 @@ impl AudioHandler {
                 log::error!("Failed to start audio playback: {error:#}");
             }
         }
+    }
+
+    pub fn reset_audio(&mut self) {
+        #[cfg(not(target_os = "linux"))]
+        self.audio_buffer.clear();
     }
 
     /// Handle audio frame and play it.
@@ -4012,6 +4025,7 @@ pub enum MediaData {
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
+    ResetAudio,
     RecordScreen(bool),
 }
 
@@ -4193,6 +4207,19 @@ pub fn start_audio_thread() -> MediaSender {
                     MediaData::AudioFormat(f) => {
                         log::debug!("recved audio format, sample rate={}", f.sample_rate);
                         audio_handler.handle_format(f);
+                    }
+                    MediaData::ResetAudio => {
+                        let mut latest_format = None;
+                        while let Ok(data) = audio_receiver.try_recv() {
+                            if let MediaData::AudioFormat(f) = data {
+                                latest_format = Some(f);
+                            }
+                        }
+                        audio_handler.reset_audio();
+                        if let Some(f) = latest_format {
+                            log::debug!("recved audio format, sample rate={}", f.sample_rate);
+                            audio_handler.handle_format(f);
+                        }
                     }
                     _ => {}
                 }
@@ -5021,6 +5048,7 @@ pub enum Data {
     CloseVoiceCall,
     ContinueInsecureConnection,
     ResetDecoder(Option<usize>),
+    ResetAudio,
     RenameFile((i32, String, String, bool)),
     TakeScreenshot((i32, String)),
 }

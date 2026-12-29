@@ -193,6 +193,11 @@ class RustdeskImpl {
     return Future(() => js.context.callMethod('setByName', ['reconnect']));
   }
 
+  Future<void> sessionResetAudio(
+      {required UuidValue sessionId, dynamic hint}) {
+    return Future.value();
+  }
+
   Future<void> sessionToggleOption(
       {required UuidValue sessionId, required String value, dynamic hint}) {
     return Future(

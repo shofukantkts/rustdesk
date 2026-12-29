@@ -1070,6 +1070,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
             },
+            Data::ResetAudio => {
+                self.audio_sender.send(MediaData::ResetAudio).ok();
+            }
             Data::TakeScreenshot((display, sid)) => {
                 let mut msg = Message::new();
                 msg.set_screenshot_request(ScreenshotRequest {

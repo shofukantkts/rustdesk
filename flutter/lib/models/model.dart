@@ -1104,6 +1104,7 @@ class FfiModel with ChangeNotifier {
 
   void onIosAppResumed() {
     if (!isIOS) return;
+    bind.sessionResetAudio(sessionId: sessionId);
     _iosAppBackgrounded = false;
     _iosLastResumedAt = DateTime.now();
     if (!_iosBackgroundInterruptedConnection || parent.target?.closed == true) {
@@ -1317,6 +1318,7 @@ class FfiModel with ChangeNotifier {
     _relayHintRetryTimer?.cancel();
     _relayHintRetryTimer = null;
     if (isIOS) {
+      bind.sessionResetAudio(sessionId: sessionId);
       _beginIosReconnectCycle();
       if (_isIosBackgroundReconnectContext()) {
         _iosSuppressReconnectDialog = true;

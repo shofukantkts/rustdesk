@@ -1288,6 +1288,10 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
+    pub fn reset_audio(&self) {
+        self.send(Data::ResetAudio);
+    }
+
     pub fn reconnect(&self, force_relay: bool) {
         // 1. If current session is connecting, do not reconnect.
         // 2. If the connection is established, send `Data::Close`.
