@@ -808,60 +808,109 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               if (mounted) setState(() {});
             }
 
+            bool dismissed = false;
+            void dismissSheet() {
+              if (dismissed) return;
+              dismissed = true;
+              Navigator.pop(sheetContext);
+            }
+            double dragDelta = 0;
+
             return SafeArea(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.88,
+                ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Container(
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.white24,
-                        borderRadius: BorderRadius.circular(2),
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onVerticalDragStart: (_) => dragDelta = 0,
+                      onVerticalDragUpdate: (d) {
+                        dragDelta += d.delta.dy;
+                      },
+                      onVerticalDragEnd: (d) {
+                        if (dragDelta > 40 ||
+                            (d.primaryVelocity ?? 0) > 280) {
+                          dismissSheet();
+                        }
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 40,
+                              height: 4,
+                              decoration: BoxDecoration(
+                                color: Colors.white30,
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              children: [
+                                const Text(
+                                  '操作',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const Spacer(),
+                                TextButton.icon(
+                                  style: TextButton.styleFrom(
+                                    foregroundColor: Colors.redAccent,
+                                    backgroundColor:
+                                        Colors.redAccent.withOpacity(0.14),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 12, vertical: 6),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(20),
+                                    ),
+                                  ),
+                                  onPressed: () {
+                                    dismissSheet();
+                                    closeConnection();
+                                  },
+                                  icon: const Icon(Icons.power_settings_new,
+                                      size: 16),
+                                  label: Text(
+                                    translate('Disconnect'),
+                                    style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        const Text(
-                          '操作',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 17,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const Spacer(),
-                        TextButton.icon(
-                          style: TextButton.styleFrom(
-                            foregroundColor: Colors.redAccent,
-                            backgroundColor:
-                                Colors.redAccent.withOpacity(0.14),
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 6),
-                            minimumSize: Size.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                          ),
-                          onPressed: () {
-                            Navigator.pop(sheetContext);
-                            closeConnection();
-                          },
-                          icon: const Icon(Icons.power_settings_new, size: 16),
-                          label: Text(
-                            translate('Disconnect'),
-                            style: const TextStyle(
-                                fontSize: 12, fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                      ],
-                    ),
+                    Flexible(
+                      child: NotificationListener<OverscrollNotification>(
+                        onNotification: (n) {
+                          if (n.metrics.pixels <= 0 && n.overscroll < -16) {
+                            dismissSheet();
+                            return true;
+                          }
+                          return false;
+                        },
+                        child: SingleChildScrollView(
+                          physics: const ClampingScrollPhysics(),
+                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
                     if (canSwitchMode) ...[
-                      const SizedBox(height: 14),
+                      const SizedBox(height: 4),
                       Container(
                         padding: const EdgeInsets.all(4),
                         decoration: BoxDecoration(
@@ -990,6 +1039,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             },
                           ),
                         ],
+                      ),
+                    ),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ],
@@ -1329,6 +1383,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 !isPortrait &&
                 !_iosQuickBarCollapsed)
               Positioned.fill(
+                key: const ValueKey('ios_quick_bar_barrier'),
                 child: GestureDetector(
                   behavior: HitTestBehavior.translucent,
                   onTap: _collapseIosQuickBar,
@@ -1340,7 +1395,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 !_showGestureHelp &&
                 !isPortrait)
               Positioned(
-                right: 8,
+                key: const ValueKey('ios_quick_bar'),
+                right: 0,
                 top: 0,
                 bottom: 0,
                 child: Center(

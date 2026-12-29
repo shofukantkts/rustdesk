@@ -212,7 +212,8 @@ class _IosStatusHudState extends State<IosStatusHud> {
 }
 
 /// Vertical right-edge quick action rail modeled after UU Remote's iOS bar.
-class IosQuickBar extends StatelessWidget {
+/// Anchored flush to the right edge with a smooth slide animation (< 0.5s).
+class IosQuickBar extends StatefulWidget {
   final bool collapsed;
   final bool showKeyboardButton;
   final bool showShortcutButtons;
@@ -235,6 +236,49 @@ class IosQuickBar extends StatelessWidget {
     required this.onSwitchWindows,
     required this.onDisconnect,
   }) : super(key: key);
+
+  @override
+  State<IosQuickBar> createState() => _IosQuickBarState();
+}
+
+class _IosQuickBarState extends State<IosQuickBar>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<double> _curve;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 240),
+      reverseDuration: const Duration(milliseconds: 190),
+      value: widget.collapsed ? 0.0 : 1.0,
+    );
+    _curve = CurvedAnimation(
+      parent: _controller,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant IosQuickBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.collapsed != widget.collapsed) {
+      if (widget.collapsed) {
+        _controller.reverse();
+      } else {
+        _controller.forward();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
 
   Widget _buildItem({
     required IconData icon,
@@ -273,120 +317,131 @@ class IosQuickBar extends StatelessWidget {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final Widget child = collapsed
-        ? Material(
-            key: const ValueKey('collapsed'),
-            color: Colors.black.withOpacity(0.55),
+  Widget _buildCollapsedHandle() {
+    return Material(
+      color: Colors.black.withOpacity(0.58),
+      borderRadius: const BorderRadius.horizontal(left: Radius.circular(10)),
+      child: InkWell(
+        onTap: widget.onToggleCollapsed,
+        borderRadius: const BorderRadius.horizontal(left: Radius.circular(10)),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 16),
+          decoration: BoxDecoration(
             borderRadius:
                 const BorderRadius.horizontal(left: Radius.circular(10)),
-            child: InkWell(
-              onTap: onToggleCollapsed,
-              borderRadius:
-                  const BorderRadius.horizontal(left: Radius.circular(10)),
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 4, vertical: 14),
-                decoration: BoxDecoration(
-                  borderRadius:
-                      const BorderRadius.horizontal(left: Radius.circular(10)),
-                  border: Border.all(
-                    color: Colors.white.withOpacity(0.14),
-                    width: 0.5,
-                  ),
-                ),
-                child: const Icon(
-                  Icons.chevron_left,
-                  color: Colors.white,
+            border: Border(
+              top: BorderSide(color: Colors.white.withOpacity(0.16), width: 0.5),
+              bottom:
+                  BorderSide(color: Colors.white.withOpacity(0.16), width: 0.5),
+              left:
+                  BorderSide(color: Colors.white.withOpacity(0.16), width: 0.5),
+            ),
+          ),
+          child: const Icon(
+            Icons.chevron_left,
+            color: Colors.white,
+            size: 18,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildExpandedPanel() {
+    return Material(
+      color: Colors.black.withOpacity(0.72),
+      borderRadius: const BorderRadius.horizontal(left: Radius.circular(14)),
+      elevation: 4,
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius:
+              const BorderRadius.horizontal(left: Radius.circular(14)),
+          border: Border(
+            top: BorderSide(color: Colors.white.withOpacity(0.14), width: 0.5),
+            bottom:
+                BorderSide(color: Colors.white.withOpacity(0.14), width: 0.5),
+            left: BorderSide(color: Colors.white.withOpacity(0.14), width: 0.5),
+          ),
+        ),
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _buildItem(
+              icon: Icons.tune,
+              label: translate('Actions'),
+              onTap: widget.onOpenActions,
+            ),
+            if (widget.showKeyboardButton)
+              _buildItem(
+                icon: Icons.keyboard,
+                label: translate('Keyboard'),
+                onTap: widget.onOpenKeyboard,
+              ),
+            if (widget.showShortcutButtons) ...[
+              _buildItem(
+                icon: Icons.desktop_windows_outlined,
+                label: translate('Show desktop'),
+                onTap: widget.onShowDesktop,
+              ),
+              _buildItem(
+                icon: Icons.grid_view_rounded,
+                label: translate('Switch windows'),
+                onTap: widget.onSwitchWindows,
+              ),
+            ],
+            _buildItem(
+              icon: Icons.power_settings_new,
+              label: translate('Disconnect'),
+              color: Colors.redAccent,
+              onTap: widget.onDisconnect,
+            ),
+            InkWell(
+              onTap: widget.onToggleCollapsed,
+              borderRadius: BorderRadius.circular(8),
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+                child: Icon(
+                  Icons.chevron_right,
+                  color: Colors.white70,
                   size: 18,
                 ),
               ),
             ),
-          )
-        : Material(
-            key: const ValueKey('expanded'),
-            color: Colors.black.withOpacity(0.68),
-            borderRadius: BorderRadius.circular(14),
-            elevation: 4,
-            child: Container(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: Colors.white.withOpacity(0.14),
-                  width: 0.5,
-                ),
-              ),
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _buildItem(
-                    icon: Icons.tune,
-                    label: translate('Actions'),
-                    onTap: onOpenActions,
-                  ),
-                  if (showKeyboardButton)
-                    _buildItem(
-                      icon: Icons.keyboard,
-                      label: translate('Keyboard'),
-                      onTap: onOpenKeyboard,
-                    ),
-                  if (showShortcutButtons) ...[
-                    _buildItem(
-                      icon: Icons.desktop_windows_outlined,
-                      label: translate('Show desktop'),
-                      onTap: onShowDesktop,
-                    ),
-                    _buildItem(
-                      icon: Icons.grid_view_rounded,
-                      label: translate('Switch windows'),
-                      onTap: onSwitchWindows,
-                    ),
-                  ],
-                  _buildItem(
-                    icon: Icons.power_settings_new,
-                    label: translate('Disconnect'),
-                    color: Colors.redAccent,
-                    onTap: onDisconnect,
-                  ),
-                  InkWell(
-                    onTap: onToggleCollapsed,
-                    borderRadius: BorderRadius.circular(8),
-                    child: const Padding(
-                      padding:
-                          EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-                      child: Icon(
-                        Icons.chevron_right,
-                        color: Colors.white70,
-                        size: 18,
-                      ),
-                    ),
-                  ),
-                ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _curve,
+      builder: (context, _) {
+        final t = _curve.value;
+        return Stack(
+          alignment: Alignment.centerRight,
+          clipBehavior: Clip.none,
+          children: [
+            IgnorePointer(
+              ignoring: t > 0.5,
+              child: Opacity(
+                opacity: (1.0 - t * 2.0).clamp(0.0, 1.0),
+                child: _buildCollapsedHandle(),
               ),
             ),
-          );
-
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 220),
-      reverseDuration: const Duration(milliseconds: 180),
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
-      transitionBuilder: (widget, animation) {
-        final offset = Tween<Offset>(
-          begin: const Offset(0.35, 0),
-          end: Offset.zero,
-        ).animate(animation);
-        return FadeTransition(
-          opacity: animation,
-          child: SlideTransition(
-            position: offset,
-            child: widget,
-          ),
+            if (t > 0.001)
+              IgnorePointer(
+                ignoring: widget.collapsed,
+                child: FractionalTranslation(
+                  translation: Offset(1.0 - t, 0),
+                  child: _buildExpandedPanel(),
+                ),
+              ),
+          ],
         );
       },
-      child: child,
     );
   }
 }
