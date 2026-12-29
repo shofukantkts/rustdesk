@@ -3445,6 +3445,14 @@ impl Connection {
                             }
                         }
                     }
+                    if !handle_fa
+                        && self.file
+                        && !self.view_camera
+                        && self.port_forward_address.is_empty()
+                        && !self.terminal
+                    {
+                        handle_fa = true;
+                    }
                     if handle_fa {
                         if self.delayed_read_dir.is_some() {
                             if let Some(file_action::Union::ReadDir(rd)) = fa.union {

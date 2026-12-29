@@ -12,6 +12,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
+import 'package:flutter_hbb/mobile/widgets/ios_files_transfer_sheet.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_host_groups.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_uu_overlays.dart';
 import 'package:flutter_hbb/mobile/widgets/remote_keyboard_panel.dart';
@@ -1363,86 +1364,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _pickAndSendFilesToRemote() async {
-    if (!isIOS) return;
-    final ffiModel = gFFI.ffiModel;
-    ffiModel.beginIosDocumentPicker();
-    List<dynamic>? picked;
-    try {
-      picked = await _iosFilesChannel
-          .invokeMethod<List<dynamic>>('pickFilesToSend');
-    } catch (e) {
-      debugPrint('Failed to pick files: $e');
-      if (mounted) showToast('传文件失败');
-      return;
-    } finally {
-      ffiModel.endIosDocumentPicker();
-    }
-    if (!mounted || gFFI.closed) return;
-    if (picked == null || picked.isEmpty) return;
-    final files = <({String path, String name})>[];
-    for (final item in picked) {
-      if (item is! Map) continue;
-      final path = item['path'];
-      final name = item['name'];
-      if (path is! String || path.isEmpty) continue;
-      final fileName =
-          name is String && name.isNotEmpty ? name : path.split('/').last;
-      if (fileName.isEmpty) continue;
-      files.add((path: path, name: fileName));
-    }
-    if (files.isEmpty) return;
-    final remoteDir = await _resolveRemoteFileSendDirectory();
-    if (remoteDir == null) {
-      if (mounted) showToast('传文件失败');
-      return;
-    }
-    final isWindows = gFFI.ffiModel.pi.platform == kPeerPlatformWindows;
-    var started = 0;
-    // Keep temp copies for Rust's async read; iOS purges tmp.
-    for (final file in files) {
-      try {
-        await bind.sessionSendFiles(
-          sessionId: sessionId,
-          actId: JobController.jobID.next(),
-          path: file.path,
-          to: PathUtil.join(remoteDir, file.name, isWindows),
-          fileNum: 0,
-          includeHidden: false,
-          isRemote: false,
-          isDir: false,
-        );
-        started++;
-      } catch (e) {
-        debugPrint('Failed to send ${file.path}: $e');
-      }
-    }
-    if (!mounted) return;
-    if (started > 0) {
-      showToast('已开始发送 $started 个文件');
-    } else {
-      showToast('传文件失败');
-    }
-  }
-
-  Future<String?> _resolveRemoteFileSendDirectory() async {
-    final isWindows = gFFI.ffiModel.pi.platform == kPeerPlatformWindows;
-    try {
-      final dir = await gFFI.fileModel.fileFetcher
-          .fetchDirectory('', false, false)
-          .timeout(const Duration(seconds: 10));
-      if (dir.path.isEmpty) return null;
-      if (dir.entries.any((e) => e.isDirectory && e.name == 'Downloads')) {
-        return PathUtil.join(dir.path, 'Downloads', isWindows);
-      }
-      return dir.path;
-    } catch (e) {
-      debugPrint('Failed to resolve remote directory: $e');
-      return null;
-    } finally {
-      gFFI.fileModel.remoteController.options.value.clear();
-      gFFI.fileModel.remoteController.directory.value.clear();
-    }
+  Future<void> _openIosFilesTransferSheet() async {
+    if (!isIOS || !mounted || gFFI.closed) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => IosFilesTransferSheet(
+        ffi: gFFI,
+        filesChannel: _iosFilesChannel,
+      ),
+    );
   }
 
   double? _lockedKeyboardTotalHeight(BuildContext context) {
@@ -2166,7 +2098,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           onTap: () {
                             HapticFeedback.lightImpact();
                             Navigator.pop(sheetContext);
-                            _pickAndSendFilesToRemote();
+                            _openIosFilesTransferSheet();
                           },
                           child: Padding(
                             padding: const EdgeInsets.symmetric(
@@ -2178,7 +2110,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                 const SizedBox(width: 12),
                                 const Expanded(
                                   child: Text(
-                                    '传文件（文件 App）',
+                                    '双向传文件（文件 App）',
                                     style: TextStyle(
                                         color: Colors.white, fontSize: 14),
                                   ),
