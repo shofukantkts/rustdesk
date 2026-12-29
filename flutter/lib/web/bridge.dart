@@ -481,6 +481,13 @@ class RustdeskImpl {
         () => js.context.callMethod('setByName', ['input_string', value]));
   }
 
+  Future<void> sessionSendClipboardImage(
+      {required UuidValue sessionId,
+      required Uint8List pngBytes,
+      dynamic hint}) {
+    throw UnimplementedError("sessionSendClipboardImage");
+  }
+
   Future<void> sessionSendChat(
       {required UuidValue sessionId, required String text, dynamic hint}) {
     return Future(

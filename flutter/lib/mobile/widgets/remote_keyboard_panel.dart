@@ -12,6 +12,17 @@ class RemoteKeyboardPanel extends StatefulWidget {
   static const headerHeight = 40.0;
   final double reservedInset;
 
+  static double defaultTotalHeight(MediaQueryData media) {
+    final availableHeight = media.size.height - media.viewPadding.bottom;
+    final portrait = media.orientation == Orientation.portrait;
+    final maxHeight = math.max(headerHeight, availableHeight - 72.0);
+    final minimumHeight = math.min(portrait ? 240.0 : 180.0, maxHeight);
+    final preferredHeight = math.min(
+        availableHeight * (portrait ? 0.40 : 0.54), portrait ? 320.0 : 240.0);
+    return preferredHeight.clamp(minimumHeight, maxHeight).toDouble() +
+        media.viewPadding.bottom;
+  }
+
   const RemoteKeyboardPanel({
     super.key,
     required this.tab,
@@ -45,7 +56,7 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   static const _keyColor = Color(0xFF2B2B34);
   static const _keyBorderColor = Color(0x1FFFFFFF);
   static const _selectedColor = Color(0xFF3B82F6);
-  final Set<String> _heldModifiers = <String>{};
+  final Map<String, Set<int>> _heldModifierPointers = <String, Set<int>>{};
   static const _shiftedKeys = <String, String>{
     'VK_1': '!',
     'VK_2': '@',
@@ -123,11 +134,43 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   }
 
   void _releaseHeldModifiers() {
-    if (_heldModifiers.isEmpty) return;
-    for (final key in _heldModifiers.toList()) {
+    if (_heldModifierPointers.isEmpty) return;
+    for (final key in _heldModifierPointers.keys.toList()) {
       _setModifierState(key, false);
+      _sendModifierKey(key, down: false);
     }
-    _heldModifiers.clear();
+    _heldModifierPointers.clear();
+  }
+
+  bool _isModifierHeld(String keyCode) =>
+      _heldModifierPointers[keyCode]?.isNotEmpty ?? false;
+
+  void _sendModifierKey(String keyCode, {required bool down}) {
+    widget.inputModel.inputKey(keyCode, down: down, press: false);
+  }
+
+  void _pressModifierPointer(String keyCode, int pointer) {
+    final pointers =
+        _heldModifierPointers.putIfAbsent(keyCode, () => <int>{});
+    final wasHeld = pointers.isNotEmpty;
+    final added = pointers.add(pointer);
+    if (!added || wasHeld) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _setModifierState(keyCode, true);
+    });
+    _sendModifierKey(keyCode, down: true);
+  }
+
+  void _releaseModifierPointer(String keyCode, int pointer) {
+    final pointers = _heldModifierPointers[keyCode];
+    if (pointers == null || !pointers.remove(pointer)) return;
+    if (pointers.isNotEmpty) return;
+    _heldModifierPointers.remove(keyCode);
+    setState(() {
+      _setModifierState(keyCode, false);
+    });
+    _sendModifierKey(keyCode, down: false);
   }
 
   void _setModifierState(String key, bool pressed) {
@@ -151,17 +194,17 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     if (widget.tab == RemoteKeyboardTab.inputMethod) return _headerHeight;
     final media = MediaQuery.of(context);
     final availableHeight = media.size.height - media.viewPadding.bottom;
-    final portrait = media.size.height > media.size.width;
     final maxHeight = math.max(_headerHeight, availableHeight - 72.0);
-    final minimumHeight = math.min(portrait ? 240.0 : 180.0, maxHeight);
     final locked = widget.lockedTotalHeight;
     if (locked != null && locked > _headerHeight) {
       final adjusted = math.max(0.0, locked - media.viewPadding.bottom);
       return adjusted.clamp(math.min(140.0, maxHeight), maxHeight).toDouble();
     }
-    final preferredHeight = math.min(
-        availableHeight * (portrait ? 0.40 : 0.54), portrait ? 320.0 : 240.0);
-    return preferredHeight.clamp(minimumHeight, maxHeight).toDouble();
+    final defaultPanelHeight = RemoteKeyboardPanel.defaultTotalHeight(media) -
+        media.viewPadding.bottom;
+    return defaultPanelHeight
+        .clamp(math.min(140.0, maxHeight), maxHeight)
+        .toDouble();
   }
 
   void _reportHeight(BuildContext context, double panelHeight) {
@@ -634,31 +677,19 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
 
   Widget _modifierKeyCap(String label,
       {required String keyCode, bool active = false}) {
-    final isHeld = _heldModifiers.contains(keyCode);
+    final isHeld = _isModifierHeld(keyCode);
     final highlighted = active || isHeld;
     return Listener(
       behavior: HitTestBehavior.opaque,
-      onPointerDown: (_) {
+      onPointerDown: (event) {
         if (_combinedKeyMode) return;
-        HapticFeedback.selectionClick();
-        setState(() {
-          _heldModifiers.add(keyCode);
-          _setModifierState(keyCode, true);
-        });
+        _pressModifierPointer(keyCode, event.pointer);
       },
-      onPointerUp: (_) {
-        if (_combinedKeyMode) return;
-        setState(() {
-          _heldModifiers.remove(keyCode);
-          _setModifierState(keyCode, false);
-        });
+      onPointerUp: (event) {
+        _releaseModifierPointer(keyCode, event.pointer);
       },
-      onPointerCancel: (_) {
-        if (_combinedKeyMode) return;
-        setState(() {
-          _heldModifiers.remove(keyCode);
-          _setModifierState(keyCode, false);
-        });
+      onPointerCancel: (event) {
+        _releaseModifierPointer(keyCode, event.pointer);
       },
       child: Material(
         color: highlighted ? _selectedColor : _keyColor,
@@ -768,6 +799,7 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     setState(() {
       _combinedKeyMode = value ?? false;
       if (!_combinedKeyMode) {
+        _releaseHeldModifiers();
         widget.inputModel.ctrl = false;
         widget.inputModel.shift = false;
         widget.inputModel.alt = false;

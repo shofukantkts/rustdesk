@@ -172,13 +172,20 @@ jobs:
         run: |
           set -euo pipefail
           ASSET="${{ steps.cache-keys.outputs.vcpkg_asset }}"
-          if ! gh release view "$CACHE_RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$CACHE_RELEASE_TAG" \
+          ensure_cache_release() {
+            if gh release view "$CACHE_RELEASE_TAG" >/dev/null 2>&1; then
+              return 0
+            fi
+            if ! gh release create "$CACHE_RELEASE_TAG" \
               --title "iOS CI Prebuilt Cache" \
               --notes "Automated cache for iOS Only Build (vcpkg arm64-ios and liblibrustdesk.a)." \
               --prerelease \
-              --latest=false
-          fi
+              --latest=false; then
+              # A concurrent run may have created the release between view and create.
+              gh release view "$CACHE_RELEASE_TAG" >/dev/null 2>&1
+            fi
+          }
+          ensure_cache_release
           tar -czf "$RUNNER_TEMP/$ASSET" -C "$VCPKG_ROOT" installed
           ls -lh "$RUNNER_TEMP/$ASSET"
           gh release upload "$CACHE_RELEASE_TAG" "$RUNNER_TEMP/$ASSET" --clobber
@@ -213,13 +220,20 @@ jobs:
         run: |
           set -euo pipefail
           ASSET="${{ steps.cache-keys.outputs.rustlib_asset }}"
-          if ! gh release view "$CACHE_RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$CACHE_RELEASE_TAG" \
+          ensure_cache_release() {
+            if gh release view "$CACHE_RELEASE_TAG" >/dev/null 2>&1; then
+              return 0
+            fi
+            if ! gh release create "$CACHE_RELEASE_TAG" \
               --title "iOS CI Prebuilt Cache" \
               --notes "Automated cache for iOS Only Build (vcpkg arm64-ios and liblibrustdesk.a)." \
               --prerelease \
-              --latest=false
-          fi
+              --latest=false; then
+              # A concurrent run may have created the release between view and create.
+              gh release view "$CACHE_RELEASE_TAG" >/dev/null 2>&1
+            fi
+          }
+          ensure_cache_release
           tar -czf "$RUNNER_TEMP/$ASSET" -C target/aarch64-apple-ios/release liblibrustdesk.a
           ls -lh "$RUNNER_TEMP/$ASSET"
           gh release upload "$CACHE_RELEASE_TAG" "$RUNNER_TEMP/$ASSET" --clobber

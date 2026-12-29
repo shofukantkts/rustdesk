@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -60,6 +61,23 @@ Offset _lastSpecialHoldDragFocalPoint = Offset.zero;
 
 enum _IosTwoFingerGesture { pending, pinch, verticalScroll, pan }
 
+enum _IosThreeFingerIntent { pending, scroll, appSwitch }
+
+class _IosLongPressDragState {
+  _IosLongPressDragState(this.inputModel);
+
+  final InputModel inputModel;
+  bool active = true;
+  bool downSent = false;
+
+  Future<void> sendUpUnchecked() async {
+    await bind.sessionSendMouse(
+        sessionId: inputModel.sessionId,
+        msg: json.encode(inputModel
+            .modify({'type': 'up', 'buttons': MouseButtons.left.value})));
+  }
+}
+
 class RawTouchGestureDetectorRegion extends StatefulWidget {
   final Widget child;
   final FFI ffi;
@@ -105,26 +123,38 @@ class _RawTouchGestureDetectorRegionState
   Offset _lastPosOfDoubleTapDown = Offset.zero;
   bool _touchModePanStarted = false;
   Offset _doubleFinerTapPosition = Offset.zero;
-  bool _iosLongPressDragActive = false;
+  _IosLongPressDragState? _iosLongPressDrag;
+  Future<void> _iosLongPressDragChain = Future.value();
   Offset _iosLastLongPressDragPos = Offset.zero;
   final Set<int> _iosActivePointers = <int>{};
   int _iosTapCount = 0;
   DateTime? _iosPointerDownAt;
   Offset? _iosPointerDownPos;
+  double _iosPointerMaxTravel = 0;
   DateTime? _iosLastTapUpAt;
   Offset _iosLastTapUpPos = Offset.zero;
   DateTime? _iosLastSentClickAt;
-  Offset? _iosLastSentClickPos;
+  Timer? _iosClickTimer;
+  Offset _iosPendingClickPos = Offset.zero;
+  SessionID? _iosClickSessionId;
+  int? _iosClickEpoch;
+  int _iosClickGeneration = 0;
   Future<void> _iosClickChain = Future.value();
+  late SessionID _iosSessionId;
   bool _iosHandleSinglePointerTap() =>
       isIOS && !widget.isCamera && !ffiModel.isPeerMobile;
   Offset _iosThreeFingerDelta = Offset.zero;
-  bool _iosThreeFingerSwitched = false;
+  _IosThreeFingerIntent _iosThreeFingerIntent = _IosThreeFingerIntent.pending;
   bool _iosScrollHapticSent = false;
   _IosTwoFingerGesture _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
   Offset _iosTwoFingerDelta = Offset.zero;
   double _iosTwoFingerScrollIntegral = 0;
+  double _iosThreeFingerScrollIntegral = 0;
   bool _iosTwoFingerHadMouseDown = false;
+
+  // Match Windows' default double-click interval so a buffered chain starts
+  // cleanly after the previous one.
+  static const _iosMultiTapWindow = Duration(milliseconds: 500);
 
   // For mouse mode, we need to block the events when the cursor is in a blocked area.
   // So we need to cache the last tap down position.
@@ -139,123 +169,287 @@ class _RawTouchGestureDetectorRegionState
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
-  void _enqueueIosClicks(Offset localPos, int count,
-      {bool waitForFreshWindow = false, bool forceMove = false}) {
+  @override
+  void initState() {
+    super.initState();
+    _iosSessionId = sessionId;
+  }
+
+  @override
+  void didUpdateWidget(covariant RawTouchGestureDetectorRegion oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_iosSessionId != widget.ffi.sessionId) {
+      _iosSessionId = widget.ffi.sessionId;
+      _cancelIosClickChain();
+      _endIosLongPressDrag();
+      _resetIosMultiFingerGesture();
+    }
+  }
+
+  @override
+  void dispose() {
+    _cancelIosClickChain();
+    _endIosLongPressDrag();
+    _resetIosMultiFingerGesture();
+    super.dispose();
+  }
+
+  void _resetIosMultiFingerGesture() {
+    _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
+    _iosTwoFingerDelta = Offset.zero;
+    _iosTwoFingerScrollIntegral = 0;
+    _iosTwoFingerHadMouseDown = false;
+    _iosThreeFingerDelta = Offset.zero;
+    _iosThreeFingerScrollIntegral = 0;
+    _iosThreeFingerIntent = _IosThreeFingerIntent.pending;
+    _iosScrollHapticSent = false;
+    _scale = 1;
+  }
+
+  void _resetIosMultiFingerGestureIfIdle() {
+    if (_iosActivePointers.isEmpty) {
+      _resetIosMultiFingerGesture();
+    }
+  }
+
+  void _cancelIosClickChain() {
+    _iosClickGeneration++;
+    _iosClickTimer?.cancel();
+    _iosClickTimer = null;
+    _iosTapCount = 0;
+    _iosPendingClickPos = Offset.zero;
+    _iosClickSessionId = null;
+    _iosClickEpoch = null;
+    _iosLastTapUpAt = null;
+    _iosLastTapUpPos = Offset.zero;
+    _iosPointerDownAt = null;
+    _iosPointerDownPos = null;
+    _iosPointerMaxTravel = 0;
+  }
+
+  void _flushIosClickChain() {
+    _iosClickTimer?.cancel();
+    _iosClickTimer = null;
+    final count = _iosTapCount;
+    final pos = _iosPendingClickPos;
+    final sid = _iosClickSessionId;
+    final epoch = _iosClickEpoch;
+    _iosTapCount = 0;
+    _iosPendingClickPos = Offset.zero;
+    _iosClickSessionId = null;
+    _iosClickEpoch = null;
+    _iosLastTapUpAt = null;
+    _iosLastTapUpPos = Offset.zero;
+    if (count > 0 &&
+        sid != null &&
+        sid == sessionId &&
+        epoch != null &&
+        epoch == ffiModel.iosReconnectEpoch) {
+      _enqueueIosClicks(pos, count, sid, epoch);
+    }
+  }
+
+  void _resumeIosClickChainTimer() {
+    if (_iosTapCount == 0) return;
+    if (_iosClickSessionId != sessionId ||
+        _iosClickEpoch != ffiModel.iosReconnectEpoch) {
+      _cancelIosClickChain();
+      return;
+    }
+    final lastUp = _iosLastTapUpAt;
+    if (lastUp == null) return;
+    _iosClickTimer?.cancel();
+    _iosClickTimer = null;
+    final elapsed = DateTime.now().difference(lastUp).inMilliseconds;
+    final remaining = _iosMultiTapWindow.inMilliseconds - elapsed;
+    if (remaining <= 0) {
+      _flushIosClickChain();
+      return;
+    }
+    _iosClickTimer = Timer(Duration(milliseconds: remaining), () {
+      _iosClickTimer = null;
+      _flushIosClickChain();
+    });
+  }
+
+  void _enqueueIosClicks(
+      Offset localPos, int count, SessionID sid, int epoch) {
+    final generation = _iosClickGeneration;
+    final sessionFfi = widget.ffi;
+    final cursorModel = sessionFfi.cursorModel;
+    final model = sessionFfi.inputModel;
+    final useTouch = handleTouch;
     _iosClickChain = _iosClickChain.then((_) async {
-      if (waitForFreshWindow && _iosLastSentClickAt != null) {
+      bool isCurrent() =>
+          generation == _iosClickGeneration &&
+          sessionFfi.sessionId == sid &&
+          ffiModel.iosReconnectEpoch == epoch;
+      if (!isCurrent()) {
+        return;
+      }
+      if (_iosLastSentClickAt != null) {
         final elapsed =
             DateTime.now().difference(_iosLastSentClickAt!).inMilliseconds;
-        // Wait past desktop multi-click timeout (GNOME 400ms / Win 500ms) so
-        // the replayed burst starts cleanly at click 1 instead of merging.
-        final remaining = 460 - elapsed;
+        final remaining = _iosMultiTapWindow.inMilliseconds - elapsed;
         if (remaining > 0) {
           await Future.delayed(Duration(milliseconds: remaining));
+          if (!isCurrent()) {
+            return;
+          }
         }
       }
-      if (handleTouch) {
-        if (!ffi.cursorModel.isInRemoteRect(localPos)) return;
-        final needsMove = forceMove ||
-            _iosLastSentClickPos == null ||
-            (localPos - _iosLastSentClickPos!).distance > 25.0;
-        if (needsMove) {
-          await ffi.cursorModel.move(localPos.dx, localPos.dy);
-          _iosLastSentClickPos = localPos;
+      if (useTouch) {
+        if (!cursorModel.isInRemoteRect(localPos)) return;
+        await cursorModel.move(localPos.dx, localPos.dy);
+        if (!isCurrent()) {
+          return;
         }
-      } else if (ffi.cursorModel.shouldBlock(localPos.dx, localPos.dy)) {
+      } else if (cursorModel.shouldBlock(localPos.dx, localPos.dy)) {
         return;
       }
       for (var i = 0; i < count; i++) {
-        await inputModel.tapDown(MouseButtons.left);
+        if (!isCurrent()) {
+          return;
+        }
+        await model.tapDown(MouseButtons.left);
         await Future.delayed(const Duration(milliseconds: 16));
-        await inputModel.tapUp(MouseButtons.left);
+        await model.tapUp(MouseButtons.left);
+        _iosLastSentClickAt = DateTime.now();
+        if (!isCurrent()) {
+          return;
+        }
         if (i + 1 < count) {
           await Future.delayed(const Duration(milliseconds: 28));
         }
       }
-      _iosLastSentClickAt = DateTime.now();
     }).catchError((_) {});
   }
 
   void _onIosPointerDown(PointerDownEvent e) {
-    if (!_iosHandleSinglePointerTap()) return;
+    if (!isIOS) return;
+    if (sessionId != _iosSessionId) {
+      _iosSessionId = sessionId;
+      _cancelIosClickChain();
+      _endIosLongPressDrag();
+      _resetIosMultiFingerGesture();
+    }
     _iosActivePointers.add(e.pointer);
-    if (_iosActivePointers.length > 1) {
-      _iosTapCount = 0;
-      _iosPointerDownAt = null;
-      _iosPointerDownPos = null;
-      return;
+    if (_iosActivePointers.length == 1) {
+      _resetIosMultiFingerGesture();
+    } else {
+      _endIosLongPressDrag();
+      _flushIosClickChain();
+    }
+    if (!_iosHandleSinglePointerTap() || _iosActivePointers.length > 1) return;
+    if (_iosTapCount > 0 &&
+        (_iosClickSessionId != sessionId ||
+            _iosClickEpoch != ffiModel.iosReconnectEpoch)) {
+      _cancelIosClickChain();
+    }
+    if (_iosTapCount > 0) {
+      final lastUp = _iosLastTapUpAt;
+      if (lastUp != null &&
+          DateTime.now().difference(lastUp).inMilliseconds <
+              _iosMultiTapWindow.inMilliseconds) {
+        _iosClickTimer?.cancel();
+        _iosClickTimer = null;
+      } else {
+        _flushIosClickChain();
+      }
     }
     _iosPointerDownAt = DateTime.now();
     _iosPointerDownPos = e.localPosition;
+    _iosPointerMaxTravel = 0;
+  }
+
+  void _onIosPointerMove(PointerMoveEvent e) {
+    if (!_iosHandleSinglePointerTap() || _iosActivePointers.length != 1) return;
+    final downPos = _iosPointerDownPos;
+    if (downPos == null) return;
+    final travel = (e.localPosition - downPos).distance;
+    if (travel > _iosPointerMaxTravel) {
+      _iosPointerMaxTravel = travel;
+    }
   }
 
   void _onIosPointerUp(PointerUpEvent e) {
-    if (!_iosHandleSinglePointerTap()) return;
+    if (!isIOS) return;
     _iosActivePointers.remove(e.pointer);
+    if (_iosActivePointers.isEmpty) {
+      scheduleMicrotask(_resetIosMultiFingerGesture);
+    }
+    _endIosLongPressDrag();
+    if (!_iosHandleSinglePointerTap()) return;
     final downAt = _iosPointerDownAt;
     final downPos = _iosPointerDownPos;
+    final previousMaxTravel = _iosPointerMaxTravel;
     _iosPointerDownAt = null;
     _iosPointerDownPos = null;
+    _iosPointerMaxTravel = 0;
     if (_iosActivePointers.isNotEmpty || downAt == null || downPos == null) {
-      _iosTapCount = 0;
+      if (_iosTapCount > 0) {
+        _cancelIosClickChain();
+      }
       return;
     }
-    // Filter duplicate touch tap events on iOS (Magic Mouse issue).
+    final maxTravel = max(
+        previousMaxTravel, (e.localPosition - downPos).distance);
     if (inputModel.shouldIgnoreTouchTap(e.position)) {
+      _resumeIosClickChainTimer();
       return;
     }
     final now = DateTime.now();
     final isQuickTap = now.difference(downAt).inMilliseconds <= 350 &&
-        (e.localPosition - downPos).distance <= 30.0;
+        maxTravel <= 30.0;
     if (!isQuickTap) {
-      _iosTapCount = 0;
-      _iosLastTapUpAt = null;
+      _resumeIosClickChainTimer();
       return;
+    }
+    if (_iosTapCount > 0 &&
+        (_iosClickSessionId != sessionId ||
+            _iosClickEpoch != ffiModel.iosReconnectEpoch)) {
+      _cancelIosClickChain();
     }
     final lastUp = _iosLastTapUpAt;
     final gapMs =
         lastUp == null ? null : now.difference(lastUp).inMilliseconds;
     final nearLast = lastUp != null &&
-        (e.localPosition - _iosLastTapUpPos).distance <= 60.0;
-    if (gapMs != null && gapMs <= 650 && nearLast) {
-      _iosTapCount += 1;
+        (e.localPosition - _iosLastTapUpPos).distance <= 28.0;
+    final continuesChain =
+        _iosTapCount > 0 && gapMs != null && gapMs <= 650 && nearLast;
+    if (_iosTapCount > 0 && !continuesChain) {
+      _flushIosClickChain();
+    }
+    if (_iosTapCount > 0 && continuesChain) {
+      _iosTapCount++;
     } else {
       _iosTapCount = 1;
+      _iosClickSessionId = sessionId;
+      _iosClickEpoch = ffiModel.iosReconnectEpoch;
     }
+    _iosPendingClickPos = e.localPosition;
     _iosLastTapUpAt = now;
     _iosLastTapUpPos = e.localPosition;
-
-    // Keep fast taps (<= 240ms gap, well under GNOME's 400ms threshold + RTT)
-    // as immediate 1 -> 2 -> 3 clicks. For slower taps, wait past the old
-    // multi-click window and replay a tight burst so triple-click never splits
-    // into "double-click + single-click".
-    final fastEnough = gapMs != null && gapMs <= 240;
-    if (_iosTapCount == 1) {
-      _enqueueIosClicks(e.localPosition, 1, forceMove: true);
-    } else if (_iosTapCount == 2) {
-      if (fastEnough) {
-        _enqueueIosClicks(e.localPosition, 1);
-      } else {
-        _enqueueIosClicks(e.localPosition, 2, waitForFreshWindow: true);
-      }
-    } else if (_iosTapCount >= 3) {
-      _iosTapCount = 0;
-      _iosLastTapUpAt = null;
-      if (fastEnough) {
-        _enqueueIosClicks(e.localPosition, 1);
-      } else {
-        _enqueueIosClicks(e.localPosition, 3, waitForFreshWindow: true);
-      }
+    if (_iosTapCount >= 3) {
+      _flushIosClickChain();
       HapticFeedback.lightImpact();
+      return;
     }
+    _iosClickTimer?.cancel();
+    _iosClickTimer = Timer(_iosMultiTapWindow, () {
+      _iosClickTimer = null;
+      _flushIosClickChain();
+    });
   }
 
   void _onIosPointerCancel(PointerCancelEvent e) {
-    if (!isIOS || widget.isCamera || ffiModel.isPeerMobile) return;
+    if (!isIOS) return;
     _iosActivePointers.remove(e.pointer);
-    _iosTapCount = 0;
-    _iosPointerDownAt = null;
-    _iosPointerDownPos = null;
+    _endIosLongPressDrag();
+    _resetIosMultiFingerGesture();
+    if (_iosHandleSinglePointerTap()) {
+      _cancelIosClickChain();
+    }
   }
 
   @override
@@ -268,6 +462,7 @@ class _RawTouchGestureDetectorRegionState
     return Listener(
       behavior: HitTestBehavior.translucent,
       onPointerDown: _onIosPointerDown,
+      onPointerMove: _onIosPointerMove,
       onPointerUp: _onIosPointerUp,
       onPointerCancel: _onIosPointerCancel,
       child: detector,
@@ -412,12 +607,14 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onLongPressUp() async {
+    if (_iosLongPressDrag != null) {
+      _endIosLongPressDrag();
+      return;
+    }
     if (isNotTouchBasedDevice()) {
       return;
     }
-    if (_iosLongPressDragActive) {
-      _iosLongPressDragActive = false;
-      await inputModel.sendMouse('up', MouseButtons.left);
+    if (isIOS && !widget.isCamera && !ffiModel.isPeerMobile) {
       return;
     }
     if (handleTouch) {
@@ -425,11 +622,64 @@ class _RawTouchGestureDetectorRegionState
     }
   }
 
-  onLongPressCancel() async {
-    if (_iosLongPressDragActive) {
-      _iosLongPressDragActive = false;
-      await inputModel.sendMouse('up', MouseButtons.left);
+  onLongPressCancel() {
+    _endIosLongPressDrag();
+  }
+
+  void _endIosLongPressDrag() {
+    final drag = _iosLongPressDrag;
+    if (drag == null) return;
+    drag.active = false;
+    _iosLongPressDrag = null;
+    _iosLongPressDragChain = _iosLongPressDragChain.then((_) async {
+      if (!drag.downSent) return;
+      drag.downSent = false;
+      await drag.sendUpUnchecked();
+    }).catchError((_) {});
+  }
+
+  void _startIosLongPressDrag() {
+    _flushIosClickChain();
+    _endIosLongPressDrag();
+    final drag = _IosLongPressDragState(inputModel);
+    final position = _cacheLongPressPosition;
+    final cursorModel = ffi.cursorModel;
+    final useTouch = handleTouch;
+    _iosLongPressDrag = drag;
+    _iosLastLongPressDragPos = position;
+    unawaited(HapticFeedback.mediumImpact());
+    _iosLongPressDragChain = _iosLongPressDragChain.then((_) async {
+      if (!identical(_iosLongPressDrag, drag) || !drag.active) return;
+      await _iosClickChain;
+      if (!identical(_iosLongPressDrag, drag) || !drag.active) return;
+      if (useTouch) {
+        final isMoved = await cursorModel.move(position.dx, position.dy);
+        if (!isMoved) {
+          drag.active = false;
+          if (identical(_iosLongPressDrag, drag)) {
+            _iosLongPressDrag = null;
+          }
+          return;
+        }
+      }
+      if (!identical(_iosLongPressDrag, drag) || !drag.active) return;
+      if (!drag.inputModel.keyboardPerm || drag.inputModel.isViewCamera) {
+        drag.active = false;
+        if (identical(_iosLongPressDrag, drag)) {
+          _iosLongPressDrag = null;
+        }
+        return;
+      }
+      await drag.inputModel.sendMouse('down', MouseButtons.left);
+      drag.downSent = true;
+    }).catchError((_) {});
+  }
+
+  bool _canStartIosLongPressDrag() {
+    if (handleTouch) {
+      return ffi.cursorModel.isInRemoteRect(_cacheLongPressPosition);
     }
+    return !shouldBlockMouseModeEvent();
   }
 
   // for mobiles
@@ -441,19 +691,8 @@ class _RawTouchGestureDetectorRegionState
       // On iOS, long-press starts a left-button drag with haptic feedback
       // (instead of right-click; two-finger tap triggers right-click).
       if (isIOS && !widget.isCamera) {
-        if (handleTouch) {
-          final isMoved = await ffi.cursorModel
-              .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
-          if (!isMoved) {
-            return;
-          }
-        } else if (shouldBlockMouseModeEvent()) {
-          return;
-        }
-        await HapticFeedback.mediumImpact();
-        _iosLongPressDragActive = true;
-        _iosLastLongPressDragPos = _cacheLongPressPosition;
-        await inputModel.sendMouse('down', MouseButtons.left);
+        if (!_canStartIosLongPressDrag()) return;
+        _startIosLongPressDrag();
         return;
       }
       if (handleTouch) {
@@ -476,10 +715,9 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onLongPressMoveUpdate(LongPressMoveUpdateDetails d) async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (_iosLongPressDragActive) {
+    final drag = _iosLongPressDrag;
+    if (drag != null && drag.active) {
+      if (!drag.downSent) return;
       final delta = d.localPosition - _iosLastLongPressDragPos;
       _iosLastLongPressDragPos = d.localPosition;
       if (inputModel.relativeMouseMode.value) {
@@ -487,6 +725,9 @@ class _RawTouchGestureDetectorRegionState
       } else {
         await ffi.cursorModel.updatePan(delta, d.localPosition, handleTouch);
       }
+      return;
+    }
+    if (isNotTouchBasedDevice()) {
       return;
     }
     if (!ffiModel.isPeerMobile) {
@@ -520,7 +761,15 @@ class _RawTouchGestureDetectorRegionState
     // We can't use `d.localPosition` here because it's always (0, 0) on desktop.
     final isDesktopInRemoteRect = (isDesktop || isWebDesktop) &&
         ffi.cursorModel.isInRemoteRect(_doubleFinerTapPosition);
-    if (isMobileMouseMode || isDesktopInRemoteRect) {
+    final isIosTouchMode = _iosHandleSinglePointerTap() &&
+        handleTouch &&
+        ffi.cursorModel.isInRemoteRect(_doubleFinerTapPosition);
+    if (isIosTouchMode) {
+      final isMoved = await ffi.cursorModel.move(
+          _doubleFinerTapPosition.dx, _doubleFinerTapPosition.dy);
+      if (!isMoved) return;
+    }
+    if (isMobileMouseMode || isDesktopInRemoteRect || isIosTouchMode) {
       await inputModel.tap(MouseButtons.right);
     }
   }
@@ -529,6 +778,10 @@ class _RawTouchGestureDetectorRegionState
     lastDeviceKind = d.kind;
     if (isNotTouchBasedDevice()) {
       return;
+    }
+    if (isIOS) {
+      _flushIosClickChain();
+      await _iosClickChain;
     }
     if (!handleTouch) {
       if (isSpecialHoldDragActive) return;
@@ -561,6 +814,10 @@ class _RawTouchGestureDetectorRegionState
     lastDeviceKind = d.kind ?? lastDeviceKind;
     if (isNotTouchBasedDevice()) {
       return;
+    }
+    if (isIOS) {
+      _flushIosClickChain();
+      await _iosClickChain;
     }
     if (handleTouch) {
       if (lastTapDownDetails != null) {
@@ -639,6 +896,9 @@ class _RawTouchGestureDetectorRegionState
         await inputModel.sendMouse('up', MouseButtons.left);
       }
     }
+    if (isIOS && !widget.isCamera) {
+      _resetIosMultiFingerGestureIfIdle();
+    }
   }
 
   // Reset `_touchModePanStarted` if the one-finger pan gesture is cancelled
@@ -647,6 +907,10 @@ class _RawTouchGestureDetectorRegionState
   // double-click problem on iPad with magic mouse.
   onOneFingerPanCancel() {
     _touchModePanStarted = false;
+    if (isIOS) {
+      _cancelIosClickChain();
+      _resetIosMultiFingerGestureIfIdle();
+    }
   }
 
   // Two-finger pinch, pan, and scroll event.
@@ -656,12 +920,12 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (isIOS && !widget.isCamera && !isSpecialHoldDragActive) {
+      _flushIosClickChain();
       _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
       _iosTwoFingerDelta = Offset.zero;
-      _iosTwoFingerScrollIntegral = 0;
-      _iosScrollHapticSent = false;
       _iosTwoFingerHadMouseDown =
-          _touchModePanStarted && !inputModel.relativeMouseMode.value;
+          _iosTwoFingerHadMouseDown ||
+          (_touchModePanStarted && !inputModel.relativeMouseMode.value);
       _scale = 1;
     }
     if (isSpecialHoldDragActive) {
@@ -781,9 +1045,8 @@ class _RawTouchGestureDetectorRegionState
     // Linear, high-sensitivity accumulation preserving fractional deltas so
     // small two-finger movements feel immediate and steady without stepping jumps.
     _iosTwoFingerScrollIntegral += dy / 5.0;
-    final rawSteps = _iosTwoFingerScrollIntegral.truncate();
-    if (rawSteps != 0) {
-      final steps = rawSteps.clamp(-2, 2);
+    final steps = _iosTwoFingerScrollIntegral.truncate();
+    if (steps != 0) {
       _iosTwoFingerScrollIntegral -= steps;
       inputModel.scroll(steps);
       if (!_iosScrollHapticSent) {
@@ -797,11 +1060,7 @@ class _RawTouchGestureDetectorRegionState
     final iosGesture = _iosTwoFingerGesture;
     final iosHadMouseDown = _iosTwoFingerHadMouseDown;
     if (isIOS && !widget.isCamera) {
-      _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
-      _iosTwoFingerDelta = Offset.zero;
-      _iosTwoFingerScrollIntegral = 0;
-      _iosScrollHapticSent = false;
-      _iosTwoFingerHadMouseDown = false;
+      _resetIosMultiFingerGestureIfIdle();
     }
     if (isNotTouchBasedDevice()) {
       return;
@@ -854,26 +1113,56 @@ class _RawTouchGestureDetectorRegionState
       ? null
       : (DragStartDetails d) {
           _iosThreeFingerDelta = Offset.zero;
-          _iosThreeFingerSwitched = false;
-          _iosScrollHapticSent = false;
+          if (!isIOS || widget.isCamera) {
+            _iosScrollHapticSent = false;
+          }
+        };
+
+  get onThreeFingerVerticalDragEnd => ffi.ffiModel.isPeerAndroid
+      ? null
+      : (DragEndDetails d) {
+          if (isIOS && !widget.isCamera) {
+            _resetIosMultiFingerGestureIfIdle();
+          }
         };
 
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
       ? null
       : (DragUpdateDetails d) {
           if (isIOS && !widget.isCamera) {
+            if (_iosActivePointers.length != 3) return;
             _iosThreeFingerDelta += d.delta;
             final dx = _iosThreeFingerDelta.dx.abs();
             final dy = _iosThreeFingerDelta.dy.abs();
-            if (!_iosThreeFingerSwitched && dx >= 36.0 && dx > dy * 1.1) {
-              _iosThreeFingerSwitched = true;
-              HapticFeedback.lightImpact();
-              _sendIosAppSwitch(reverse: _iosThreeFingerDelta.dx < 0);
+            if (_iosThreeFingerIntent == _IosThreeFingerIntent.pending) {
+              if (dx >= 36.0 && dx > dy * 1.1) {
+                _iosThreeFingerIntent = _IosThreeFingerIntent.appSwitch;
+                HapticFeedback.lightImpact();
+                _sendIosAppSwitch(reverse: _iosThreeFingerDelta.dx < 0);
+                return;
+              }
+              if (dy >= 8.0 && dy > dx) {
+                _iosThreeFingerIntent = _IosThreeFingerIntent.scroll;
+                _iosThreeFingerScrollIntegral += _iosThreeFingerDelta.dy / 5.0;
+              } else {
+                return;
+              }
+            } else if (_iosThreeFingerIntent ==
+                _IosThreeFingerIntent.appSwitch) {
               return;
+            } else {
+              _iosThreeFingerScrollIntegral += d.delta.dy / 5.0;
             }
-            if (_iosThreeFingerSwitched || dx >= dy) {
-              return;
+            final steps = _iosThreeFingerScrollIntegral.truncate();
+            if (steps != 0) {
+              _iosThreeFingerScrollIntegral -= steps;
+              inputModel.scroll(steps);
+              if (!_iosScrollHapticSent) {
+                _iosScrollHapticSent = true;
+                HapticFeedback.selectionClick();
+              }
             }
+            return;
           }
           _mouseScrollIntegral += d.delta.dy / 5.0;
           final rawSteps = _mouseScrollIntegral.truncate();
@@ -945,7 +1234,8 @@ class _RawTouchGestureDetectorRegionState
           ..onTwoFingerScaleUpdate = onTwoFingerScaleUpdate
           ..onTwoFingerScaleEnd = onTwoFingerScaleEnd
           ..onThreeFingerVerticalDragStart = onThreeFingerVerticalDragStart
-          ..onThreeFingerVerticalDragUpdate = onThreeFingerVerticalDragUpdate;
+          ..onThreeFingerVerticalDragUpdate = onThreeFingerVerticalDragUpdate
+          ..onThreeFingerVerticalDragEnd = onThreeFingerVerticalDragEnd;
       }),
     };
   }

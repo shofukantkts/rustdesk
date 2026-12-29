@@ -71,6 +71,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
   Timer? _iosKeyboardWorkaroundTimer;
+  int _focusEpoch = 0;
   Timer? _keyboardMeasurement;
   Timer? _rotationTimer;
 
@@ -93,6 +94,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _iosCellularThrottleApplied = false;
   String _iosNetworkLabel = '';
   String? _iosSavedImageQuality;
+  int? _iosSavedCustomFps;
+  Future<void> _iosCellularThrottleQueue = Future.value();
+  bool _iosCellularRestoreStarted = false;
+  bool _iosDisposed = false;
+  int _iosNetworkStateEpoch = 0;
+  int _galleryPasteEpoch = 0;
   double? _lastPortraitKeyboardHeight;
   double? _lastLandscapeKeyboardHeight;
   static const MethodChannel _iosNetworkChannel =
@@ -128,8 +135,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
-      gFFI.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      gFFI.dialogManager.showLoading(translate('Connecting...'),
+          onCancel: closeConnection, tag: '$sessionId-connecting');
     });
     WakelockManager.enable(_uniqueKey);
     _physicalFocusNode.requestFocus();
@@ -159,7 +166,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _waylandKeyboardGateWorker = ever(gFFI.ffiModel.pi.isSet, (bool isSet) {
       if (isSet) {
         _initWaylandKeyboardGateIfNeeded();
-        _applyIosCellularThrottleIfNeeded();
+        _scheduleIosCellularThrottleUpdate();
       }
     });
     if (gFFI.ffiModel.pi.isSet.value) {
@@ -172,63 +179,142 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Future<void> _initIosNetworkMonitor() async {
     _iosNetworkChannel.setMethodCallHandler((call) async {
+      if (_iosDisposed) return;
       if (call.method == 'onNetworkChanged') {
         final args = call.arguments;
         final cellular = args is Map && args['isCellular'] == true;
         final label = args is Map && args['networkType'] is String
             ? args['networkType'] as String
             : (cellular ? 'Cellular' : '');
+        _iosNetworkStateEpoch++;
         final changed = _iosOnCellular != cellular || _iosNetworkLabel != label;
         _iosOnCellular = cellular;
         _iosNetworkLabel = label;
         if (changed) {
           if (mounted) setState(() {});
-          await _applyIosCellularThrottleIfNeeded();
+          _scheduleIosCellularThrottleUpdate();
         }
       }
     });
+    final epoch = _iosNetworkStateEpoch;
     try {
       final result = await _iosNetworkChannel.invokeMethod<bool>('isCellular');
       final label =
           await _iosNetworkChannel.invokeMethod<String>('networkType');
+      if (_iosDisposed || epoch != _iosNetworkStateEpoch) return;
       _iosOnCellular = result == true;
       _iosNetworkLabel = label ?? (_iosOnCellular ? 'Cellular' : '');
       if (mounted) setState(() {});
-      await _applyIosCellularThrottleIfNeeded();
+      _scheduleIosCellularThrottleUpdate();
     } catch (_) {}
   }
 
+  void _scheduleIosCellularThrottleUpdate() {
+    if (_iosDisposed || _iosCellularRestoreStarted) return;
+    _iosCellularThrottleQueue = _iosCellularThrottleQueue
+        .then((_) => _applyIosCellularThrottleIfNeeded())
+        .catchError((_) {});
+  }
+
+  Future<int> _getIosInitialCustomFps() async {
+    try {
+      final fpsOption =
+          await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
+      final fps = fpsOption == null ? null : int.tryParse(fpsOption);
+      if (fps == null || fps < kMinFps || fps > kMaxFps) {
+        return kDefaultFps.toInt();
+      }
+      return fps;
+    } catch (_) {
+      return kDefaultFps.toInt();
+    }
+  }
+
+  Future<void> _restoreIosCellularThrottle(SessionID targetSessionId) async {
+    if (!isIOS || !_iosCellularThrottleApplied) return;
+    final restoreQuality = _iosSavedImageQuality;
+    final restoreFps = _iosSavedCustomFps;
+    if (restoreQuality != null && restoreQuality.isNotEmpty) {
+      try {
+        await bind.sessionSetImageQuality(
+            sessionId: targetSessionId, value: restoreQuality);
+        _iosSavedImageQuality = null;
+      } catch (_) {}
+    } else {
+      _iosSavedImageQuality = null;
+    }
+    if (restoreFps != null) {
+      try {
+        await bind.sessionSetCustomFps(
+            sessionId: targetSessionId, fps: restoreFps);
+        _iosSavedCustomFps = null;
+      } catch (_) {}
+    }
+    if (_iosSavedImageQuality == null && _iosSavedCustomFps == null) {
+      _iosCellularThrottleApplied = false;
+    }
+  }
+
+  Future<void> _restoreIosCellularThrottleOnClose(
+      SessionID targetSessionId) {
+    if (_iosCellularRestoreStarted) return _iosCellularThrottleQueue;
+    _iosCellularRestoreStarted = true;
+    _iosCellularThrottleQueue = _iosCellularThrottleQueue.then((_) async {
+      if (_iosCellularThrottleApplied) {
+        await _restoreIosCellularThrottle(targetSessionId);
+      }
+    }).catchError((_) {});
+    return _iosCellularThrottleQueue;
+  }
+
+  Future<void> _disconnect() async {
+    final closingSessionId = sessionId;
+    try {
+      await _restoreIosCellularThrottleOnClose(closingSessionId);
+    } finally {
+      closeConnection();
+    }
+  }
+
   Future<void> _applyIosCellularThrottleIfNeeded() async {
-    if (!isIOS || !gFFI.ffiModel.pi.isSet.value) return;
+    if (_iosDisposed ||
+        _iosCellularRestoreStarted ||
+        !isIOS ||
+        !gFFI.ffiModel.pi.isSet.value) {
+      return;
+    }
     if (_iosCellularAutoLimit && _iosOnCellular) {
       if (_iosCellularThrottleApplied) return;
       _iosCellularThrottleApplied = true;
       try {
         _iosSavedImageQuality ??=
             await bind.sessionGetImageQuality(sessionId: sessionId);
+        _iosSavedCustomFps ??= await _getIosInitialCustomFps();
+        if (_iosDisposed || _iosCellularRestoreStarted) {
+          _iosCellularThrottleApplied = false;
+          return;
+        }
         await bind.sessionSetCustomFps(sessionId: sessionId, fps: 30);
         await bind.sessionSetImageQuality(sessionId: sessionId, value: 'low');
-      } catch (_) {}
+      } catch (_) {
+        // Keep the applied flag so a later restore or dispose can undo
+        // partial changes.
+      }
     } else if (_iosCellularThrottleApplied) {
-      _iosCellularThrottleApplied = false;
-      try {
-        await bind.sessionSetCustomFps(sessionId: sessionId, fps: 60);
-        final restoreQuality = _iosSavedImageQuality;
-        if (restoreQuality != null && restoreQuality.isNotEmpty) {
-          await bind.sessionSetImageQuality(
-              sessionId: sessionId, value: restoreQuality);
-        }
-      } catch (_) {}
+      await _restoreIosCellularThrottle(sessionId);
     }
   }
 
   @override
   Future<void> dispose() async {
     WidgetsBinding.instance.removeObserver(this);
+    _iosDisposed = true;
+    _galleryPasteEpoch++;
     _keyboardMeasurement?.cancel();
     _rotationTimer?.cancel();
+    _iosKeyboardWorkaroundTimer?.cancel();
     _iosQuickBarAutoCollapseTimer?.cancel();
-    gFFI.ffiModel.cancelIosReconnectLoading();
+    gFFI.ffiModel.cancelIosReconnectLoading(clearSuppress: true);
     if (isIOS) _iosNetworkChannel.setMethodCallHandler(null);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
     // after several awaits (canvas save, image update, the `enable_soft_keyboard`
@@ -237,7 +323,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // down. The reconnect then re-attaches to the leaked session and is stuck on
     // "Connecting...". Dispatching it here makes teardown happen synchronously on
     // pop; the `sessionClose` in `gFFI.close()` becomes a no-op once removed.
-    unawaited(bind.sessionClose(sessionId: sessionId));
+    // Queue a best-effort restore of the saved quality/FPS without delaying
+    // sessionClose, so a reused SessionID can never be closed by this page.
+    final closingSessionId = sessionId;
+    if (isIOS && _iosCellularThrottleApplied) {
+      unawaited(_restoreIosCellularThrottleOnClose(closingSessionId));
+    }
+    unawaited(bind.sessionClose(sessionId: closingSessionId));
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
     gFFI.dialogManager.hideMobileActionsOverlay(store: false);
@@ -250,7 +342,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
     _waylandKeyboardGateWorker?.dispose();
     inputModel.keyboardInputAllowed = true;
-    await gFFI.close();
+    await gFFI.close(closeSession: false);
     _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
     gFFI.dialogManager.dismissAll();
@@ -336,6 +428,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void onSoftKeyboardChanged(bool visible) {
     if (!mounted) return;
     if (!visible) {
+      if (isIOS &&
+          (_showEdit ||
+              (_showKeyboardPanel &&
+                  _keyboardTab == RemoteKeyboardTab.inputMethod))) {
+        return;
+      }
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       // [pi.version.isNotEmpty] -> check ready or not, avoid login without soft-keyboard
       if (gFFI.chatModel.chatWindowOverlayEntry == null &&
@@ -348,11 +446,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       // https://github.com/rustdesk/rustdesk/discussions/11843#discussioncomment-13499698 - Virtual keyboard issue
       if (isIOS) {
         _iosKeyboardWorkaroundTimer?.cancel();
+        final focusEpoch = _focusEpoch;
         _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 100), () {
-          if (!mounted) return;
+          if (!mounted || focusEpoch != _focusEpoch) return;
           _physicalFocusNode.unfocus();
           _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 50), () {
-            if (!mounted) return;
+            if (!mounted || focusEpoch != _focusEpoch) return;
             _physicalFocusNode.requestFocus();
           });
         });
@@ -361,7 +460,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _iosKeyboardWorkaroundTimer?.cancel();
       _iosKeyboardWorkaroundTimer = null;
       _timer?.cancel();
+      final focusEpoch = _focusEpoch;
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
+        if (!mounted || focusEpoch != _focusEpoch) return;
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
             overlays: SystemUiOverlay.values);
         _mobileFocusNode.requestFocus();
@@ -540,14 +641,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       gFFI.canvasModel.setMobileBottomOverlayHeight(0);
     }
     _timer?.cancel();
+    _iosKeyboardWorkaroundTimer?.cancel();
+    _iosKeyboardWorkaroundTimer = null;
+    final focusEpoch = ++_focusEpoch;
     _timer = Timer(kMobileDelaySoftKeyboard, () {
-      if (!mounted) return;
+      if (!mounted || focusEpoch != _focusEpoch) return;
       // show now, and sleep a while to requestFocus to
       // make sure edit ready, so that keyboard won't show/hide/show/hide happen
       setState(() => _showEdit = true);
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
-        if (!mounted) return;
+        if (!mounted || focusEpoch != _focusEpoch) return;
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
             overlays: SystemUiOverlay.values);
         _mobileFocusNode.requestFocus();
@@ -564,6 +668,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
+    _iosKeyboardWorkaroundTimer = null;
+    _focusEpoch++;
     setState(() {
       _showKeyboardPanel = true;
       _keyboardTab = tab;
@@ -577,6 +683,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void _closeKeyboardPanel() {
     _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
+    _iosKeyboardWorkaroundTimer = null;
+    _focusEpoch++;
     setState(() {
       _showKeyboardPanel = false;
       _showEdit = false;
@@ -592,28 +700,88 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.canvasModel.setMobileBottomOverlayHeight(height);
   }
 
+  bool _iosCanPasteImageToRemote() {
+    final ffiModel = gFFI.ffiModel;
+    if (ffiModel.viewOnly ||
+        !ffiModel.keyboard ||
+        ffiModel.permissions['clipboard'] == false) {
+      return false;
+    }
+    return !bind.sessionGetToggleOptionSync(
+        sessionId: sessionId, arg: 'disable-clipboard');
+  }
+
+  bool _isCurrentGalleryPaste(
+          int epoch, SessionID startSessionId, int reconnectEpoch) =>
+      mounted &&
+      !gFFI.closed &&
+      _galleryPasteEpoch == epoch &&
+      sessionId == startSessionId &&
+      gFFI.ffiModel.iosReconnectEpoch == reconnectEpoch;
+
   Future<void> _pasteMediaToRemoteClipboard() async {
+    final startSessionId = sessionId;
+    final startReconnectEpoch = gFFI.ffiModel.iosReconnectEpoch;
+    final pasteEpoch = ++_galleryPasteEpoch;
+    if (!_isCurrentGalleryPaste(
+            pasteEpoch, startSessionId, startReconnectEpoch) ||
+        !_iosCanPasteImageToRemote()) {
+      return;
+    }
+    ui.Codec? codec;
+    ui.Image? image;
     try {
       final picker = ImagePicker();
       final file = await picker.pickImage(source: ImageSource.gallery);
-      if (file == null) return;
+      if (file == null ||
+          !_isCurrentGalleryPaste(
+              pasteEpoch, startSessionId, startReconnectEpoch)) {
+        return;
+      }
       final rawBytes = await file.readAsBytes();
-      final codec = await ui.instantiateImageCodec(rawBytes);
+      if (!_isCurrentGalleryPaste(
+          pasteEpoch, startSessionId, startReconnectEpoch)) {
+        return;
+      }
+      codec = await ui.instantiateImageCodec(rawBytes);
       final frame = await codec.getNextFrame();
+      final decodedImage = frame.image;
+      image = decodedImage;
+      if (!_isCurrentGalleryPaste(
+          pasteEpoch, startSessionId, startReconnectEpoch)) {
+        return;
+      }
       final pngData =
-          await frame.image.toByteData(format: ui.ImageByteFormat.png);
-      frame.image.dispose();
-      if (pngData == null) return;
+          await decodedImage.toByteData(format: ui.ImageByteFormat.png);
+      if (pngData == null ||
+          !_isCurrentGalleryPaste(
+              pasteEpoch, startSessionId, startReconnectEpoch) ||
+          !_iosCanPasteImageToRemote()) {
+        return;
+      }
       final pngBytes = pngData.buffer.asUint8List();
       await bind.sessionSendClipboardImage(
-          sessionId: sessionId, pngBytes: pngBytes);
+          sessionId: startSessionId, pngBytes: pngBytes);
+      if (!_isCurrentGalleryPaste(
+              pasteEpoch, startSessionId, startReconnectEpoch) ||
+          !_iosCanPasteImageToRemote()) {
+        return;
+      }
       HapticFeedback.lightImpact();
       await Future.delayed(const Duration(milliseconds: 150));
+      if (!_isCurrentGalleryPaste(
+              pasteEpoch, startSessionId, startReconnectEpoch) ||
+          !_iosCanPasteImageToRemote()) {
+        return;
+      }
       final isMac = gFFI.ffiModel.pi.platform == kPeerPlatformMacOS;
       sendIosQuickChord(inputModel, 'VK_V', ctrl: !isMac, command: isMac);
       showToast(translate('Copied'));
     } catch (e) {
       debugPrint('pasteMediaToRemoteClipboard failed: $e');
+    } finally {
+      image?.dispose();
+      codec?.dispose();
     }
   }
 
@@ -629,6 +797,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       final input = _keyboardTab == RemoteKeyboardTab.inputMethod;
       final inset = media.viewInsets.bottom;
       final locked = _lockedKeyboardTotalHeight(context);
+      final budget = locked ?? RemoteKeyboardPanel.defaultTotalHeight(media);
       const header = RemoteKeyboardPanel.headerHeight;
       // Save settled measurements only, never intermediate dismissal frames.
       _keyboardMeasurement?.cancel();
@@ -646,8 +815,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           });
         });
       }
-      // Reserve the previous height while the native keyboard animates in.
-      final reserved = input ? math.max(inset, (locked ?? header) - header) : 0.0;
+      // Reserve the shared budget while the native keyboard animates in.
+      final reserved = input ? math.max(inset, budget - header) : 0.0;
       return Padding(
         padding: EdgeInsets.only(bottom: reserved),
         child: RemoteKeyboardPanel(
@@ -658,7 +827,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           onTabSelected: _selectKeyboardTab,
           onClose: _closeKeyboardPanel,
           onHeightChanged: _onKeyboardPanelHeightChanged,
-          lockedTotalHeight: locked,
+          lockedTotalHeight: budget,
           reservedInset: reserved,
         ),
       );
@@ -815,6 +984,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               Navigator.pop(sheetContext);
             }
             double dragDelta = 0;
+            double overscrollPull = 0;
 
             return SafeArea(
               child: ConstrainedBox(
@@ -877,7 +1047,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   ),
                                   onPressed: () {
                                     dismissSheet();
-                                    closeConnection();
+                                    _disconnect();
                                   },
                                   icon: const Icon(Icons.power_settings_new,
                                       size: 16),
@@ -895,11 +1065,30 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       ),
                     ),
                     Flexible(
-                      child: NotificationListener<OverscrollNotification>(
-                        onNotification: (n) {
-                          if (n.metrics.pixels <= 0 && n.overscroll < -16) {
-                            dismissSheet();
-                            return true;
+                      child: NotificationListener<ScrollNotification>(
+                        onNotification: (notification) {
+                          if (notification is OverscrollNotification) {
+                            if (notification.metrics.pixels > 0 ||
+                                notification.overscroll >= 0) {
+                              overscrollPull = 0;
+                              return false;
+                            }
+                            overscrollPull += notification.overscroll;
+                            if (overscrollPull.abs() >= 48.0 ||
+                                notification.velocity <= -700.0) {
+                              overscrollPull = 0;
+                              dismissSheet();
+                              return true;
+                            }
+                          } else if (notification is ScrollUpdateNotification) {
+                            if (notification.metrics.pixels > 0 ||
+                                (notification.scrollDelta ?? 0) > 0) {
+                              overscrollPull = 0;
+                            }
+                          } else if (notification is ScrollStartNotification) {
+                            overscrollPull = 0;
+                          } else if (notification is ScrollEndNotification) {
+                            overscrollPull = 0;
                           }
                           return false;
                         },
@@ -948,7 +1137,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             showOptions(context, widget.id, gFFI.dialogManager);
                           },
                         ),
-                        if (canControl) ...[
+                        if (canControl &&
+                            ffiModel.permissions['clipboard'] != false) ...[
                           const SizedBox(width: 8),
                           _buildIosActionCard(
                             icon: Icons.photo_library_outlined,
@@ -1034,7 +1224,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             onChanged: (value) {
                               HapticFeedback.selectionClick();
                               setState(() => _iosCellularAutoLimit = value);
-                              _applyIosCellularThrottleIfNeeded();
+                              _scheduleIosCellularThrottleUpdate();
                               setSheetState(() {});
                             },
                           ),
@@ -1128,29 +1318,22 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     color: kColorCanvas,
                     child: isWebDesktop
                         ? getBodyForDesktopWithListener()
-                        : SafeArea(
-                            child:
-                                OrientationBuilder(builder: (ctx, availableOrientation) {
+                        : OrientationBuilder(
+                            builder: (ctx, availableOrientation) {
                               final orientation = isIOS
                                   ? MediaQuery.orientationOf(ctx)
                                   : availableOrientation;
                               if (_currentOrientation != orientation) {
-                                final prevOrientation = _currentOrientation;
-                                if (isIOS && prevOrientation != null) {
-                                  gFFI.canvasModel
-                                      .saveIosOrientationViewState(prevOrientation);
-                                }
                                 _currentOrientation = orientation;
                                 _rotationTimer?.cancel();
                                 _rotationTimer = Timer(const Duration(milliseconds: 200), () {
                                   if (!mounted) return;
                                   gFFI.dialogManager
                                       .resetMobileActionsOverlay(ffi: gFFI);
-                                  final restored = isIOS &&
+                                  final handled = isIOS &&
                                       gFFI.canvasModel
-                                          .restoreIosOrientationViewState(
-                                              orientation);
-                                  if (!restored) {
+                                          .applyIosOrientation(orientation);
+                                  if (!handled) {
                                     gFFI.canvasModel.updateViewStyle();
                                   }
                                   if (_showKeyboardPanel &&
@@ -1161,14 +1344,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               }
                               return Container(
                                 color: MyTheme.canvasColor,
-                                child: inputModel.isPhysicalMouse.value
-                                    ? getBodyForMobile()
-                                    : RawTouchGestureDetectorRegion(
-                                        child: getBodyForMobile(),
-                                        ffi: gFFI,
-                                      ),
+                                child: getBodyForMobile(),
                               );
-                            }),
+                            },
                           ),
                   );
                 })
@@ -1325,168 +1503,191 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Widget getBodyForMobile() {
     final keyboardIsVisible = keyboardVisibilityController.isVisible;
     final isPortrait = MediaQuery.orientationOf(context) == Orientation.portrait;
+    final showLandscapeQuickBar = _useIosUuOverlay &&
+        gFFI.ffiModel.pi.displays.isNotEmpty &&
+        !_showKeyboardPanel &&
+        !_showGestureHelp &&
+        !isPortrait;
+
+    Widget remoteCanvas = Container(
+      color: MyTheme.canvasColor,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ImagePaint(ffiModel: gFFI.ffiModel),
+          if (showCursorPaint) CursorPaint(widget.id),
+        ],
+      ),
+    );
+    if (!inputModel.isPhysicalMouse.value) {
+      remoteCanvas = RawTouchGestureDetectorRegion(
+        child: remoteCanvas,
+        ffi: gFFI,
+      );
+    }
+
     return Container(
-        color: MyTheme.canvasColor,
-        child: Stack(children: () {
-          final paints = [
-            ImagePaint(ffiModel: gFFI.ffiModel),
-            if (_useIosUuOverlay)
-              Positioned(
-                top: 10,
-                left: 10,
-                child: IosStatusHud(
-                  qualityMonitorModel: gFFI.qualityMonitorModel,
-                  ffiModel: gFFI.ffiModel,
-                  visible: _iosShowStatusHud,
-                  networkLabel: _iosNetworkLabel,
+      color: kColorCanvas,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: SafeArea(
+              child: Container(
+                color: MyTheme.canvasColor,
+                child: Stack(
+                  children: [
+                    Positioned.fill(child: remoteCanvas),
+                    if (_useIosUuOverlay)
+                      Positioned(
+                        top: 10,
+                        left: 10,
+                        child: IosStatusHud(
+                          qualityMonitorModel: gFFI.qualityMonitorModel,
+                          ffiModel: gFFI.ffiModel,
+                          visible: _iosShowStatusHud,
+                          networkLabel: _iosNetworkLabel,
+                        ),
+                      )
+                    else
+                      Positioned(
+                        top: 10,
+                        right: 10,
+                        child: QualityMonitor(gFFI.qualityMonitorModel),
+                      ),
+                    if (_useIosUuOverlay &&
+                        gFFI.ffiModel.pi.displays.isNotEmpty &&
+                        !_showKeyboardPanel &&
+                        !_showGestureHelp &&
+                        isPortrait)
+                      Positioned(
+                        left: 10,
+                        right: 10,
+                        bottom: 8,
+                        child: IosPortraitBottomBar(
+                          showKeyboardButton: !gFFI.ffiModel.viewOnly &&
+                              gFFI.ffiModel.keyboard,
+                          showShortcutButtons: !gFFI.ffiModel.viewOnly &&
+                              gFFI.ffiModel.keyboard &&
+                              !gFFI.ffiModel.isPeerAndroid,
+                          onOpenActions: _showIosQuickActions,
+                          onOpenKeyboard: openKeyboard,
+                          onShowDesktop: () => sendIosShowDesktop(
+                            inputModel,
+                            isMac:
+                                gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                          ),
+                          onSwitchWindows: () => sendIosOverview(
+                            inputModel,
+                            isLinux: gFFI.ffiModel.isPeerLinux,
+                            isMac:
+                                gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                          ),
+                          onDisconnect: _disconnect,
+                        ),
+                      ),
+                    KeyHelpTools(
+                        keyboardIsVisible: keyboardIsVisible,
+                        showGestureHelp: _showGestureHelp,
+                        keyboardPanelOpen: _showKeyboardPanel),
+                    SizedBox(
+                      width: 0,
+                      height: 0,
+                      child: !_showEdit
+                          ? Container()
+                          : TextFormField(
+                              textInputAction: TextInputAction.newline,
+                              autocorrect: false,
+                              // Flutter 3.16.9 Android.
+                              // `enableSuggestions` causes secure keyboard to be shown.
+                              // https://github.com/flutter/flutter/issues/139143
+                              // https://github.com/flutter/flutter/issues/146540
+                              // enableSuggestions: false,
+                              autofocus: true,
+                              focusNode: _mobileFocusNode,
+                              maxLines: null,
+                              controller: _textController,
+                              // trick way to make backspace work always
+                              keyboardType: TextInputType.multiline,
+                              // `onChanged` may be called depending on the input method if this widget is wrapped in
+                              // `Focus(onKeyEvent: ..., child: ...)`
+                              // For `Backspace` button in the soft keyboard:
+                              // en/fr input method:
+                              //      1. The button will not trigger `onKeyEvent` if the text field is not empty.
+                              //      2. The button will trigger `onKeyEvent` if the text field is empty.
+                              // ko/zh/ja input method: the button will trigger `onKeyEvent`
+                              //                     and the event will not popup if `KeyEventResult.handled` is returned.
+                              onChanged: handleSoftKeyboardInput,
+                            ).workaroundFreezeLinuxMint(),
+                    ),
+                    if (gFFI.ffiModel.touchMode)
+                      FloatingMouse(
+                        ffi: gFFI,
+                      )
+                    else
+                      FloatingMouseWidgets(
+                        ffi: gFFI,
+                      ),
+                  ],
                 ),
-              )
-            else
-              Positioned(
-                top: 10,
-                right: 10,
-                child: QualityMonitor(gFFI.qualityMonitorModel),
               ),
-            if (_useIosUuOverlay &&
-                gFFI.ffiModel.pi.displays.isNotEmpty &&
-                !_showKeyboardPanel &&
-                !_showGestureHelp &&
-                isPortrait)
-              Positioned(
-                left: 10,
-                right: 10,
-                bottom: 8,
-                child: IosPortraitBottomBar(
-                  showKeyboardButton: !gFFI.ffiModel.viewOnly &&
-                      gFFI.ffiModel.keyboard,
+            ),
+          ),
+          if (showLandscapeQuickBar && !_iosQuickBarCollapsed)
+            Positioned.fill(
+              key: const ValueKey('ios_quick_bar_barrier'),
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTap: _collapseIosQuickBar,
+              ),
+            ),
+          if (showLandscapeQuickBar)
+            Positioned(
+              key: const ValueKey('ios_quick_bar'),
+              right: 0,
+              top: 0,
+              bottom: 0,
+              child: Center(
+                child: IosQuickBar(
+                  collapsed: _iosQuickBarCollapsed,
+                  showKeyboardButton:
+                      !gFFI.ffiModel.viewOnly && gFFI.ffiModel.keyboard,
                   showShortcutButtons: !gFFI.ffiModel.viewOnly &&
                       gFFI.ffiModel.keyboard &&
                       !gFFI.ffiModel.isPeerAndroid,
-                  onOpenActions: _showIosQuickActions,
-                  onOpenKeyboard: openKeyboard,
-                  onShowDesktop: () => sendIosShowDesktop(
-                    inputModel,
-                    isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
-                  ),
-                  onSwitchWindows: () => sendIosOverview(
-                    inputModel,
-                    isLinux: gFFI.ffiModel.isPeerLinux,
-                    isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
-                  ),
-                  onDisconnect: closeConnection,
+                  onToggleCollapsed: _toggleIosQuickBar,
+                  onOpenActions: () {
+                    _collapseIosQuickBar();
+                    _showIosQuickActions();
+                  },
+                  onOpenKeyboard: () {
+                    _collapseIosQuickBar();
+                    openKeyboard();
+                  },
+                  onShowDesktop: () {
+                    _collapseIosQuickBar();
+                    sendIosShowDesktop(
+                      inputModel,
+                      isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                    );
+                  },
+                  onSwitchWindows: () {
+                    _collapseIosQuickBar();
+                    sendIosOverview(
+                      inputModel,
+                      isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                      isLinux: gFFI.ffiModel.isPeerLinux,
+                    );
+                  },
+                  onDisconnect: () {
+                    _collapseIosQuickBar();
+                    _disconnect();
+                  },
                 ),
               ),
-            if (_useIosUuOverlay &&
-                gFFI.ffiModel.pi.displays.isNotEmpty &&
-                !_showKeyboardPanel &&
-                !_showGestureHelp &&
-                !isPortrait &&
-                !_iosQuickBarCollapsed)
-              Positioned.fill(
-                key: const ValueKey('ios_quick_bar_barrier'),
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onTap: _collapseIosQuickBar,
-                ),
-              ),
-            if (_useIosUuOverlay &&
-                gFFI.ffiModel.pi.displays.isNotEmpty &&
-                !_showKeyboardPanel &&
-                !_showGestureHelp &&
-                !isPortrait)
-              Positioned(
-                key: const ValueKey('ios_quick_bar'),
-                right: 0,
-                top: 0,
-                bottom: 0,
-                child: Center(
-                  child: IosQuickBar(
-                    collapsed: _iosQuickBarCollapsed,
-                    showKeyboardButton: !gFFI.ffiModel.viewOnly &&
-                        gFFI.ffiModel.keyboard,
-                    showShortcutButtons: !gFFI.ffiModel.viewOnly &&
-                        gFFI.ffiModel.keyboard &&
-                        !gFFI.ffiModel.isPeerAndroid,
-                    onToggleCollapsed: _toggleIosQuickBar,
-                    onOpenActions: () {
-                      _collapseIosQuickBar();
-                      _showIosQuickActions();
-                    },
-                    onOpenKeyboard: () {
-                      _collapseIosQuickBar();
-                      openKeyboard();
-                    },
-                    onShowDesktop: () {
-                      _collapseIosQuickBar();
-                      sendIosShowDesktop(
-                        inputModel,
-                        isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
-                      );
-                    },
-                    onSwitchWindows: () {
-                      _collapseIosQuickBar();
-                      sendIosOverview(
-                        inputModel,
-                        isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
-                        isLinux: gFFI.ffiModel.isPeerLinux,
-                      );
-                    },
-                    onDisconnect: () {
-                      _collapseIosQuickBar();
-                      closeConnection();
-                    },
-                  ),
-                ),
-              ),
-            KeyHelpTools(
-                keyboardIsVisible: keyboardIsVisible,
-                showGestureHelp: _showGestureHelp,
-                keyboardPanelOpen: _showKeyboardPanel),
-            SizedBox(
-              width: 0,
-              height: 0,
-              child: !_showEdit
-                  ? Container()
-                  : TextFormField(
-                      textInputAction: TextInputAction.newline,
-                      autocorrect: false,
-                      // Flutter 3.16.9 Android.
-                      // `enableSuggestions` causes secure keyboard to be shown.
-                      // https://github.com/flutter/flutter/issues/139143
-                      // https://github.com/flutter/flutter/issues/146540
-                      // enableSuggestions: false,
-                      autofocus: true,
-                      focusNode: _mobileFocusNode,
-                      maxLines: null,
-                      controller: _textController,
-                      // trick way to make backspace work always
-                      keyboardType: TextInputType.multiline,
-                      // `onChanged` may be called depending on the input method if this widget is wrapped in
-                      // `Focus(onKeyEvent: ..., child: ...)`
-                      // For `Backspace` button in the soft keyboard:
-                      // en/fr input method:
-                      //      1. The button will not trigger `onKeyEvent` if the text field is not empty.
-                      //      2. The button will trigger `onKeyEvent` if the text field is empty.
-                      // ko/zh/ja input method: the button will trigger `onKeyEvent`
-                      //                     and the event will not popup if `KeyEventResult.handled` is returned.
-                      onChanged: handleSoftKeyboardInput,
-                    ).workaroundFreezeLinuxMint(),
             ),
-          ];
-          if (showCursorPaint) {
-            paints.add(CursorPaint(widget.id));
-          }
-          if (gFFI.ffiModel.touchMode) {
-            paints.add(FloatingMouse(
-              ffi: gFFI,
-            ));
-          } else {
-            paints.add(FloatingMouseWidgets(
-              ffi: gFFI,
-            ));
-          }
-          return paints;
-        }()));
+        ],
+      ),
+    );
   }
 
   Widget getBodyForDesktopWithListener() {

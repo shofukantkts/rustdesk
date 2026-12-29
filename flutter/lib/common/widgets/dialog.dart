@@ -21,10 +21,6 @@ import '../../models/platform_model.dart';
 import 'address_book.dart';
 
 void clientClose(SessionID sessionId, FFI ffi) async {
-  if (isIOS) {
-    closeConnection();
-    return;
-  }
   if (allowAskForNoteAtEndOfConnection(ffi, true)) {
     if (await showConnEndAuditDialogCloseCanceled(ffi: ffi)) {
       return;
