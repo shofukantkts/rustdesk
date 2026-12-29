@@ -405,7 +405,7 @@ private final class IosDocumentPickerBridge: NSObject,
   private var pendingResult: FlutterResult?
   private var isExporting = false
 
-  init(viewController: UIViewController) {
+  init(viewController: FlutterViewController) {
     channel = FlutterMethodChannel(
       name: "rustdesk/ios_files",
       binaryMessenger: viewController.binaryMessenger
