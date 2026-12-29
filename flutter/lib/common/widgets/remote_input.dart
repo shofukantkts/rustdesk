@@ -63,6 +63,19 @@ enum _IosTwoFingerGesture { pending, pinch, verticalScroll, pan }
 
 enum _IosThreeFingerIntent { pending, scroll, appSwitch }
 
+class IosRemoteInputSensitivity {
+  static double scrollMultiplier = 1.0;
+  static double cursorMultiplier = 1.0;
+
+  static void update({
+    required double scroll,
+    required double cursor,
+  }) {
+    scrollMultiplier = scroll.clamp(0.5, 3.0).toDouble();
+    cursorMultiplier = cursor.clamp(0.5, 3.0).toDouble();
+  }
+}
+
 class _IosLongPressDragState {
   _IosLongPressDragState(this.inputModel);
 
@@ -168,6 +181,11 @@ class _RawTouchGestureDetectorRegionState
   bool get handleTouch => (isDesktop || isWebDesktop) || ffiModel.touchMode;
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
+
+  Offset _scaleCursorDelta(Offset delta) {
+    if (!isIOS) return delta;
+    return delta * IosRemoteInputSensitivity.cursorMultiplier;
+  }
 
   @override
   void initState() {
@@ -720,10 +738,13 @@ class _RawTouchGestureDetectorRegionState
       if (!drag.downSent) return;
       final delta = d.localPosition - _iosLastLongPressDragPos;
       _iosLastLongPressDragPos = d.localPosition;
+      final scaledDelta = _scaleCursorDelta(delta);
       if (inputModel.relativeMouseMode.value) {
-        await inputModel.sendMobileRelativeMouseMove(delta.dx, delta.dy);
+        await inputModel.sendMobileRelativeMouseMove(
+            scaledDelta.dx, scaledDelta.dy);
       } else {
-        await ffi.cursorModel.updatePan(delta, d.localPosition, handleTouch);
+        await ffi.cursorModel.updatePan(
+            scaledDelta, d.localPosition, handleTouch);
       }
       return;
     }
@@ -795,7 +816,8 @@ class _RawTouchGestureDetectorRegionState
     }
     if (!handleTouch) {
       if (isSpecialHoldDragActive) return;
-      await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
+      await ffi.cursorModel.updatePan(
+          _scaleCursorDelta(d.delta), d.localPosition, handleTouch);
     }
   }
 
@@ -875,10 +897,11 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     // In relative mouse mode, send delta directly without position tracking.
+    final delta = _scaleCursorDelta(d.delta);
     if (inputModel.relativeMouseMode.value) {
-      await inputModel.sendMobileRelativeMouseMove(d.delta.dx, d.delta.dy);
+      await inputModel.sendMobileRelativeMouseMove(delta.dx, delta.dy);
     } else {
-      await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
+      await ffi.cursorModel.updatePan(delta, d.localPosition, handleTouch);
     }
   }
 
@@ -944,7 +967,8 @@ class _RawTouchGestureDetectorRegionState
       // Calculate delta manually to avoid the jumpy behavior.
       final delta = d.focalPoint - _lastSpecialHoldDragFocalPoint;
       _lastSpecialHoldDragFocalPoint = d.focalPoint;
-      await ffi.cursorModel.updatePan(delta * 2.0, d.focalPoint, handleTouch);
+      await ffi.cursorModel.updatePan(
+          _scaleCursorDelta(delta * 2.0), d.focalPoint, handleTouch);
       return;
     }
 
@@ -1044,7 +1068,8 @@ class _RawTouchGestureDetectorRegionState
   void _scrollFromIosTwoFingerDrag(double dy) {
     // Linear, high-sensitivity accumulation preserving fractional deltas so
     // small two-finger movements feel immediate and steady without stepping jumps.
-    _iosTwoFingerScrollIntegral += dy / 5.0;
+    _iosTwoFingerScrollIntegral +=
+        dy / 5.0 * IosRemoteInputSensitivity.scrollMultiplier;
     final steps = _iosTwoFingerScrollIntegral.truncate();
     if (steps != 0) {
       _iosTwoFingerScrollIntegral -= steps;
@@ -1143,7 +1168,10 @@ class _RawTouchGestureDetectorRegionState
               }
               if (dy >= 8.0 && dy > dx) {
                 _iosThreeFingerIntent = _IosThreeFingerIntent.scroll;
-                _iosThreeFingerScrollIntegral += _iosThreeFingerDelta.dy / 5.0;
+                _iosThreeFingerScrollIntegral +=
+                    _iosThreeFingerDelta.dy /
+                        5.0 *
+                        IosRemoteInputSensitivity.scrollMultiplier;
               } else {
                 return;
               }
@@ -1151,7 +1179,10 @@ class _RawTouchGestureDetectorRegionState
                 _IosThreeFingerIntent.appSwitch) {
               return;
             } else {
-              _iosThreeFingerScrollIntegral += d.delta.dy / 5.0;
+              _iosThreeFingerScrollIntegral +=
+                  d.delta.dy /
+                      5.0 *
+                      IosRemoteInputSensitivity.scrollMultiplier;
             }
             final steps = _iosThreeFingerScrollIntegral.truncate();
             if (steps != 0) {

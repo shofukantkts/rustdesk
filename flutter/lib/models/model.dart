@@ -126,6 +126,7 @@ class FfiModel with ChangeNotifier {
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
   bool _androidDocumentPickerInterruptedConnection = false;
+  bool isIosPipActive = false;
   bool _iosAppBackgrounded = false;
   int _iosReconnectEpoch = 0;
   Timer? _iosReconnectLoadingTimer;
@@ -274,6 +275,7 @@ class FfiModel with ChangeNotifier {
     _timer = null;
     _androidDocumentPickerActive = false;
     _androidDocumentPickerInterruptedConnection = false;
+    isIosPipActive = false;
     _iosBackgroundInterruptedConnection = false;
     _iosReconnectEpoch++;
     _iosReconnectLoadingTimer?.cancel();
@@ -1104,7 +1106,9 @@ class FfiModel with ChangeNotifier {
 
   void onIosAppResumed() {
     if (!isIOS) return;
-    bind.sessionResetAudio(sessionId: sessionId);
+    if (!isIosPipActive) {
+      bind.sessionResetAudio(sessionId: sessionId);
+    }
     _iosAppBackgrounded = false;
     _iosLastResumedAt = DateTime.now();
     if (!_iosBackgroundInterruptedConnection || parent.target?.closed == true) {
@@ -1318,7 +1322,9 @@ class FfiModel with ChangeNotifier {
     _relayHintRetryTimer?.cancel();
     _relayHintRetryTimer = null;
     if (isIOS) {
-      bind.sessionResetAudio(sessionId: sessionId);
+      if (!isIosPipActive) {
+        bind.sessionResetAudio(sessionId: sessionId);
+      }
       _beginIosReconnectCycle();
       if (_isIosBackgroundReconnectContext()) {
         _iosSuppressReconnectDialog = true;

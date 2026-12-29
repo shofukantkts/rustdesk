@@ -14,6 +14,7 @@ import 'package:visibility_detector/visibility_detector.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../../common.dart';
+import '../../mobile/widgets/ios_host_groups.dart';
 import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
 import 'peer_card.dart';
@@ -238,10 +239,33 @@ class _PeersViewState extends State<_PeersView>
             if (peers.length > 1000) peers = peers.sublist(0, 1000);
             gFFI.peerTabModel.setCurrentTabCachedPeers(peers);
             buildOnePeer(Peer peer, bool isPortrait) {
+              final peerCard = widget.peerCardBuilder(peer);
               final visibilityChild = VisibilityDetector(
                 key: ValueKey(_cardId(peer.id)),
                 onVisibilityChanged: onVisibilityChanged,
-                child: widget.peerCardBuilder(peer),
+                child: isIOS
+                    ? IosHostGroupedPeerCard(
+                        peerId: peer.id,
+                        hostname: peer.hostname,
+                        isMultiSelectionMode: () =>
+                            gFFI.peerTabModel.multiSelectionMode,
+                        onSelect: () => gFFI.peerTabModel.select(peer),
+                        onConnect: (selectedPeerId) async {
+                          final selectedPeer = selectedPeerId == peer.id
+                              ? peer
+                              : Peer.fromJson({
+                                  ...peer.toJson(),
+                                  'id': selectedPeerId,
+                                });
+                          connectInPeerTab(
+                            context,
+                            selectedPeer,
+                            widget.peerTabIndex,
+                          );
+                        },
+                        child: peerCard,
+                      )
+                    : peerCard,
               );
               // `Provider.of<PeerTabModel>(context)` will causes infinete loop.
               // Because `gFFI.peerTabModel.setCurrentTabCachedPeers(peers)` will trigger `notifyListeners()`.

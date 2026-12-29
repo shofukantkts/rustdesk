@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
+import 'package:flutter_hbb/mobile/widgets/ios_host_groups.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_uu_overlays.dart';
 import 'package:flutter_hbb/mobile/widgets/remote_keyboard_panel.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -43,6 +45,18 @@ void _disableAndroidSoftKeyboard({bool? isKeyboardVisible}) {
       gFFI.invokeMethod("enable_soft_keyboard", false);
     }
   }
+}
+
+class _IosPipFrame {
+  const _IosPipFrame({
+    required this.width,
+    required this.height,
+    required this.rgba,
+  });
+
+  final int width;
+  final int height;
+  final Uint8List rgba;
 }
 
 class RemotePage extends StatefulWidget {
@@ -119,6 +133,32 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   double? _lastLandscapeKeyboardHeight;
   static const MethodChannel _iosNetworkChannel =
       MethodChannel('rustdesk/ios_network');
+  static const MethodChannel _iosPipChannel =
+      MethodChannel('rustdesk/ios_pip');
+  static const Duration _iosPipFrameInterval =
+      Duration(milliseconds: 125);
+  static const double _iosInputSensitivityMin = 0.5;
+  static const double _iosInputSensitivityMax = 3.0;
+  static const int _iosInputSensitivityDivisions = 25;
+  static const String _iosSensitivityScopePrefix =
+      'ios-input-sensitivity-scope-';
+  static const String _iosScrollSensitivityGlobalKey =
+      'ios-scroll-sensitivity-global';
+  static const String _iosScrollSensitivityPrefix =
+      'ios-scroll-sensitivity-';
+  static const String _iosCursorSensitivityGlobalKey =
+      'ios-cursor-sensitivity-global';
+  static const String _iosCursorSensitivityPrefix =
+      'ios-cursor-sensitivity-';
+  bool _iosPipSupported = false;
+  bool _iosPipActive = false;
+  Timer? _iosPipFrameTimer;
+  bool _iosPipFrameBusy = false;
+  ui.Image? _iosPipLastImage;
+  bool _iosSensitivityPerConnection = false;
+  double _iosScrollSensitivity = 1.0;
+  double _iosCursorSensitivity = 1.0;
+  bool _iosHostChannelRecorded = false;
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
@@ -189,9 +229,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     if (isIOS) {
       _loadIosCellularThrottleSettings();
+      _loadIosInputSensitivitySettings();
       _iosLastReconnectEpoch = gFFI.ffiModel.iosReconnectEpoch;
       gFFI.ffiModel.addListener(_onIosFfiModelChanged);
       _initIosNetworkMonitor();
+      _iosPipChannel.setMethodCallHandler(_handleIosPipCall);
+      unawaited(_initIosPip());
     }
   }
 
@@ -210,12 +253,301 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
+  double _readIosSensitivity(String key, double fallback) {
+    final value = double.tryParse(bind.mainGetLocalOption(key: key));
+    if (value == null || !value.isFinite) return fallback;
+    return value
+        .clamp(_iosInputSensitivityMin, _iosInputSensitivityMax)
+        .toDouble();
+  }
+
+  double _readIosSensitivityForScope(
+    String globalKey,
+    String connectionPrefix,
+    double fallback,
+  ) {
+    final global = _readIosSensitivity(globalKey, fallback);
+    if (!_iosSensitivityPerConnection) return global;
+    return _readIosSensitivity(
+        '$connectionPrefix${widget.id}', global);
+  }
+
+  void _loadIosInputSensitivitySettings() {
+    _iosSensitivityPerConnection = bind.mainGetLocalOption(
+            key: '$_iosSensitivityScopePrefix${widget.id}') ==
+        'connection';
+    _iosScrollSensitivity = _readIosSensitivityForScope(
+        _iosScrollSensitivityGlobalKey,
+        _iosScrollSensitivityPrefix,
+        1.0);
+    _iosCursorSensitivity = _readIosSensitivityForScope(
+        _iosCursorSensitivityGlobalKey,
+        _iosCursorSensitivityPrefix,
+        1.0);
+    _applyIosInputSensitivity();
+  }
+
+  void _applyIosInputSensitivity() {
+    IosRemoteInputSensitivity.update(
+      scroll: _iosScrollSensitivity,
+      cursor: _iosCursorSensitivity,
+    );
+  }
+
+  void _setIosSensitivityScope(
+      bool perConnection, StateSetter setSheetState) {
+    if (_iosSensitivityPerConnection == perConnection) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _iosSensitivityPerConnection = perConnection;
+      _iosScrollSensitivity = _readIosSensitivityForScope(
+          _iosScrollSensitivityGlobalKey,
+          _iosScrollSensitivityPrefix,
+          1.0);
+      _iosCursorSensitivity = _readIosSensitivityForScope(
+          _iosCursorSensitivityGlobalKey,
+          _iosCursorSensitivityPrefix,
+          1.0);
+    });
+    bind.mainSetLocalOption(
+      key: '$_iosSensitivityScopePrefix${widget.id}',
+      value: perConnection ? 'connection' : 'global',
+    );
+    _applyIosInputSensitivity();
+    setSheetState(() {});
+  }
+
+  void _setIosScrollSensitivity(
+      double value, StateSetter setSheetState) {
+    final next = value
+        .clamp(_iosInputSensitivityMin, _iosInputSensitivityMax)
+        .toDouble();
+    if ((next - _iosScrollSensitivity).abs() < 0.001) return;
+    setState(() => _iosScrollSensitivity = next);
+    bind.mainSetLocalOption(
+      key: _iosSensitivityPerConnection
+          ? '$_iosScrollSensitivityPrefix${widget.id}'
+          : _iosScrollSensitivityGlobalKey,
+      value: next.toStringAsFixed(1),
+    );
+    _applyIosInputSensitivity();
+    setSheetState(() {});
+  }
+
+  void _setIosCursorSensitivity(
+      double value, StateSetter setSheetState) {
+    final next = value
+        .clamp(_iosInputSensitivityMin, _iosInputSensitivityMax)
+        .toDouble();
+    if ((next - _iosCursorSensitivity).abs() < 0.001) return;
+    setState(() => _iosCursorSensitivity = next);
+    bind.mainSetLocalOption(
+      key: _iosSensitivityPerConnection
+          ? '$_iosCursorSensitivityPrefix${widget.id}'
+          : _iosCursorSensitivityGlobalKey,
+      value: next.toStringAsFixed(1),
+    );
+    _applyIosInputSensitivity();
+    setSheetState(() {});
+  }
+
+  void _resetIosInputSensitivity(StateSetter setSheetState) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _iosScrollSensitivity = 1.0;
+      _iosCursorSensitivity = 1.0;
+    });
+    bind.mainSetLocalOption(
+      key: _iosSensitivityPerConnection
+          ? '$_iosScrollSensitivityPrefix${widget.id}'
+          : _iosScrollSensitivityGlobalKey,
+      value: '1.0',
+    );
+    bind.mainSetLocalOption(
+      key: _iosSensitivityPerConnection
+          ? '$_iosCursorSensitivityPrefix${widget.id}'
+          : _iosCursorSensitivityGlobalKey,
+      value: '1.0',
+    );
+    _applyIosInputSensitivity();
+    setSheetState(() {});
+  }
+
+  Future<void> _initIosPip() async {
+    try {
+      final supported =
+          await _iosPipChannel.invokeMethod<bool>('isSupported') ?? false;
+      if (_iosDisposed || !mounted) return;
+      _iosPipSupported = supported;
+      if (supported) {
+        final active =
+            await _iosPipChannel.invokeMethod<bool>('isActive') ?? false;
+        if (_iosDisposed || !mounted) return;
+        if (active) {
+          _setIosPipActive(true);
+        }
+      }
+      if (mounted) setState(() {});
+    } catch (e) {
+      debugPrint('Failed to initialize iOS PiP: $e');
+    }
+  }
+
+  Future<void> _handleIosPipCall(MethodCall call) async {
+    if (call.method != 'onPipStateChanged' || _iosDisposed) return;
+    final arguments = call.arguments;
+    if (arguments is Map && arguments['active'] is bool) {
+      _setIosPipActive(arguments['active'] as bool);
+    }
+  }
+
+  void _setIosPipActive(bool active) {
+    _iosPipActive = active;
+    gFFI.ffiModel.isIosPipActive = active;
+    _iosPipFrameTimer?.cancel();
+    _iosPipFrameTimer = null;
+    if (active) {
+      _iosPipFrameTimer = Timer.periodic(_iosPipFrameInterval, (_) {
+        unawaited(_pushIosPipFrame());
+      });
+    } else {
+      _iosPipLastImage = null;
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _toggleIosPip() async {
+    if (!_iosPipSupported) return;
+    HapticFeedback.selectionClick();
+    if (_iosPipActive) {
+      await _stopIosPip();
+      return;
+    }
+    final image = gFFI.imageModel.image;
+    final width = image?.width ?? 1280;
+    final height = image?.height ?? 720;
+    try {
+      final started = await _iosPipChannel.invokeMethod<bool>(
+            'start',
+            {'width': width, 'height': height},
+          ) ??
+          false;
+      if (_iosDisposed || !mounted) {
+        if (started) {
+          await _sendIosPipStop();
+        }
+        return;
+      }
+      _setIosPipActive(started);
+    } catch (e) {
+      debugPrint('Failed to start iOS PiP: $e');
+      _setIosPipActive(false);
+    }
+  }
+
+  Future<void> _stopIosPip() async {
+    _setIosPipActive(false);
+    await _sendIosPipStop();
+  }
+
+  Future<void> _sendIosPipStop() async {
+    try {
+      await _iosPipChannel.invokeMethod<bool>('stop');
+    } catch (e) {
+      debugPrint('Failed to stop iOS PiP: $e');
+    }
+  }
+
+  Future<void> _pushIosPipFrame() async {
+    if (!_iosPipActive || _iosPipFrameBusy) return;
+    final image = gFFI.imageModel.image;
+    if (image == null || identical(image, _iosPipLastImage)) return;
+    _iosPipFrameBusy = true;
+    try {
+      final frame = await _captureIosPipFrame(image);
+      if (frame == null || !_iosPipActive) return;
+      final pushed = await _iosPipChannel.invokeMethod<bool>(
+            'pushFrame',
+            {
+              'rgba': frame.rgba,
+              'width': frame.width,
+              'height': frame.height,
+            },
+          ) ??
+          false;
+      if (pushed) {
+        _iosPipLastImage = image;
+      } else {
+        debugPrint('Failed to enqueue iOS PiP frame');
+      }
+    } catch (e) {
+      debugPrint('Failed to push iOS PiP frame: $e');
+    } finally {
+      _iosPipFrameBusy = false;
+    }
+  }
+
+  Future<_IosPipFrame?> _captureIosPipFrame(ui.Image image) async {
+    const maxWidth = 640;
+    if (image.width <= maxWidth) {
+      final data = await image.toByteData(
+          format: ui.ImageByteFormat.rawRgba);
+      if (data == null) return null;
+      return _IosPipFrame(
+        width: image.width,
+        height: image.height,
+        rgba: data.buffer.asUint8List(
+            data.offsetInBytes, data.lengthInBytes),
+      );
+    }
+    final width = maxWidth;
+    final height = math.max(1, (image.height * width / image.width).round());
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    canvas.drawImageRect(
+      image,
+      Rect.fromLTWH(
+          0, 0, image.width.toDouble(), image.height.toDouble()),
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+      Paint()..filterQuality = FilterQuality.medium,
+    );
+    final picture = recorder.endRecording();
+    ui.Image? scaled;
+    try {
+      scaled = await picture.toImage(width, height);
+      final data = await scaled.toByteData(
+          format: ui.ImageByteFormat.rawRgba);
+      if (data == null) return null;
+      return _IosPipFrame(
+        width: width,
+        height: height,
+        rgba: Uint8List.fromList(
+            data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes)),
+      );
+    } finally {
+      scaled?.dispose();
+      picture.dispose();
+    }
+  }
+
   void _resetIosKeyboardModifiers() {
     _iosKeyboardPanelKey.currentState?.resetModifiers();
   }
 
   void _onIosFfiModelChanged() {
     _maybeResetIosKeyboardOnReconnect();
+    _recordIosHostChannel();
+  }
+
+  void _recordIosHostChannel() {
+    if (!isIOS || _iosHostChannelRecorded) return;
+    final peerInfo = gFFI.ffiModel.pi;
+    if (!peerInfo.isSet.value || peerInfo.hostname.trim().isEmpty) return;
+    _iosHostChannelRecorded = true;
+    unawaited(IosHostGroups.instance.recordConnectedHost(
+      peerId: widget.id,
+      hostname: peerInfo.hostname,
+    ));
   }
 
   void _maybeResetIosKeyboardOnReconnect({bool defer = false}) {
@@ -456,6 +788,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Future<void> _disconnect() async {
     final closingSessionId = sessionId;
     try {
+      if (isIOS) {
+        await _stopIosPip();
+      }
       await _restoreIosCellularThrottleOnClose(closingSessionId);
     } finally {
       closeConnection();
@@ -529,6 +864,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _iosDisposed = true;
     if (isIOS) {
+      _iosPipFrameTimer?.cancel();
+      _iosPipFrameTimer = null;
+      _iosPipActive = false;
+      gFFI.ffiModel.isIosPipActive = false;
+      unawaited(_sendIosPipStop());
       gFFI.ffiModel.removeListener(_onIosFfiModelChanged);
     }
     _galleryPasteEpoch++;
@@ -537,7 +877,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _iosKeyboardWorkaroundTimer?.cancel();
     _iosQuickBarAutoCollapseTimer?.cancel();
     gFFI.ffiModel.cancelIosReconnectLoading(clearSuppress: true);
-    if (isIOS) _iosNetworkChannel.setMethodCallHandler(null);
+    if (isIOS) {
+      _iosNetworkChannel.setMethodCallHandler(null);
+      _iosPipChannel.setMethodCallHandler(null);
+    }
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
     // after several awaits (canvas save, image update, the `enable_soft_keyboard`
     // platform call), so if the app is backgrounded while this page is disposing,
@@ -1300,6 +1643,133 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildIosSensitivitySlider({
+    required String label,
+    required double value,
+    required ValueChanged<double> onChanged,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              label,
+              style: const TextStyle(color: Colors.white70, fontSize: 12),
+            ),
+            const Spacer(),
+            Text(
+              '${value.toStringAsFixed(1)}x',
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+        SliderTheme(
+          data: SliderTheme.of(context).copyWith(
+            trackHeight: 2,
+            thumbShape:
+                const RoundSliderThumbShape(enabledThumbRadius: 7),
+            overlayShape:
+                const RoundSliderOverlayShape(overlayRadius: 14),
+          ),
+          child: Slider(
+            value: value,
+            min: _iosInputSensitivityMin,
+            max: _iosInputSensitivityMax,
+            divisions: _iosInputSensitivityDivisions,
+            label: '${value.toStringAsFixed(1)}x',
+            onChanged: onChanged,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildIosInputSensitivitySection(StateSetter setSheetState) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF26262E),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.tune, color: Colors.white70, size: 18),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  '输入灵敏度',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: const Color(0xFF60A5FA),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () => _resetIosInputSensitivity(setSheetState),
+                child: const Text('重置 1.0x',
+                    style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+          Container(
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              color: const Color(0xFF1F1F27),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              children: [
+                _buildIosModeSegment(
+                  icon: Icons.public,
+                  label: '全局',
+                  selected: !_iosSensitivityPerConnection,
+                  onTap: () =>
+                      _setIosSensitivityScope(false, setSheetState),
+                ),
+                const SizedBox(width: 4),
+                _buildIosModeSegment(
+                  icon: Icons.link,
+                  label: '当前连接',
+                  selected: _iosSensitivityPerConnection,
+                  onTap: () =>
+                      _setIosSensitivityScope(true, setSheetState),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 6),
+          _buildIosSensitivitySlider(
+            label: '滚轮步长',
+            value: _iosScrollSensitivity,
+            onChanged: (value) =>
+                _setIosScrollSensitivity(value, setSheetState),
+          ),
+          _buildIosSensitivitySlider(
+            label: '光标灵敏度',
+            value: _iosCursorSensitivity,
+            onChanged: (value) =>
+                _setIosCursorSensitivity(value, setSheetState),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildIosCellularTargetSelector(StateSetter setSheetState) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(46, 0, 14, 10),
@@ -1363,8 +1833,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     await _refreshIosDisplayPresets();
     if (!mounted) return;
     final ffiModel = gFFI.ffiModel;
-    final canControl = !ffiModel.viewOnly && ffiModel.keyboard;
-    final canSwitchMode = canControl && !ffiModel.isPeerAndroid;
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: const Color(0xFF17171D),
@@ -1375,6 +1843,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       builder: (sheetContext) {
         return StatefulBuilder(
           builder: (sheetContext, setSheetState) {
+            final canControl = !ffiModel.viewOnly && ffiModel.keyboard;
+            final canSwitchMode =
+                canControl && !ffiModel.isPeerAndroid;
+            final canToggleViewOnly = gFFI.connType == ConnType.defaultConn &&
+                versionCmp(ffiModel.pi.version, '1.2.0') >= 0;
             final isTouch = ffiModel.touchMode;
             void setTouchMode(bool touch) {
               if (ffiModel.touchMode == touch) return;
@@ -1536,6 +2009,65 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         ),
                       ),
                     ],
+                    if (canToggleViewOnly || _iosPipSupported) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF26262E),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Column(
+                          children: [
+                            if (canToggleViewOnly)
+                              _buildIosSwitchRow(
+                                icon: ffiModel.viewOnly
+                                    ? Icons.visibility
+                                    : Icons.visibility_outlined,
+                                title: '观看模式',
+                                value: ffiModel.viewOnly,
+                                onChanged: (value) async {
+                                  if (ffiModel.viewOnly == value) return;
+                                  HapticFeedback.selectionClick();
+                                  await bind.sessionToggleOption(
+                                    sessionId: sessionId,
+                                    value: kOptionToggleViewOnly,
+                                  );
+                                  if (!mounted) return;
+                                  ffiModel.setViewOnly(widget.id, value);
+                                  if (value && _showKeyboardPanel) {
+                                    _closeKeyboardPanel();
+                                  }
+                                  if (mounted) setState(() {});
+                                  if (sheetContext.mounted) {
+                                    setSheetState(() {});
+                                  }
+                                },
+                              ),
+                            if (canToggleViewOnly && _iosPipSupported)
+                              const Divider(
+                                height: 0.5,
+                                thickness: 0.5,
+                                indent: 46,
+                                color: Colors.white12,
+                              ),
+                            if (_iosPipSupported)
+                              _buildIosSwitchRow(
+                                icon: _iosPipActive
+                                    ? Icons.picture_in_picture_alt
+                                    : Icons.picture_in_picture_alt_outlined,
+                                title: '小窗模式',
+                                value: _iosPipActive,
+                                onChanged: (_) async {
+                                  await _toggleIosPip();
+                                  if (sheetContext.mounted) {
+                                    setSheetState(() {});
+                                  }
+                                },
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 12),
                     Row(
                       children: [
@@ -1589,6 +2121,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 12),
                     _buildIosDisplayPresetSection(setSheetState, sheetContext),
+                    const SizedBox(height: 12),
+                    _buildIosInputSensitivitySection(setSheetState),
                     const SizedBox(height: 12),
                     Container(
                       decoration: BoxDecoration(
