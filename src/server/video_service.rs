@@ -1512,14 +1512,18 @@ fn check_qos(
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
-    if *ratio != video_qos.ratio() {
-        *ratio = video_qos.ratio();
+    let new_ratio = video_qos.ratio();
+    if *ratio != new_ratio {
+        let ratio_changed = (*ratio - new_ratio).abs() > 0.01;
+        *ratio = new_ratio;
         if encoder.support_changing_quality() {
             allow_err!(encoder.set_quality(*ratio));
             video_qos.store_bitrate(encoder.bitrate());
         } else {
             // Now only vaapi doesn't support changing quality
-            if !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom() {
+            if !video_qos.in_vbr_state()
+                && (!video_qos.latest_quality().is_custom() || ratio_changed)
+            {
                 log::info!("switch to change quality");
                 bail!("SWITCH");
             }
