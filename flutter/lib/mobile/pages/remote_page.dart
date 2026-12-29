@@ -94,7 +94,22 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _iosCellularThrottleApplied = false;
   String _iosNetworkLabel = '';
   String? _iosSavedImageQuality;
+  List<int>? _iosSavedCustomImageQuality;
   int? _iosSavedCustomFps;
+  String _iosCellularTargetQuality = 'low';
+  int _iosCellularTargetFps = 30;
+  String? _iosAppliedThrottleQuality;
+  int? _iosAppliedThrottleFps;
+  int? _iosDisplayBitrateMbps;
+  int? _iosDisplayFps;
+  int _iosLastReconnectEpoch = 0;
+  final GlobalKey<RemoteKeyboardPanelState> _iosKeyboardPanelKey =
+      GlobalKey<RemoteKeyboardPanelState>();
+  static const _iosCellularQualityOption = 'ios-cellular-auto-quality';
+  static const _iosCellularFpsOption = 'ios-cellular-auto-fps';
+  static const _iosBitratePresetsMbps = <int>[2, 4, 8, 12, 20, 30];
+  static const _iosFpsPresets = <int>[30, 45, 60];
+  static const _iosCellularFpsPresets = <int>[15, 30, 45, 60];
   Future<void> _iosCellularThrottleQueue = Future.value();
   bool _iosCellularRestoreStarted = false;
   bool _iosDisposed = false;
@@ -173,7 +188,49 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _initWaylandKeyboardGateIfNeeded();
     }
     if (isIOS) {
+      _loadIosCellularThrottleSettings();
+      _iosLastReconnectEpoch = gFFI.ffiModel.iosReconnectEpoch;
+      gFFI.ffiModel.addListener(_onIosFfiModelChanged);
       _initIosNetworkMonitor();
+    }
+  }
+
+  void _loadIosCellularThrottleSettings() {
+    final quality = bind.mainGetLocalOption(key: _iosCellularQualityOption);
+    if (quality == 'low' ||
+        quality == '2' ||
+        quality == '4' ||
+        quality == '8') {
+      _iosCellularTargetQuality = quality;
+    }
+    final fps =
+        int.tryParse(bind.mainGetLocalOption(key: _iosCellularFpsOption));
+    if (fps != null && _iosCellularFpsPresets.contains(fps)) {
+      _iosCellularTargetFps = fps;
+    }
+  }
+
+  void _resetIosKeyboardModifiers() {
+    _iosKeyboardPanelKey.currentState?.resetModifiers();
+  }
+
+  void _onIosFfiModelChanged() {
+    _maybeResetIosKeyboardOnReconnect();
+  }
+
+  void _maybeResetIosKeyboardOnReconnect({bool defer = false}) {
+    if (!isIOS) return;
+    final epoch = gFFI.ffiModel.iosReconnectEpoch;
+    if (epoch == _iosLastReconnectEpoch) return;
+    _iosLastReconnectEpoch = epoch;
+    if (defer) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _resetIosKeyboardModifiers();
+        }
+      });
+    } else {
+      _resetIosKeyboardModifiers();
     }
   }
 
@@ -230,18 +287,143 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
+  static const _iosResolutionPresets = <(int, int, int)>[
+    (640, 480, 400),
+    (800, 600, 500),
+    (1024, 768, 800),
+    (1280, 720, 1000),
+    (1366, 768, 1100),
+    (1440, 900, 1300),
+    (1600, 900, 1500),
+    (1920, 1080, 2073),
+    (2048, 1080, 2200),
+    (2560, 1440, 3000),
+    (3440, 1440, 4000),
+    (3840, 2160, 5000),
+    (7680, 4320, 12000),
+  ];
+
+  (int, int) _iosRemoteDisplaySize() {
+    final pi = gFFI.ffiModel.pi;
+    final displays = pi.getCurDisplays();
+    final display = displays.isNotEmpty
+        ? displays.reduce(
+            (a, b) => a.width * a.height >= b.width * b.height ? a : b)
+        : pi.tryGetDisplay();
+    final width = display?.width ?? 0;
+    final height = display?.height ?? 0;
+    if (width > 0 && height > 0) return (width, height);
+    return (1920, 1080);
+  }
+
+  int _iosBaseBitrateKbps(int width, int height) {
+    final pixels = width * height;
+    var bestPixels = 1920 * 1080;
+    var bestBitrate = 2073;
+    var bestDistance = (bestPixels - pixels).abs();
+    for (final (w, h, bitrate) in _iosResolutionPresets) {
+      final presetPixels = w * h;
+      final distance = (presetPixels - pixels).abs();
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestPixels = presetPixels;
+        bestBitrate = bitrate;
+      }
+    }
+    return (bestBitrate * (pixels / bestPixels)).round();
+  }
+
+  int? _iosBitratePercentForMbps(int mbps, int width, int height) {
+    final base = _iosBaseBitrateKbps(width, height);
+    if (base <= 0) return null;
+    final percent = (mbps * 1000 * 50 / base).round();
+    return percent.clamp(10, 2000).toInt();
+  }
+
+  int? _iosBitratePresetForPercent(int percent, int width, int height) {
+    for (final mbps in _iosBitratePresetsMbps) {
+      if (_iosBitratePercentForMbps(mbps, width, height) == percent) {
+        return mbps;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _refreshIosDisplayPresets() async {
+    try {
+      final quality =
+          await bind.sessionGetImageQuality(sessionId: sessionId);
+      final custom =
+          await bind.sessionGetCustomImageQuality(sessionId: sessionId);
+      final fpsOption =
+          await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
+      final size = _iosRemoteDisplaySize();
+      int? bitrateMbps;
+      if (quality == 'custom' && custom != null && custom.isNotEmpty) {
+        bitrateMbps =
+            _iosBitratePresetForPercent(custom[0], size.$1, size.$2);
+      }
+      final fps = fpsOption == null ? null : int.tryParse(fpsOption);
+      if (!mounted) return;
+      setState(() {
+        _iosDisplayBitrateMbps = bitrateMbps;
+        _iosDisplayFps = fps;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _selectIosBitratePreset(
+      int mbps, StateSetter setSheetState, BuildContext sheetContext) async {
+    if (_iosDisplayBitrateMbps == mbps) return;
+    final size = _iosRemoteDisplaySize();
+    final percent = _iosBitratePercentForMbps(mbps, size.$1, size.$2);
+    if (percent == null) return;
+    try {
+      await bind.sessionSetCustomImageQuality(
+          sessionId: sessionId, value: percent);
+      if (!mounted || !sheetContext.mounted) return;
+      setState(() => _iosDisplayBitrateMbps = mbps);
+      setSheetState(() {});
+    } catch (_) {}
+  }
+
+  Future<void> _selectIosFpsPreset(
+      int fps, StateSetter setSheetState, BuildContext sheetContext) async {
+    if (_iosDisplayFps == fps) return;
+    try {
+      await bind.sessionSetCustomFps(sessionId: sessionId, fps: fps);
+      if (!mounted || !sheetContext.mounted) return;
+      setState(() => _iosDisplayFps = fps);
+      setSheetState(() {});
+    } catch (_) {}
+  }
+
   Future<void> _restoreIosCellularThrottle(SessionID targetSessionId) async {
     if (!isIOS || !_iosCellularThrottleApplied) return;
+    _iosAppliedThrottleQuality = null;
+    _iosAppliedThrottleFps = null;
     final restoreQuality = _iosSavedImageQuality;
+    final restoreCustomQuality = _iosSavedCustomImageQuality;
     final restoreFps = _iosSavedCustomFps;
-    if (restoreQuality != null && restoreQuality.isNotEmpty) {
+    if (restoreQuality == 'custom' &&
+        restoreCustomQuality != null &&
+        restoreCustomQuality.isNotEmpty) {
+      try {
+        await bind.sessionSetCustomImageQuality(
+            sessionId: targetSessionId, value: restoreCustomQuality[0]);
+        _iosSavedImageQuality = null;
+        _iosSavedCustomImageQuality = null;
+      } catch (_) {}
+    } else if (restoreQuality != null && restoreQuality.isNotEmpty) {
       try {
         await bind.sessionSetImageQuality(
             sessionId: targetSessionId, value: restoreQuality);
         _iosSavedImageQuality = null;
+        _iosSavedCustomImageQuality = null;
       } catch (_) {}
     } else {
       _iosSavedImageQuality = null;
+      _iosSavedCustomImageQuality = null;
     }
     if (restoreFps != null) {
       try {
@@ -250,8 +432,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         _iosSavedCustomFps = null;
       } catch (_) {}
     }
-    if (_iosSavedImageQuality == null && _iosSavedCustomFps == null) {
+    if (_iosSavedImageQuality == null &&
+        _iosSavedCustomImageQuality == null &&
+        _iosSavedCustomFps == null) {
       _iosCellularThrottleApplied = false;
+      _iosAppliedThrottleQuality = null;
+      _iosAppliedThrottleFps = null;
     }
   }
 
@@ -284,18 +470,30 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       return;
     }
     if (_iosCellularAutoLimit && _iosOnCellular) {
-      if (_iosCellularThrottleApplied) return;
-      _iosCellularThrottleApplied = true;
-      try {
-        _iosSavedImageQuality ??=
-            await bind.sessionGetImageQuality(sessionId: sessionId);
-        _iosSavedCustomFps ??= await _getIosInitialCustomFps();
+      if (!_iosCellularThrottleApplied) {
+        try {
+          _iosSavedImageQuality ??=
+              await bind.sessionGetImageQuality(sessionId: sessionId);
+          _iosSavedCustomImageQuality ??=
+              await bind.sessionGetCustomImageQuality(sessionId: sessionId);
+          _iosSavedCustomFps ??= await _getIosInitialCustomFps();
+        } catch (_) {}
         if (_iosDisposed || _iosCellularRestoreStarted) {
-          _iosCellularThrottleApplied = false;
           return;
         }
-        await bind.sessionSetCustomFps(sessionId: sessionId, fps: 30);
-        await bind.sessionSetImageQuality(sessionId: sessionId, value: 'low');
+        if (_iosSavedImageQuality == null) return;
+        _iosCellularThrottleApplied = true;
+      } else if (_iosAppliedThrottleQuality == _iosCellularTargetQuality &&
+          _iosAppliedThrottleFps == _iosCellularTargetFps) {
+        return;
+      }
+      final targetQuality = _iosCellularTargetQuality;
+      final targetFps = _iosCellularTargetFps;
+      try {
+        await _applyIosCellularThrottleTarget(
+            quality: targetQuality, fps: targetFps);
+        _iosAppliedThrottleQuality = targetQuality;
+        _iosAppliedThrottleFps = targetFps;
       } catch (_) {
         // Keep the applied flag so a later restore or dispose can undo
         // partial changes.
@@ -305,10 +503,34 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _applyIosCellularThrottleTarget({
+    required String quality,
+    required int fps,
+  }) async {
+    if (quality == 'low') {
+      await bind.sessionSetImageQuality(sessionId: sessionId, value: 'low');
+    } else {
+      final mbps = int.tryParse(quality);
+      if (mbps != null) {
+        final size = _iosRemoteDisplaySize();
+        final percent = _iosBitratePercentForMbps(mbps, size.$1, size.$2);
+        if (percent != null) {
+          await bind.sessionSetCustomImageQuality(
+              sessionId: sessionId, value: percent);
+        }
+      }
+    }
+    if (_iosDisposed || _iosCellularRestoreStarted) return;
+    await bind.sessionSetCustomFps(sessionId: sessionId, fps: fps);
+  }
+
   @override
   Future<void> dispose() async {
     WidgetsBinding.instance.removeObserver(this);
     _iosDisposed = true;
+    if (isIOS) {
+      gFFI.ffiModel.removeListener(_onIosFfiModelChanged);
+    }
     _galleryPasteEpoch++;
     _keyboardMeasurement?.cancel();
     _rotationTimer?.cancel();
@@ -362,6 +584,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (isIOS) {
       if (state == AppLifecycleState.paused ||
           state == AppLifecycleState.inactive) {
+        _resetIosKeyboardModifiers();
         gFFI.ffiModel.setIosAppBackgrounded(true);
       } else if (state == AppLifecycleState.resumed) {
         gFFI.ffiModel.onIosAppResumed();
@@ -661,6 +884,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   void _selectKeyboardTab(RemoteKeyboardTab tab) {
     if (!_supportsRemoteKeyboardPanel) return;
+    if (_showKeyboardPanel && _keyboardTab != tab) {
+      HapticFeedback.selectionClick();
+    }
+    _resetIosKeyboardModifiers();
     _lastKeyboardTab = tab;
     if (tab == RemoteKeyboardTab.inputMethod) {
       openKeyboard(forceInputMethod: true);
@@ -681,6 +908,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void _closeKeyboardPanel() {
+    if (_showKeyboardPanel) {
+      HapticFeedback.lightImpact();
+    }
+    _resetIosKeyboardModifiers();
     _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
     _iosKeyboardWorkaroundTimer = null;
@@ -820,6 +1051,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       return Padding(
         padding: EdgeInsets.only(bottom: reserved),
         child: RemoteKeyboardPanel(
+          key: _iosKeyboardPanelKey,
           tab: _keyboardTab,
           inputModel: inputModel,
           isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
@@ -950,7 +1182,186 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
-  void _showIosQuickActions() {
+  Widget _buildIosPresetChip({
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: () {
+        if (selected) return;
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        decoration: BoxDecoration(
+          color: selected ? const Color(0xFF3B82F6) : const Color(0xFF2F2F38),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: selected ? Colors.transparent : Colors.white12,
+            width: 0.5,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected ? Colors.white : const Color(0xFFCBD5E1),
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildIosPresetRow({
+    required String label,
+    required List<Widget> children,
+  }) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 46,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              label,
+              style: const TextStyle(color: Colors.white60, fontSize: 11),
+            ),
+          ),
+        ),
+        Expanded(
+          child: Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: children,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildIosDisplayPresetSection(
+      StateSetter setSheetState, BuildContext sheetContext) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF26262E),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.hd_outlined, color: Colors.white70, size: 18),
+              const SizedBox(width: 8),
+              Text(
+                translate('Display'),
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _buildIosPresetRow(
+            label: 'Mbps',
+            children: [
+              for (final mbps in _iosBitratePresetsMbps)
+                _buildIosPresetChip(
+                  label: '$mbps',
+                  selected: _iosDisplayBitrateMbps == mbps,
+                  onTap: () => _selectIosBitratePreset(
+                      mbps, setSheetState, sheetContext),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          _buildIosPresetRow(
+            label: 'FPS',
+            children: [
+              for (final fps in _iosFpsPresets)
+                _buildIosPresetChip(
+                  label: '$fps',
+                  selected: _iosDisplayFps == fps,
+                  onTap: () =>
+                      _selectIosFpsPreset(fps, setSheetState, sheetContext),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildIosCellularTargetSelector(StateSetter setSheetState) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(46, 0, 14, 10),
+      child: Column(
+        children: [
+          _buildIosPresetRow(
+            label: 'Mbps',
+            children: [
+              _buildIosPresetChip(
+                label: 'Low',
+                selected: _iosCellularTargetQuality == 'low',
+                onTap: () =>
+                    _setIosCellularTargetQuality('low', setSheetState),
+              ),
+              for (final mbps in const [2, 4, 8])
+                _buildIosPresetChip(
+                  label: '$mbps',
+                  selected: _iosCellularTargetQuality == '$mbps',
+                  onTap: () => _setIosCellularTargetQuality(
+                      '$mbps', setSheetState),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          _buildIosPresetRow(
+            label: 'FPS',
+            children: [
+              for (final fps in _iosCellularFpsPresets)
+                _buildIosPresetChip(
+                  label: '$fps',
+                  selected: _iosCellularTargetFps == fps,
+                  onTap: () =>
+                      _setIosCellularTargetFps(fps, setSheetState),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _setIosCellularTargetQuality(
+      String value, StateSetter setSheetState) {
+    if (_iosCellularTargetQuality == value) return;
+    setState(() => _iosCellularTargetQuality = value);
+    bind.mainSetLocalOption(key: _iosCellularQualityOption, value: value);
+    _scheduleIosCellularThrottleUpdate();
+    setSheetState(() {});
+  }
+
+  void _setIosCellularTargetFps(int value, StateSetter setSheetState) {
+    if (_iosCellularTargetFps == value) return;
+    setState(() => _iosCellularTargetFps = value);
+    bind.mainSetLocalOption(
+        key: _iosCellularFpsOption, value: value.toString());
+    _scheduleIosCellularThrottleUpdate();
+    setSheetState(() {});
+  }
+
+  Future<void> _showIosQuickActions() async {
+    await _refreshIosDisplayPresets();
+    if (!mounted) return;
     final ffiModel = gFFI.ffiModel;
     final canControl = !ffiModel.viewOnly && ffiModel.keyboard;
     final canSwitchMode = canControl && !ffiModel.isPeerAndroid;
@@ -1132,6 +1543,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           icon: Icons.tv,
                           label: translate('Display'),
                           onTap: () {
+                            HapticFeedback.lightImpact();
                             Navigator.pop(sheetContext);
                             setState(() => _showEdit = false);
                             showOptions(context, widget.id, gFFI.dialogManager);
@@ -1155,6 +1567,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             icon: Icons.help_outline,
                             label: '手势说明',
                             onTap: () {
+                              HapticFeedback.lightImpact();
                               Navigator.pop(sheetContext);
                               setState(
                                   () => _showGestureHelp = !_showGestureHelp);
@@ -1166,6 +1579,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           icon: Icons.more_horiz,
                           label: translate('More'),
                           onTap: () {
+                            HapticFeedback.lightImpact();
                             Navigator.pop(sheetContext);
                             setState(() => _showEdit = false);
                             showActions(widget.id);
@@ -1173,6 +1587,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         ),
                       ],
                     ),
+                    const SizedBox(height: 12),
+                    _buildIosDisplayPresetSection(setSheetState, sheetContext),
                     const SizedBox(height: 12),
                     Container(
                       decoration: BoxDecoration(
@@ -1219,7 +1635,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                             icon: _iosCellularAutoLimit
                                 ? Icons.signal_cellular_alt
                                 : Icons.signal_cellular_off,
-                            title: '流量自动限流 (30fps/低画质)',
+                            title: '流量自动限流',
                             value: _iosCellularAutoLimit,
                             onChanged: (value) {
                               HapticFeedback.selectionClick();
@@ -1228,6 +1644,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               setSheetState(() {});
                             },
                           ),
+                          _buildIosCellularTargetSelector(setSheetState),
                         ],
                       ),
                     ),
@@ -1248,6 +1665,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    _maybeResetIosKeyboardOnReconnect(defer: true);
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
     final showActionButton = !_showKeyboardPanel &&

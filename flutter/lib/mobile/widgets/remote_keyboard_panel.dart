@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 
 enum RemoteKeyboardTab { inputMethod, shortcuts, computer }
@@ -46,10 +47,10 @@ class RemoteKeyboardPanel extends StatefulWidget {
   final double? lockedTotalHeight;
 
   @override
-  State<RemoteKeyboardPanel> createState() => _RemoteKeyboardPanelState();
+  State<RemoteKeyboardPanel> createState() => RemoteKeyboardPanelState();
 }
 
-class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
+class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   static const _headerHeight = RemoteKeyboardPanel.headerHeight;
   static const _headerColor = Color(0xFF1F1F26);
   static const _panelColor = Color(0xFF0E0E13);
@@ -57,55 +58,23 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   static const _keyBorderColor = Color(0x1FFFFFFF);
   static const _selectedColor = Color(0xFF3B82F6);
   final Map<String, Set<int>> _heldModifierPointers = <String, Set<int>>{};
-  static const _shiftedKeys = <String, String>{
-    'VK_1': '!',
-    'VK_2': '@',
-    'VK_3': '#',
-    'VK_4': '\$',
-    'VK_5': '%',
-    'VK_6': '^',
-    'VK_7': '&',
-    'VK_8': '*',
-    'VK_9': '(',
-    'VK_0': ')',
-    'VK_A': 'A',
-    'VK_B': 'B',
-    'VK_C': 'C',
-    'VK_D': 'D',
-    'VK_E': 'E',
-    'VK_F': 'F',
-    'VK_G': 'G',
-    'VK_H': 'H',
-    'VK_I': 'I',
-    'VK_J': 'J',
-    'VK_K': 'K',
-    'VK_L': 'L',
-    'VK_M': 'M',
-    'VK_N': 'N',
-    'VK_O': 'O',
-    'VK_P': 'P',
-    'VK_Q': 'Q',
-    'VK_R': 'R',
-    'VK_S': 'S',
-    'VK_T': 'T',
-    'VK_U': 'U',
-    'VK_V': 'V',
-    'VK_W': 'W',
-    'VK_X': 'X',
-    'VK_Y': 'Y',
-    'VK_Z': 'Z',
-    'VK_MINUS': '_',
-    'VK_PLUS': '+',
-    'VK_LBRACKET': '{',
-    'VK_RBRACKET': '}',
-    'VK_BACKSLASH': '|',
-    'VK_SEMICOLON': ':',
-    'VK_QUOTE': '"',
-    'VK_COMMA': '<',
-    'VK_PERIOD': '>',
-    'VK_SLASH': '?',
-    'VK_BACKQUOTE': '~',
-  };
+  final Set<String> _latchedModifiers = <String>{};
+  final Set<String> _heldModifiersUsedByKey = <String>{};
+  final Set<String> _physicallyDownModifiers = <String>{};
+  static final Map<String, int> _usbHidByKey = () {
+    final map = <String, int>{};
+    for (final entry in physicalKeyMap.entries) {
+      map.putIfAbsent(entry.value, () => entry.key);
+    }
+    map.addAll({
+      'VK_PERIOD': 0x00070037,
+      'VK_BACKSLASH': 0x00070031,
+      'VK_BACKQUOTE': 0x00070035,
+      'VK_SNAPSHOT': 0x00070046,
+      'VK_SCROLL': 0x00070047,
+    });
+    return map;
+  }();
 
   final PageController _pageController = PageController();
   int _keyboardPage = 0;
@@ -126,27 +95,58 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   }
 
   @override
+  void didUpdateWidget(covariant RemoteKeyboardPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.tab != widget.tab) {
+      _clearModifierState();
+    }
+  }
+
+  @override
   void dispose() {
     _keyRepeatTimer?.cancel();
-    _releaseHeldModifiers();
+    _clearModifierState();
     _pageController.dispose();
     super.dispose();
   }
 
-  void _releaseHeldModifiers() {
-    if (_heldModifierPointers.isEmpty) return;
-    for (final key in _heldModifierPointers.keys.toList()) {
-      _setModifierState(key, false);
-      _sendModifierKey(key, down: false);
-    }
+  void _clearModifierState({bool clearCombined = true}) {
+    final held = _heldModifierPointers.keys.toList();
     _heldModifierPointers.clear();
+    _heldModifiersUsedByKey.clear();
+    _latchedModifiers.clear();
+    for (final key in _physicallyDownModifiers.toList()) {
+      _sendPhysicalKey(key, down: false);
+    }
+    _physicallyDownModifiers.clear();
+    for (final key in held) {
+      _setModifierState(key, false);
+    }
+    if (clearCombined) {
+      _setModifierState('VK_CONTROL', false);
+      _setModifierState('VK_SHIFT', false);
+      _setModifierState('VK_MENU', false);
+      _setModifierState('Meta', false);
+    }
+  }
+
+  void resetModifiers() {
+    _clearModifierState();
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   bool _isModifierHeld(String keyCode) =>
       _heldModifierPointers[keyCode]?.isNotEmpty ?? false;
 
-  void _sendModifierKey(String keyCode, {required bool down}) {
-    widget.inputModel.inputKey(keyCode, down: down, press: false);
+  bool _isModifierLatched(String keyCode) =>
+      _latchedModifiers.contains(keyCode);
+
+  void _sendPhysicalKey(String keyCode, {required bool down}) {
+    final usbHid = _usbHidByKey[keyCode];
+    if (usbHid == null) return;
+    widget.inputModel.newKeyboardMode('', usbHid & 0xFFFF, down, false);
   }
 
   void _pressModifierPointer(String keyCode, int pointer) {
@@ -155,11 +155,11 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     final wasHeld = pointers.isNotEmpty;
     final added = pointers.add(pointer);
     if (!added || wasHeld) return;
+    _heldModifiersUsedByKey.remove(keyCode);
     HapticFeedback.selectionClick();
     setState(() {
       _setModifierState(keyCode, true);
     });
-    _sendModifierKey(keyCode, down: true);
   }
 
   void _releaseModifierPointer(String keyCode, int pointer) {
@@ -167,10 +167,35 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     if (pointers == null || !pointers.remove(pointer)) return;
     if (pointers.isNotEmpty) return;
     _heldModifierPointers.remove(keyCode);
+    final usedByKey = _heldModifiersUsedByKey.remove(keyCode) ?? false;
+    if (_physicallyDownModifiers.remove(keyCode)) {
+      _sendPhysicalKey(keyCode, down: false);
+    }
     setState(() {
       _setModifierState(keyCode, false);
+      if (usedByKey) {
+        _latchedModifiers.remove(keyCode);
+      } else {
+        _latchedModifiers.add(keyCode);
+      }
     });
-    _sendModifierKey(keyCode, down: false);
+  }
+
+  void _cancelModifierPointer(String keyCode, int pointer) {
+    final pointers = _heldModifierPointers[keyCode];
+    if (pointers == null || !pointers.remove(pointer)) return;
+    if (pointers.isNotEmpty) return;
+    _heldModifierPointers.remove(keyCode);
+    _heldModifiersUsedByKey.remove(keyCode);
+    _latchedModifiers.remove(keyCode);
+    if (_physicallyDownModifiers.remove(keyCode)) {
+      _sendPhysicalKey(keyCode, down: false);
+    }
+    if (mounted) {
+      setState(() {
+        _setModifierState(keyCode, false);
+      });
+    }
   }
 
   void _setModifierState(String key, bool pressed) {
@@ -661,7 +686,7 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
                                 )
                               : _keyCap(
                                   key.label,
-                                  onTap: () => _sendKey(key.key),
+                                  keyCode: key.key,
                                   repeat: key.repeat,
                                 ),
                         ),
@@ -678,7 +703,9 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   Widget _modifierKeyCap(String label,
       {required String keyCode, bool active = false}) {
     final isHeld = _isModifierHeld(keyCode);
-    final highlighted = active || isHeld;
+    final highlighted = _combinedKeyMode
+        ? active
+        : (isHeld || _isModifierLatched(keyCode));
     return Listener(
       behavior: HitTestBehavior.opaque,
       onPointerDown: (event) {
@@ -686,10 +713,12 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
         _pressModifierPointer(keyCode, event.pointer);
       },
       onPointerUp: (event) {
+        if (_combinedKeyMode) return;
         _releaseModifierPointer(keyCode, event.pointer);
       },
       onPointerCancel: (event) {
-        _releaseModifierPointer(keyCode, event.pointer);
+        if (_combinedKeyMode) return;
+        _cancelModifierPointer(keyCode, event.pointer);
       },
       child: Material(
         color: highlighted ? _selectedColor : _keyColor,
@@ -723,39 +752,18 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   }
 
   Widget _keyCap(String label,
-      {required VoidCallback onTap, bool active = false, bool repeat = false}) {
-    return Listener(
-      onPointerUp: repeat ? (_) => _stopKeyRepeat() : null,
-      onPointerCancel: repeat ? (_) => _stopKeyRepeat() : null,
-      child: Material(
-        color: active ? _selectedColor : _keyColor,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(8),
-          side: BorderSide(
-            color: active ? _selectedColor : _keyBorderColor,
-            width: 0.5,
-          ),
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(8),
-          onTap: onTap,
-          onLongPress: repeat ? () => _startKeyRepeat(onTap) : null,
-          child: Center(
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(
-                label,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
+      {required String keyCode, bool repeat = false}) {
+    return _KeyboardKeyCap(
+      label: label,
+      repeat: repeat,
+      hasModifiers: () =>
+          _combinedKeyMode ||
+          _latchedModifiers.isNotEmpty ||
+          _heldModifierPointers.isNotEmpty,
+      onTap: () => _sendKey(keyCode),
+      onModifiedTap: () => _sendCombinedKey(keyCode),
+      onRepeatStart: _startKeyRepeat,
+      onRepeatEnd: _stopKeyRepeat,
     );
   }
 
@@ -796,24 +804,66 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   }
 
   void _setCombinedKeyMode(bool? value) {
+    final next = value ?? false;
+    _clearModifierState(clearCombined: !next);
     setState(() {
-      _combinedKeyMode = value ?? false;
-      if (!_combinedKeyMode) {
-        _releaseHeldModifiers();
-        widget.inputModel.ctrl = false;
-        widget.inputModel.shift = false;
-        widget.inputModel.alt = false;
-        widget.inputModel.command = false;
-      }
+      _combinedKeyMode = next;
     });
   }
 
   void _sendKey(String key) {
+    if (_combinedKeyMode ||
+        _latchedModifiers.isNotEmpty ||
+        _heldModifierPointers.isNotEmpty) {
+      _sendCombinedKey(key);
+      return;
+    }
+    _sendLegacyKey(key);
+  }
+
+  void _sendLegacyKey(String key) {
     HapticFeedback.selectionClick();
+    widget.inputModel.inputKey(key);
+  }
+
+  void _sendCombinedKey(String key) {
     final model = widget.inputModel;
-    final isPlainShift =
-        model.shift && !model.ctrl && !model.alt && !model.command;
-    model.inputKey(isPlainShift ? (_shiftedKeys[key] ?? key) : key);
+    final latched = _latchedModifiers.toList();
+    final held = _heldModifierPointers.keys.toList();
+    final combined = <String>[
+      if (_combinedKeyMode && model.ctrl) 'VK_CONTROL',
+      if (_combinedKeyMode && model.shift) 'VK_SHIFT',
+      if (_combinedKeyMode && model.alt) 'VK_MENU',
+      if (_combinedKeyMode && model.command) 'Meta',
+    ];
+    final active = <String>{...latched, ...held, ...combined};
+    if (active.isEmpty) {
+      _sendLegacyKey(key);
+      return;
+    }
+    HapticFeedback.selectionClick();
+    for (final modifier in active) {
+      if (_physicallyDownModifiers.add(modifier)) {
+        _sendPhysicalKey(modifier, down: true);
+      }
+    }
+    final usbHid = _usbHidByKey[key];
+    if (usbHid != null) {
+      model.newKeyboardMode('', usbHid & 0xFFFF, true, false);
+      model.newKeyboardMode('', usbHid & 0xFFFF, false, false);
+    }
+    for (final modifier in active) {
+      if (held.contains(modifier)) {
+        _heldModifiersUsedByKey.add(modifier);
+      } else if (_physicallyDownModifiers.remove(modifier)) {
+        _sendPhysicalKey(modifier, down: false);
+      }
+    }
+    if (latched.isNotEmpty) {
+      setState(() {
+        _latchedModifiers.removeAll(latched);
+      });
+    }
   }
 
   void _sendShortcutKey(String key) {
@@ -851,6 +901,90 @@ class _RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
       model.alt = saved.$3;
       model.command = saved.$4;
     }
+  }
+}
+
+class _KeyboardKeyCap extends StatefulWidget {
+  const _KeyboardKeyCap({
+    required this.label,
+    required this.repeat,
+    required this.hasModifiers,
+    required this.onTap,
+    required this.onModifiedTap,
+    required this.onRepeatStart,
+    required this.onRepeatEnd,
+  });
+
+  final String label;
+  final bool repeat;
+  final bool Function() hasModifiers;
+  final VoidCallback onTap;
+  final VoidCallback onModifiedTap;
+  final void Function(VoidCallback action) onRepeatStart;
+  final VoidCallback onRepeatEnd;
+
+  @override
+  State<_KeyboardKeyCap> createState() => _KeyboardKeyCapState();
+}
+
+class _KeyboardKeyCapState extends State<_KeyboardKeyCap> {
+  bool _suppressTap = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (event) {
+        if (widget.hasModifiers()) {
+          _suppressTap = true;
+          widget.onModifiedTap();
+        }
+      },
+      onPointerUp: widget.repeat ? (_) => widget.onRepeatEnd() : null,
+      onPointerCancel: (event) {
+        _suppressTap = false;
+        if (widget.repeat) {
+          widget.onRepeatEnd();
+        }
+      },
+      child: Material(
+        color: RemoteKeyboardPanelState._keyColor,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: const BorderSide(
+            color: RemoteKeyboardPanelState._keyBorderColor,
+            width: 0.5,
+          ),
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: () {
+            if (_suppressTap) {
+              _suppressTap = false;
+              return;
+            }
+            widget.onTap();
+          },
+          onTapCancel: () => _suppressTap = false,
+          onLongPress:
+              widget.repeat ? () => widget.onRepeatStart(widget.onTap) : null,
+          child: Center(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                widget.label,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 

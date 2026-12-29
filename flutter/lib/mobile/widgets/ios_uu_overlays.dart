@@ -126,10 +126,10 @@ class _IosStatusHudState extends State<IosStatusHud> {
     return '00:$minutes:$seconds';
   }
 
-  String? _formatBitrate(String? kb) {
-    if (kb == null || kb.isEmpty) return null;
+  String _formatBitrate(String? kb) {
+    if (kb == null || kb.isEmpty) return '—';
     final v = int.tryParse(kb);
-    if (v == null) return kb;
+    if (v == null || v <= 0) return '—';
     return '${(v / 1000).toStringAsFixed(1)} Mbps';
   }
 
@@ -180,11 +180,7 @@ class _IosStatusHudState extends State<IosStatusHud> {
       child: Consumer<QualityMonitorModel>(
         builder: (context, qm, _) {
           final d = qm.data;
-          final fpsIsZero =
-              (d.fps ?? '').replaceAll(' ', '').replaceAll('0', '').isEmpty;
-          final delayText = d.delay == null
-              ? '- ms'
-              : '${fpsIsZero ? 0 : d.delay} ms';
+          final delayText = d.delay == null ? '- ms' : '${d.delay} ms';
           final bitrateText = _formatBitrate(d.targetBitrate);
 
           return IgnorePointer(
@@ -198,8 +194,8 @@ class _IosStatusHudState extends State<IosStatusHud> {
                   _line(_transportLabel()),
                   if (d.fps != null && d.fps!.isNotEmpty) _line('${d.fps} fps'),
                   if (d.speed != null && d.speed!.isNotEmpty) _line(d.speed!),
-                  _line(delayText, color: _delayColor(fpsIsZero ? '0' : d.delay)),
-                  if (bitrateText != null) _line('Max $bitrateText'),
+                  _line(delayText, color: _delayColor(d.delay)),
+                  _line('Tgt $bitrateText'),
                   if (d.chroma != null && d.chroma!.isNotEmpty) _line(d.chroma!),
                   if (widget.networkLabel.isNotEmpty) _line(widget.networkLabel),
                 ],
@@ -309,7 +305,10 @@ class _IosQuickBarState extends State<IosQuickBar>
     Color color = Colors.white,
   }) {
     return InkWell(
-      onTap: onTap,
+      onTap: () {
+        HapticFeedback.lightImpact();
+        onTap();
+      },
       borderRadius: BorderRadius.circular(10),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
@@ -479,6 +478,10 @@ class IosPortraitBottomBar extends StatelessWidget {
   final VoidCallback onSwitchWindows;
   final VoidCallback onDisconnect;
 
+  static const List<Shadow> _shadow = [
+    Shadow(color: Color(0x99000000), blurRadius: 1.5),
+  ];
+
   const IosPortraitBottomBar({
     Key? key,
     required this.showKeyboardButton,
@@ -498,14 +501,17 @@ class IosPortraitBottomBar extends StatelessWidget {
   }) {
     return Expanded(
       child: InkWell(
-        onTap: onTap,
+        onTap: () {
+          HapticFeedback.lightImpact();
+          onTap();
+        },
         borderRadius: BorderRadius.circular(10),
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 2),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, color: color, size: 22),
+              Icon(icon, color: color, size: 22, shadows: _shadow),
               const SizedBox(height: 3),
               FittedBox(
                 fit: BoxFit.scaleDown,
@@ -516,6 +522,7 @@ class IosPortraitBottomBar extends StatelessWidget {
                     color: color,
                     fontSize: 11,
                     fontWeight: FontWeight.w500,
+                    shadows: _shadow,
                   ),
                 ),
               ),
@@ -529,14 +536,14 @@ class IosPortraitBottomBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: const Color(0xD9111115),
+      color: const Color(0x33111115),
       borderRadius: BorderRadius.circular(16),
-      elevation: 6,
+      elevation: 0,
       child: Container(
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(16),
           border: Border.all(
-            color: Colors.white.withOpacity(0.14),
+            color: const Color(0x26FFFFFF),
             width: 0.5,
           ),
         ),
@@ -573,14 +580,18 @@ class IosPortraitBottomBar extends StatelessWidget {
               color: Colors.white.withOpacity(0.16),
             ),
             InkWell(
-              onTap: onDisconnect,
+              onTap: () {
+                HapticFeedback.lightImpact();
+                onDisconnect();
+              },
               borderRadius: BorderRadius.circular(10),
               child: const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                padding: EdgeInsets.all(11),
                 child: Icon(
                   Icons.power_settings_new,
                   color: Colors.redAccent,
                   size: 22,
+                  shadows: _shadow,
                 ),
               ),
             ),
