@@ -931,7 +931,6 @@ class _RawTouchGestureDetectorRegionState
   onOneFingerPanCancel() {
     _touchModePanStarted = false;
     if (isIOS) {
-      _cancelIosClickChain();
       _resetIosMultiFingerGestureIfIdle();
     }
   }

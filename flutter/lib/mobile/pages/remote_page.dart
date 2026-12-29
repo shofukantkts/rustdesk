@@ -2578,6 +2578,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Widget getBodyForMobile() {
     final keyboardIsVisible = keyboardVisibilityController.isVisible;
     final isPortrait = MediaQuery.orientationOf(context) == Orientation.portrait;
+    final rightSafePadding = MediaQuery.paddingOf(context).right;
+    final rightViewPadding = MediaQuery.viewPaddingOf(context).right;
+    final iosQuickBarRightInset =
+        rightSafePadding > rightViewPadding ? rightSafePadding : rightViewPadding;
     final showLandscapeQuickBar = _useIosUuOverlay &&
         gFFI.ffiModel.pi.displays.isNotEmpty &&
         !_showKeyboardPanel &&
@@ -2719,7 +2723,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           if (showLandscapeQuickBar)
             Positioned(
               key: const ValueKey('ios_quick_bar'),
-              right: 0,
+              right: iosQuickBarRightInset,
               top: 0,
               bottom: 0,
               child: Center(
@@ -2740,14 +2744,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     openKeyboard();
                   },
                   onShowDesktop: () {
-                    _collapseIosQuickBar();
+                    _startIosQuickBarAutoCollapse();
                     sendIosShowDesktop(
                       inputModel,
                       isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
                     );
                   },
                   onSwitchWindows: () {
-                    _collapseIosQuickBar();
+                    _startIosQuickBarAutoCollapse();
                     sendIosOverview(
                       inputModel,
                       isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
