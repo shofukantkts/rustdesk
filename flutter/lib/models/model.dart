@@ -130,6 +130,8 @@ class FfiModel with ChangeNotifier {
   Timer? _iosReconnectLoadingTimer;
   bool _iosReconnectPending = false;
   bool _iosBackgroundInterruptedConnection = false;
+  bool _iosSuppressReconnectDialog = false;
+  DateTime? _iosLastResumedAt;
   bool _iosConnectHapticSent = false;
   bool _viewOnly = false;
   bool _showMyCursor = false;
@@ -1014,19 +1016,44 @@ class FfiModel with ChangeNotifier {
   void setIosAppBackgrounded(bool backgrounded) {
     if (!isIOS) return;
     _iosAppBackgrounded = backgrounded;
+    if (backgrounded) {
+      _iosReconnectLoadingTimer?.cancel();
+      _iosReconnectLoadingTimer = null;
+      parent.target?.canvasModel.saveIosReconnectViewState();
+    }
+  }
+
+  bool _isIosBackgroundReconnectContext() {
+    if (!isIOS || _pi.isSet.isFalse) return false;
+    if (_iosAppBackgrounded ||
+        _iosBackgroundInterruptedConnection ||
+        _iosSuppressReconnectDialog) {
+      return true;
+    }
+    final resumedAt = _iosLastResumedAt;
+    if (resumedAt != null &&
+        DateTime.now().difference(resumedAt) < const Duration(seconds: 5)) {
+      return true;
+    }
+    return false;
   }
 
   void onIosAppResumed() {
     if (!isIOS) return;
     _iosAppBackgrounded = false;
+    _iosLastResumedAt = DateTime.now();
     if (!_iosBackgroundInterruptedConnection || parent.target?.closed == true) {
       return;
     }
     _iosBackgroundInterruptedConnection = false;
+    _iosSuppressReconnectDialog = true;
+    _iosReconnectLoadingTimer?.cancel();
+    _iosReconnectLoadingTimer = null;
     _iosConnectHapticSent = false;
     _timer?.cancel();
     _timer = null;
     _reconnects = 1;
+    parent.target?.dialogManager.dismissAll();
     reconnect(parent.target!.dialogManager, sessionId, false);
   }
 
@@ -1100,21 +1127,35 @@ class FfiModel with ChangeNotifier {
           onCancel: closeConnection);
       return;
     }
+    if (_isIosBackgroundReconnectContext()) {
+      _iosSuppressReconnectDialog = true;
+      _iosReconnectPending = true;
+      _iosReconnectLoadingTimer?.cancel();
+      _iosReconnectLoadingTimer = null;
+      return;
+    }
     if (_iosReconnectPending) return;
     _iosReconnectPending = true;
     _iosReconnectLoadingTimer?.cancel();
     _iosReconnectLoadingTimer = Timer(const Duration(milliseconds: 2200), () {
-      if (!_iosReconnectPending || parent.target?.closed == true) return;
+      if (!_iosReconnectPending ||
+          parent.target?.closed == true ||
+          _isIosBackgroundReconnectContext()) {
+        return;
+      }
       dialogManager.dismissAll();
       dialogManager.showLoading(translate('Connecting...'),
           onCancel: closeConnection);
     });
   }
 
-  void cancelIosReconnectLoading() {
+  void cancelIosReconnectLoading({bool clearSuppress = false}) {
     _iosReconnectPending = false;
     _iosReconnectLoadingTimer?.cancel();
     _iosReconnectLoadingTimer = null;
+    if (clearSuppress) {
+      _iosSuppressReconnectDialog = false;
+    }
   }
 
   /// Show a message box with [type], [title] and [text].
@@ -1195,6 +1236,9 @@ class FfiModel with ChangeNotifier {
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     if (isIOS) {
+      if (_isIosBackgroundReconnectContext()) {
+        _iosSuppressReconnectDialog = true;
+      }
       parent.target?.canvasModel.saveIosReconnectViewState();
     }
     _iosConnectHapticSent = false;
@@ -1272,6 +1316,16 @@ class FfiModel with ChangeNotifier {
     }
 
     if (waitForFirstImage.isFalse) return;
+    if (_isIosBackgroundReconnectContext()) {
+      waitForImageTimer?.cancel();
+      waitForImageTimer = Timer(Duration(milliseconds: 1500), () {
+        if (waitForFirstImage.isTrue && !isRefreshing) {
+          bind.sessionInputOsPassword(sessionId: sessionId, value: '');
+        }
+      });
+      bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
+      return;
+    }
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
           title: null,
@@ -4223,7 +4277,7 @@ class FFI {
       ffiModel.waitForFirstImage.value = false;
       ffiModel.cancelPendingRestoreTimer();
       ffiModel.resetRestartReconnectState();
-      ffiModel.cancelIosReconnectLoading();
+      ffiModel.cancelIosReconnectLoading(clearSuppress: true);
       dialogManager.dismissAll();
       try {
         final restored =
