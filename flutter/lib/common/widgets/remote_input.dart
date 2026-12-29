@@ -113,6 +113,8 @@ class _RawTouchGestureDetectorRegionState
   Offset? _iosPointerDownPos;
   DateTime? _iosLastTapUpAt;
   Offset _iosLastTapUpPos = Offset.zero;
+  DateTime? _iosLastSentClickAt;
+  Offset? _iosLastSentClickPos;
   Future<void> _iosClickChain = Future.value();
   bool _iosHandleSinglePointerTap() =>
       isIOS && !widget.isCamera && !ffiModel.isPeerMobile;
@@ -137,22 +139,40 @@ class _RawTouchGestureDetectorRegionState
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
-  void _enqueueIosClicks(Offset localPos, int count) {
+  void _enqueueIosClicks(Offset localPos, int count,
+      {bool waitForFreshWindow = false, bool forceMove = false}) {
     _iosClickChain = _iosClickChain.then((_) async {
+      if (waitForFreshWindow && _iosLastSentClickAt != null) {
+        final elapsed =
+            DateTime.now().difference(_iosLastSentClickAt!).inMilliseconds;
+        // Wait past desktop multi-click timeout (GNOME 400ms / Win 500ms) so
+        // the replayed burst starts cleanly at click 1 instead of merging.
+        final remaining = 460 - elapsed;
+        if (remaining > 0) {
+          await Future.delayed(Duration(milliseconds: remaining));
+        }
+      }
       if (handleTouch) {
         if (!ffi.cursorModel.isInRemoteRect(localPos)) return;
-        await ffi.cursorModel.move(localPos.dx, localPos.dy);
+        final needsMove = forceMove ||
+            _iosLastSentClickPos == null ||
+            (localPos - _iosLastSentClickPos!).distance > 25.0;
+        if (needsMove) {
+          await ffi.cursorModel.move(localPos.dx, localPos.dy);
+          _iosLastSentClickPos = localPos;
+        }
       } else if (ffi.cursorModel.shouldBlock(localPos.dx, localPos.dy)) {
         return;
       }
       for (var i = 0; i < count; i++) {
         await inputModel.tapDown(MouseButtons.left);
-        await Future.delayed(const Duration(milliseconds: 18));
+        await Future.delayed(const Duration(milliseconds: 16));
         await inputModel.tapUp(MouseButtons.left);
         if (i + 1 < count) {
-          await Future.delayed(const Duration(milliseconds: 35));
+          await Future.delayed(const Duration(milliseconds: 28));
         }
       }
+      _iosLastSentClickAt = DateTime.now();
     }).catchError((_) {});
   }
 
@@ -205,19 +225,27 @@ class _RawTouchGestureDetectorRegionState
     _iosLastTapUpAt = now;
     _iosLastTapUpPos = e.localPosition;
 
-    // Desktop double-click thresholds are typically 400ms (GNOME) to 500ms (Win/macOS).
-    // If the previous tap is still within threshold, send only 1 more click so the
-    // remote click counter increments strictly 1 -> 2 -> 3 without overshooting.
-    // If the gap exceeded 360ms, re-send the full count cleanly.
-    final withinDesktopThreshold = gapMs != null && gapMs <= 360;
+    // Keep fast taps (<= 240ms gap, well under GNOME's 400ms threshold + RTT)
+    // as immediate 1 -> 2 -> 3 clicks. For slower taps, wait past the old
+    // multi-click window and replay a tight burst so triple-click never splits
+    // into "double-click + single-click".
+    final fastEnough = gapMs != null && gapMs <= 240;
     if (_iosTapCount == 1) {
-      _enqueueIosClicks(e.localPosition, 1);
+      _enqueueIosClicks(e.localPosition, 1, forceMove: true);
     } else if (_iosTapCount == 2) {
-      _enqueueIosClicks(e.localPosition, withinDesktopThreshold ? 1 : 2);
+      if (fastEnough) {
+        _enqueueIosClicks(e.localPosition, 1);
+      } else {
+        _enqueueIosClicks(e.localPosition, 2, waitForFreshWindow: true);
+      }
     } else if (_iosTapCount >= 3) {
       _iosTapCount = 0;
       _iosLastTapUpAt = null;
-      _enqueueIosClicks(e.localPosition, withinDesktopThreshold ? 1 : 3);
+      if (fastEnough) {
+        _enqueueIosClicks(e.localPosition, 1);
+      } else {
+        _enqueueIosClicks(e.localPosition, 3, waitForFreshWindow: true);
+      }
       HapticFeedback.lightImpact();
     }
   }

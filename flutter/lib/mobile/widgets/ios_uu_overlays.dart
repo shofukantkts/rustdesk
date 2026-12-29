@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' show FontFeature;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -245,6 +246,7 @@ class _IosQuickBarState extends State<IosQuickBar>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   late final Animation<double> _curve;
+  Timer? _handleTapTimer;
 
   @override
   void initState() {
@@ -276,8 +278,28 @@ class _IosQuickBarState extends State<IosQuickBar>
 
   @override
   void dispose() {
+    _handleTapTimer?.cancel();
     _controller.dispose();
     super.dispose();
+  }
+
+  void _onHandleTap() {
+    if (_handleTapTimer != null && _handleTapTimer!.isActive) {
+      _handleTapTimer!.cancel();
+      _handleTapTimer = null;
+      if (widget.showKeyboardButton) {
+        HapticFeedback.lightImpact();
+        widget.onOpenKeyboard();
+      } else {
+        widget.onToggleCollapsed();
+      }
+      return;
+    }
+    _handleTapTimer = Timer(const Duration(milliseconds: 240), () {
+      _handleTapTimer = null;
+      if (!mounted) return;
+      widget.onToggleCollapsed();
+    });
   }
 
   Widget _buildItem({
@@ -322,7 +344,7 @@ class _IosQuickBarState extends State<IosQuickBar>
       color: Colors.black.withOpacity(0.58),
       borderRadius: const BorderRadius.horizontal(left: Radius.circular(10)),
       child: InkWell(
-        onTap: widget.onToggleCollapsed,
+        onTap: _onHandleTap,
         borderRadius: const BorderRadius.horizontal(left: Radius.circular(10)),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 16),
