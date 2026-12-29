@@ -201,6 +201,7 @@ class _IosStatusHudState extends State<IosStatusHud> {
                   if (d.speed != null && d.speed!.isNotEmpty) _line(d.speed!),
                   _line(delayText, color: _delayColor(d.delay)),
                   _line('Tgt $bitrateText'),
+                  _line('Loss ${d.loss == null || d.loss!.isEmpty ? '—' : d.loss}'),
                   if (d.chroma != null && d.chroma!.isNotEmpty) _line(d.chroma!),
                   if (widget.networkLabel.isNotEmpty) _line(widget.networkLabel),
                 ],

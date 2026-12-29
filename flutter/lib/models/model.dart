@@ -4066,6 +4066,7 @@ class QualityMonitorData {
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
+  String? loss;
 }
 
 class QualityMonitorModel with ChangeNotifier {
@@ -4139,6 +4140,13 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
         _data.chroma = evt['chroma'];
+      }
+      if (evt.containsKey('loss') && evt['loss'] != null) {
+        final v = evt['loss'].toString().trim();
+        if (v.isNotEmpty) _data.loss = v;
+      } else if (evt.containsKey('frame_loss') && evt['frame_loss'] != null) {
+        final v = evt['frame_loss'].toString().trim();
+        if (v.isNotEmpty) _data.loss = v;
       }
       notifyListeners();
     } catch (e) {

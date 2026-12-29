@@ -93,7 +93,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
           child: PeerTabPage(),
         )
       ],
-    ).marginOnly(top: 2, left: 10, right: 10);
+    ).marginOnly(top: 6, left: isIOS ? 16 : 10, right: isIOS ? 16 : 10);
   }
 
   /// Callback for the connect button.

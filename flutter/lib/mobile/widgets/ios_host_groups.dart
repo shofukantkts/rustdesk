@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 
 import '../../common.dart';
 import '../../models/platform_model.dart';
+import 'ios_wallpaper_cache.dart';
 
 const String _iosHostGroupsOptionKey = 'ios-host-groups-v1';
 const int _defaultDirectPort = 21118;
@@ -31,21 +32,29 @@ class HostChannel {
     required this.peerId,
     required this.label,
     required this.isDirectAddress,
+    this.lastRealDelayMs,
   });
 
   final String peerId;
   final String label;
   final bool isDirectAddress;
+  final int? lastRealDelayMs;
 
   factory HostChannel.fromJson(Map<String, dynamic> json) {
     final peerId = (json['peerId'] ?? '').toString().trim();
     final rawLabel = (json['label'] ?? '').toString().trim();
     final direct = json['isDirectAddress'];
+    final rawRealDelay = json['lastRealDelayMs'];
+    final realDelay = rawRealDelay is int
+        ? rawRealDelay
+        : int.tryParse((rawRealDelay ?? '').toString());
     return HostChannel(
       peerId: peerId,
       label: rawLabel.isEmpty ? inferHostChannelLabel(peerId) : rawLabel,
       isDirectAddress:
           direct is bool ? direct : _parseDirectHostAddress(peerId) != null,
+      lastRealDelayMs:
+          realDelay != null && realDelay > 0 ? realDelay : null,
     );
   }
 
@@ -53,12 +62,18 @@ class HostChannel {
         'peerId': peerId,
         'label': label,
         'isDirectAddress': isDirectAddress,
+        if (lastRealDelayMs != null) 'lastRealDelayMs': lastRealDelayMs,
       };
 
-  HostChannel copyWith({String? label}) => HostChannel(
+  HostChannel copyWith({
+    String? label,
+    int? lastRealDelayMs,
+  }) =>
+      HostChannel(
         peerId: peerId,
         label: label ?? this.label,
         isDirectAddress: isDirectAddress,
+        lastRealDelayMs: lastRealDelayMs ?? this.lastRealDelayMs,
       );
 }
 
@@ -648,6 +663,31 @@ class IosHostGroups extends ChangeNotifier {
     }
   }
 
+  final Map<String, DateTime> _lastRealDelayPersistAt = <String, DateTime>{};
+
+  Future<void> recordRealDelay(String peerId, int delayMs) async {
+    if (delayMs <= 0) return;
+    _ensureLoaded();
+    final group = groupForPeer(peerId);
+    if (group == null) return;
+    final idx = group.channels.indexWhere((c) => c.peerId == peerId);
+    if (idx < 0) return;
+    final current = group.channels[idx];
+    final prev = current.lastRealDelayMs;
+    final now = DateTime.now();
+    final lastPersist = _lastRealDelayPersistAt[peerId];
+    final significantChange = prev == null || (delayMs - prev).abs() >= 10;
+    final stale =
+        lastPersist == null || now.difference(lastPersist).inSeconds >= 30;
+    if (!significantChange && !stale) return;
+    _lastRealDelayPersistAt[peerId] = now;
+    final updatedChannels = [...group.channels];
+    updatedChannels[idx] = current.copyWith(lastRealDelayMs: delayMs);
+    _replaceGroup(group.copyWith(channels: updatedChannels));
+    notifyListeners();
+    await _persist();
+  }
+
   Future<HostChannelChoice?> resolvePeer(
     String peerId, {
     bool quick = false,
@@ -1123,84 +1163,209 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
   }
 
   Widget _buildCollapsedCard(HostGroup group) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final compact =
-            constraints.maxHeight.isFinite && constraints.maxHeight < 56;
-        final leadingSize = compact ? 28.0 : 34.0;
-        final titleSize = compact ? 13.0 : 14.0;
-        return Align(
-          alignment: Alignment.center,
-          child: SizedBox(
-            width: double.infinity,
-            child: Material(
-              color: const Color(0xFF17171D),
-              elevation: 0,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10),
-                side: const BorderSide(color: Colors.white12, width: 0.7),
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: _handleCardTap,
-                onLongPress: widget.onSelect,
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: 9,
-                    vertical: compact ? 4 : 7,
+    return ValueListenableBuilder<int>(
+      valueListenable: IosWallpaperCache.instance.revision,
+      builder: (context, _, __) {
+        final wallpaperFile = IosWallpaperCache.instance.fileForKeys([
+          group.id,
+          ...group.channels.map((c) => c.peerId),
+          widget.peerId,
+          widget.hostname,
+        ]);
+        final lastChannel = group.channels
+            .where((c) => c.peerId == group.lastSuccessfulPeerId)
+            .cast<HostChannel?>()
+            .firstWhere((_) => true, orElse: () => null);
+        final realDelay = lastChannel?.lastRealDelayMs;
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final compact =
+                constraints.maxHeight.isFinite && constraints.maxHeight < 64;
+            final cardHeight = compact ? 52.0 : 112.0;
+            final leadingSize = compact ? 28.0 : 32.0;
+            final titleSize = compact ? 13.5 : 16.0;
+            return Align(
+              alignment: Alignment.center,
+              child: SizedBox(
+                width: double.infinity,
+                height: cardHeight,
+                child: Material(
+                  color: const Color(0xFF17171D),
+                  elevation: 0,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(compact ? 10 : 14),
+                    side: const BorderSide(color: Colors.white12, width: 0.7),
                   ),
-                  child: Row(
-                    children: [
-                      _buildCollapsedLeading(size: leadingSize),
-                      SizedBox(width: compact ? 8 : 10),
-                      Expanded(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              group.displayName.trim().isEmpty
-                                  ? widget.peerId
-                                  : group.displayName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: titleSize,
-                                fontWeight: FontWeight.w600,
-                                height: 1.1,
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: _handleCardTap,
+                    onLongPress: widget.onSelect,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (wallpaperFile != null)
+                          Image.file(
+                            wallpaperFile,
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                          )
+                        else
+                          DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [
+                                  str2color(group.id, 0x55),
+                                  const Color(0xFF141720),
+                                ],
                               ),
                             ),
-                            SizedBox(height: compact ? 1 : 3),
-                            _buildChannelPills(group, compact: compact),
-                          ],
-                        ),
-                      ),
-                      SizedBox(width: compact ? 6 : 8),
-                      _buildCountBadge(group, compact: compact),
-                      SizedBox(width: compact ? 2 : 4),
-                      Tooltip(
-                        message: '主机渠道',
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(14),
-                          onTap: _handleMenuTap,
-                          child: SizedBox(
-                            width: compact ? 26 : 30,
-                            height: compact ? 26 : 30,
-                            child: Icon(
-                              Icons.more_vert,
-                              size: compact ? 17 : 19,
-                              color: Colors.white70,
+                          ),
+                        DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [
+                                Colors.black
+                                    .withOpacity(wallpaperFile != null ? 0.18 : 0.08),
+                                Colors.black
+                                    .withOpacity(wallpaperFile != null ? 0.78 : 0.45),
+                              ],
                             ),
                           ),
                         ),
-                      ),
-                    ],
+                        Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: compact ? 6 : 10,
+                          ),
+                          child: compact
+                              ? Row(
+                                  children: [
+                                    _buildCollapsedLeading(size: leadingSize),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        group.displayName.trim().isEmpty
+                                            ? widget.peerId
+                                            : group.displayName,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: titleSize,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                    _buildCountBadge(group, compact: true),
+                                    const SizedBox(width: 2),
+                                    InkWell(
+                                      borderRadius: BorderRadius.circular(14),
+                                      onTap: _handleMenuTap,
+                                      child: const SizedBox(
+                                        width: 26,
+                                        height: 26,
+                                        child: Icon(
+                                          Icons.more_vert,
+                                          size: 17,
+                                          color: Colors.white70,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                )
+                              : Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        _buildCollapsedLeading(
+                                            size: leadingSize),
+                                        const SizedBox(width: 9),
+                                        Expanded(
+                                          child: Text(
+                                            group.displayName.trim().isEmpty
+                                                ? widget.peerId
+                                                : group.displayName,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: Colors.white,
+                                              fontSize: titleSize,
+                                              fontWeight: FontWeight.w700,
+                                              shadows: const [
+                                                Shadow(
+                                                  color: Color(0xAA000000),
+                                                  blurRadius: 4,
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                        _buildCountBadge(group, compact: false),
+                                        const SizedBox(width: 4),
+                                        Tooltip(
+                                          message: '主机渠道',
+                                          child: InkWell(
+                                            borderRadius:
+                                                BorderRadius.circular(14),
+                                            onTap: _handleMenuTap,
+                                            child: const SizedBox(
+                                              width: 30,
+                                              height: 30,
+                                              child: Icon(
+                                                Icons.more_vert,
+                                                size: 19,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: _buildChannelPills(group,
+                                              compact: false),
+                                        ),
+                                        if (realDelay != null) ...[
+                                          const SizedBox(width: 8),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 6, vertical: 2),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0x80000000),
+                                              borderRadius:
+                                                  BorderRadius.circular(6),
+                                            ),
+                                            child: Text(
+                                              '实测 ${realDelay}ms',
+                                              style: const TextStyle(
+                                                color: Color(0xFF86EFAC),
+                                                fontSize: 10.5,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
     );
@@ -1425,20 +1590,23 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
   }
 
   String _probeLabel(HostChannel channel) {
-    if (!channel.isDirectAddress) return '回退';
+    final realPart = channel.lastRealDelayMs != null
+        ? ' · 实测 ${channel.lastRealDelayMs}ms'
+        : '';
+    if (!channel.isDirectAddress) return '回退$realPart';
     if (_probingChannels.contains(channel.peerId) ||
         (_probing && !_probes.containsKey(channel.peerId))) {
-      return '测速中…';
+      return '测速中…$realPart';
     }
     final probe = _probes[channel.peerId];
-    if (probe == null) return '未测速';
+    if (probe == null) return '未测速$realPart';
     switch (probe.state) {
       case HostProbeState.reachable:
-        return '${probe.rttMs}ms';
+        return '探活 ${probe.rttMs}ms$realPart';
       case HostProbeState.unreachable:
-        return '不可达';
+        return '不可达$realPart';
       case HostProbeState.fallback:
-        return '回退';
+        return '回退$realPart';
     }
   }
 

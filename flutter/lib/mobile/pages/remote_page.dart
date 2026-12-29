@@ -12,9 +12,11 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
+import 'package:flutter_hbb/mobile/widgets/ios_data_usage.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_files_transfer_sheet.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_host_groups.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_uu_overlays.dart';
+import 'package:flutter_hbb/mobile/widgets/ios_wallpaper_cache.dart';
 import 'package:flutter_hbb/mobile/widgets/remote_keyboard_panel.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_keyboard_visibility/flutter_keyboard_visibility.dart';
@@ -157,6 +159,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _iosPipSupported = false;
   bool _iosPipActive = false;
   Timer? _iosPipFrameTimer;
+  Timer? _iosTelemetryTimer;
   bool _iosPipFrameBusy = false;
   ui.Image? _iosPipLastImage;
   bool _iosSensitivityPerConnection = false;
@@ -239,6 +242,35 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _initIosNetworkMonitor();
       _iosPipChannel.setMethodCallHandler(_handleIosPipCall);
       unawaited(_initIosPip());
+      IosDataUsageStore.instance.startSession();
+      _iosTelemetryTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted || _iosDisposed || gFFI.closed) return;
+        final qmData = gFFI.qualityMonitorModel.data;
+        IosDataUsageStore.instance.recordOneSecondSample(
+          peerId: widget.id,
+          speedStr: qmData.speed,
+          isCellular: _iosOnCellular,
+        );
+        final delayStr = qmData.delay;
+        final delayMs = delayStr == null ? null : int.tryParse(delayStr.trim());
+        if (delayMs != null && delayMs > 0) {
+          unawaited(IosHostGroups.instance.recordRealDelay(widget.id, delayMs));
+        }
+        final frame = gFFI.imageModel.image;
+        if (frame != null) {
+          final group = IosHostGroups.instance.groupForPeer(widget.id);
+          final keys = <String>[
+            if (group != null) group.id,
+            if (group != null) ...group.channels.map((c) => c.peerId),
+            widget.id,
+            gFFI.ffiModel.pi.hostname,
+          ];
+          unawaited(IosWallpaperCache.instance.captureFromImage(
+            keys: keys,
+            image: frame,
+          ));
+        }
+      });
     }
   }
 
@@ -870,6 +902,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (isIOS) {
       _iosPipFrameTimer?.cancel();
       _iosPipFrameTimer = null;
+      _iosTelemetryTimer?.cancel();
+      _iosTelemetryTimer = null;
+      unawaited(IosDataUsageStore.instance.flush());
       _iosPipActive = false;
       gFFI.ffiModel.isIosPipActive = false;
       unawaited(_sendIosPipStop());
@@ -2118,6 +2153,48 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                 const Icon(Icons.chevron_right,
                                     color: Colors.white38, size: 20),
                               ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Material(
+                        color: const Color(0xFF23232A),
+                        borderRadius: BorderRadius.circular(12),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () {
+                            HapticFeedback.lightImpact();
+                            Navigator.pop(sheetContext);
+                            Navigator.push(context, MaterialPageRoute(
+                              builder: (_) => const IosDataUsageHistoryPage(),
+                            ));
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 11),
+                            child: ValueListenableBuilder<int>(
+                              valueListenable:
+                                  IosDataUsageStore.instance.revision,
+                              builder: (_, __, ___) {
+                                final store = IosDataUsageStore.instance;
+                                return Row(
+                                  children: [
+                                    const Icon(Icons.data_usage_rounded,
+                                        color: Colors.orangeAccent, size: 20),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Text(
+                                        '本次蜂窝 ${IosDataUsageStore.formatBytes(store.sessionCellularBytes)} · 今日 ${IosDataUsageStore.formatBytes(store.todayCellularBytes)}',
+                                        style: const TextStyle(
+                                            color: Colors.white, fontSize: 13),
+                                      ),
+                                    ),
+                                    const Icon(Icons.chevron_right,
+                                        color: Colors.white38, size: 20),
+                                  ],
+                                );
+                              },
                             ),
                           ),
                         ),
