@@ -237,6 +237,20 @@ class _PeersViewState extends State<_PeersView>
           if (snapshot.hasData) {
             var peers = snapshot.data!;
             if (peers.length > 1000) peers = peers.sublist(0, 1000);
+            if (isIOS) {
+              return ValueListenableBuilder<int>(
+                valueListenable: IosHostGroups.instance.revision,
+                builder: (context, revision, child) {
+                  final visiblePeers = _collapseIosHostGroupPeers(peers);
+                  gFFI.peerTabModel.setCurrentTabCachedPeers(visiblePeers);
+                  return _buildIosPeersList(
+                    context,
+                    visiblePeers,
+                    updateEvent,
+                  );
+                },
+              );
+            }
             gFFI.peerTabModel.setCurrentTabCachedPeers(peers);
             buildOnePeer(Peer peer, bool isPortrait) {
               final peerCard = widget.peerCardBuilder(peer);
@@ -332,6 +346,106 @@ class _PeersViewState extends State<_PeersView>
     }, obslist);
 
     return body;
+  }
+
+  List<Peer> _collapseIosHostGroupPeers(List<Peer> peers) {
+    final store = IosHostGroups.instance;
+    final peersById = <String, Peer>{
+      for (final peer in peers) peer.id: peer,
+    };
+    final seenGroups = <String>{};
+    final visible = <Peer>[];
+    for (final peer in peers) {
+      final group = store.groupForPeer(peer.id);
+      if (group == null || group.channels.length < 2) {
+        visible.add(peer);
+        continue;
+      }
+      if (!seenGroups.add(group.id)) continue;
+      final last = group.lastSuccessfulPeerId;
+      visible.add(
+        last != null && peersById.containsKey(last)
+            ? peersById[last] ?? peer
+            : peer,
+      );
+    }
+    return visible;
+  }
+
+  Widget _buildIosPeersList(
+    BuildContext context,
+    List<Peer> peers,
+    String updateEvent,
+  ) {
+    buildOnePeer(Peer peer, bool isPortrait) {
+      final peerCard = widget.peerCardBuilder(peer);
+      final visibilityChild = VisibilityDetector(
+        key: ValueKey(_cardId(peer.id)),
+        onVisibilityChanged: onVisibilityChanged,
+        child: IosHostGroupedPeerCard(
+          peerId: peer.id,
+          hostname: peer.hostname,
+          platform: peer.platform,
+          isMultiSelectionMode: () => gFFI.peerTabModel.multiSelectionMode,
+          onSelect: () => gFFI.peerTabModel.select(peer),
+          onConnect: (selectedPeerId) async {
+            final selectedPeer = selectedPeerId == peer.id
+                ? peer
+                : Peer.fromJson({
+                    ...peer.toJson(),
+                    'id': selectedPeerId,
+                  });
+            connectInPeerTab(
+              context,
+              selectedPeer,
+              widget.peerTabIndex,
+            );
+          },
+          child: peerCard,
+        ),
+      );
+      return !isPortrait
+          ? Obx(() => peerCardUiType.value == PeerUiType.list
+              ? Container(height: 45, child: visibilityChild)
+              : peerCardUiType.value == PeerUiType.grid
+                  ? SizedBox(width: 220, height: 140, child: visibilityChild)
+                  : SizedBox(width: 220, height: 42, child: visibilityChild))
+          : Container(child: visibilityChild);
+    }
+
+    final Widget child = Obx(() => stateGlobal.isPortrait.isTrue
+        ? ListView.builder(
+            itemCount: peers.length,
+            itemBuilder: (BuildContext context, int index) {
+              return buildOnePeer(peers[index], true).marginOnly(
+                  top: index == 0 ? 0 : space / 2, bottom: space / 2);
+            },
+          )
+        : peerCardUiType.value == PeerUiType.list
+            ? ListView.builder(
+                controller: _scrollController,
+                itemCount: peers.length,
+                itemBuilder: (BuildContext context, int index) {
+                  return buildOnePeer(peers[index], false).marginOnly(
+                      right: space,
+                      top: index == 0 ? 0 : space / 2,
+                      bottom: space / 2);
+                },
+              )
+            : DynamicGridView.builder(
+                gridDelegate: SliverGridDelegateWithWrapping(
+                    mainAxisSpacing: space / 2, crossAxisSpacing: space),
+                itemCount: peers.length,
+                itemBuilder: (BuildContext context, int index) {
+                  return buildOnePeer(peers[index], false);
+                }));
+
+    if (updateEvent == UpdateEvent.load) {
+      _curPeers.clear();
+      _curPeers.addAll(peers.map((e) => e.id));
+      _queryOnlines(true);
+    }
+    return child;
   }
 
   var _queryInterval = const Duration(seconds: 20);

@@ -142,7 +142,8 @@ class HostChannelChoice {
   final int? rttMs;
 
   String get toastText {
-    final suffix = rttMs == null ? '回退' : '${rttMs}ms';
+    final suffix =
+        fallback ? '回退' : (rttMs == null ? '直连' : '${rttMs}ms');
     return '${channel.label} · $suffix';
   }
 }
@@ -255,8 +256,15 @@ class IosHostGroups extends ChangeNotifier {
 
   final List<HostGroup> _groups = [];
   final Map<String, String> _hostnames = {};
+  final ValueNotifier<int> revision = ValueNotifier<int>(0);
   bool _loaded = false;
   Future<void> _writeQueue = Future<void>.value();
+
+  @override
+  void notifyListeners() {
+    revision.value++;
+    super.notifyListeners();
+  }
 
   void _ensureLoaded() {
     if (_loaded) return;
@@ -388,6 +396,29 @@ class IosHostGroups extends ChangeNotifier {
     return candidate;
   }
 
+  HostGroup? _findGroupByHostname(
+    String normalized, {
+    String? excludingGroupId,
+  }) {
+    if (normalized.isEmpty) return null;
+    HostGroup? best;
+    for (final group in _groups) {
+      if (group.id == excludingGroupId) continue;
+      final displayName = normalizeHostname(group.displayName);
+      final matches = group.id == 'host:$normalized' ||
+          displayName == normalized ||
+          displayName.endsWith('@$normalized') ||
+          group.channels.any(
+            (channel) => _hostnames[channel.peerId] == normalized,
+          );
+      if (!matches) continue;
+      if (best == null || group.channels.length > best.channels.length) {
+        best = group;
+      }
+    }
+    return best;
+  }
+
   HostChannel _newChannel(String peerId, {String label = ''}) {
     final cleanPeerId = peerId.trim();
     final cleanLabel = label.trim();
@@ -402,22 +433,46 @@ class IosHostGroups extends ChangeNotifier {
   Future<HostGroup> ensureGroupForPeer(
     String peerId, {
     String hostname = '',
+    bool mergeByHostname = false,
   }) async {
     _ensureLoaded();
-    final existing = groupForPeer(peerId);
-    if (existing != null) return existing;
-
     final normalized = normalizeHostname(hostname);
-    final matchingId = normalized.isEmpty ? '' : 'host:$normalized';
-    final matching = matchingId.isEmpty ? null : groupById(matchingId);
+    final existing = groupForPeer(peerId);
     final channel = _newChannel(peerId);
-    if (matching != null) {
-      _replaceGroup(
-        matching.copyWith(channels: [...matching.channels, channel]),
-      );
+    if (existing != null && !mergeByHostname) return existing;
+    final matching = mergeByHostname
+        ? _findGroupByHostname(
+            normalized,
+            excludingGroupId: existing?.id,
+          )
+        : (normalized.isEmpty ? null : groupById('host:$normalized'));
+    if (existing != null) {
+      if (matching == null || existing.channels.length > 1) {
+        return existing;
+      }
+      _removePeerFromOtherGroups(peerId, matching.id);
+      final target = groupById(matching.id) ?? matching;
+      final channels = [...target.channels];
+      if (!channels.any((item) => item.peerId == peerId)) {
+        channels.add(channel);
+      }
+      final updated = target.copyWith(channels: channels);
+      _replaceGroup(updated);
       notifyListeners();
       await _persist();
-      return matching.copyWith(channels: [...matching.channels, channel]);
+      return updated;
+    }
+
+    if (matching != null) {
+      final channels = [...matching.channels];
+      if (!channels.any((item) => item.peerId == peerId)) {
+        channels.add(channel);
+      }
+      final updated = matching.copyWith(channels: channels);
+      _replaceGroup(updated);
+      notifyListeners();
+      await _persist();
+      return updated;
     }
 
     final group = HostGroup(
@@ -694,6 +749,9 @@ class IosHostGroups extends ChangeNotifier {
     );
   }
 
+  Future<HostChannelProbe> probeChannel(HostChannel channel) =>
+      _probeChannel(channel, _defaultProbeTimeout);
+
   Future<HostChannelProbe> _probeChannel(
     HostChannel channel,
     Duration timeout,
@@ -745,6 +803,7 @@ class IosHostGroupedPeerCard extends StatefulWidget {
     required this.child,
     required this.peerId,
     required this.hostname,
+    this.platform = '',
     required this.isMultiSelectionMode,
     required this.onSelect,
     required this.onConnect,
@@ -753,6 +812,7 @@ class IosHostGroupedPeerCard extends StatefulWidget {
   final Widget child;
   final String peerId;
   final String hostname;
+  final String platform;
   final bool Function() isMultiSelectionMode;
   final VoidCallback onSelect;
   final Future<void> Function(String peerId) onConnect;
@@ -799,11 +859,20 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
     }
   }
 
+  void _handleMenuTap() {
+    if (widget.isMultiSelectionMode()) {
+      widget.onSelect();
+    } else {
+      unawaited(_openManageSheet());
+    }
+  }
+
   Future<void> _openManageSheet() async {
     final store = IosHostGroups.instance;
     final group = await store.ensureGroupForPeer(
       widget.peerId,
       hostname: widget.hostname,
+      mergeByHostname: true,
     );
     if (!mounted) return;
     final choice = await showModalBottomSheet<HostChannelChoice>(
@@ -897,30 +966,243 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
     );
   }
 
+  Widget _buildCollapsedLeading({required double size}) {
+    final platform = widget.platform.trim();
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: str2color('${widget.peerId}$platform', 0x7f),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      alignment: Alignment.center,
+      child: platform.isNotEmpty
+          ? getPlatformImage(platform, size: size * 0.68)
+          : Icon(
+              Icons.computer_outlined,
+              size: size * 0.6,
+              color: Colors.white70,
+            ),
+    );
+  }
+
+  Widget _buildChannelPill(
+    HostChannel channel, {
+    required bool isLastSuccessful,
+    required bool compact,
+  }) {
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 4 : 5,
+        vertical: compact ? 1 : 2,
+      ),
+      decoration: BoxDecoration(
+        color: isLastSuccessful
+            ? const Color(0x332563EB)
+            : const Color(0x14FFFFFF),
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(
+          color: isLastSuccessful
+              ? const Color(0x8060A5FA)
+              : Colors.white12,
+          width: 0.5,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (isLastSuccessful) ...[
+            Container(
+              width: compact ? 3.5 : 4.5,
+              height: compact ? 3.5 : 4.5,
+              decoration: const BoxDecoration(
+                color: Color(0xFF60A5FA),
+                shape: BoxShape.circle,
+              ),
+            ),
+            SizedBox(width: compact ? 3 : 4),
+          ],
+          Text(
+            channel.label,
+            style: TextStyle(
+              color: isLastSuccessful
+                  ? const Color(0xFFBFDBFE)
+                  : Colors.white60,
+              fontSize: compact ? 9.5 : 10.5,
+              fontWeight:
+                  isLastSuccessful ? FontWeight.w600 : FontWeight.w500,
+              height: 1.0,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChannelPills(HostGroup group, {required bool compact}) {
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      physics: const NeverScrollableScrollPhysics(),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var index = 0; index < group.channels.length; index++) ...[
+            if (index > 0)
+              Padding(
+                padding: EdgeInsets.symmetric(horizontal: compact ? 3 : 4),
+                child: Text(
+                  '·',
+                  style: TextStyle(
+                    color: Colors.white38,
+                    fontSize: compact ? 10 : 11,
+                    height: 1.0,
+                  ),
+                ),
+              ),
+            _buildChannelPill(
+              group.channels[index],
+              isLastSuccessful: group.lastSuccessfulPeerId ==
+                  group.channels[index].peerId,
+              compact: compact,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCountBadge(HostGroup group, {required bool compact}) {
+    return Tooltip(
+      message: '查看渠道',
+      child: InkWell(
+        borderRadius: BorderRadius.circular(11),
+        onTap: _handleMenuTap,
+        child: Container(
+          constraints: BoxConstraints(minWidth: compact ? 20 : 22),
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 5 : 6,
+            vertical: compact ? 2 : 3,
+          ),
+          decoration: BoxDecoration(
+            color: const Color(0xFF2563EB),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            '${group.channels.length}',
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: compact ? 10.5 : 11.5,
+              fontWeight: FontWeight.w700,
+              height: 1.0,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCollapsedCard(HostGroup group) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact =
+            constraints.maxHeight.isFinite && constraints.maxHeight < 56;
+        final leadingSize = compact ? 28.0 : 34.0;
+        final titleSize = compact ? 13.0 : 14.0;
+        return Align(
+          alignment: Alignment.center,
+          child: SizedBox(
+            width: double.infinity,
+            child: Material(
+              color: const Color(0xFF17171D),
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+                side: const BorderSide(color: Colors.white12, width: 0.7),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: _handleCardTap,
+                onLongPress: widget.onSelect,
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: compact ? 4 : 7,
+                  ),
+                  child: Row(
+                    children: [
+                      _buildCollapsedLeading(size: leadingSize),
+                      SizedBox(width: compact ? 8 : 10),
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              group.displayName.trim().isEmpty
+                                  ? widget.peerId
+                                  : group.displayName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: titleSize,
+                                fontWeight: FontWeight.w600,
+                                height: 1.1,
+                              ),
+                            ),
+                            SizedBox(height: compact ? 1 : 3),
+                            _buildChannelPills(group, compact: compact),
+                          ],
+                        ),
+                      ),
+                      SizedBox(width: compact ? 6 : 8),
+                      _buildCountBadge(group, compact: compact),
+                      SizedBox(width: compact ? 2 : 4),
+                      Tooltip(
+                        message: '主机渠道',
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: _handleMenuTap,
+                          child: SizedBox(
+                            width: compact ? 26 : 30,
+                            height: compact ? 26 : 30,
+                            child: Icon(
+                              Icons.more_vert,
+                              size: compact ? 17 : 19,
+                              color: Colors.white70,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: IosHostGroups.instance,
       builder: (context, _) {
         final group = IosHostGroups.instance.groupForPeer(widget.peerId);
-        final grouped = group != null && group.channels.length > 1;
+        if (group != null && group.channels.length > 1) {
+          return _buildCollapsedCard(group);
+        }
         return Stack(
           fit: StackFit.passthrough,
           children: [
             widget.child,
-            if (grouped)
-              Positioned.fill(
-                right: 50,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: _handleCardTap,
-                  onLongPress: widget.onSelect,
-                ),
-              ),
             Positioned(
               right: 50,
               top: 3,
-              child: _buildGroupMenu(group, grouped),
+              child: _buildGroupMenu(group, false),
             ),
           ],
         );
@@ -949,6 +1231,7 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
   final _peerController = TextEditingController();
   final _labelController = TextEditingController();
   final Map<String, HostChannelProbe> _probes = {};
+  final Set<String> _probingChannels = {};
   HostGroup? _group;
   bool _probing = false;
 
@@ -984,6 +1267,29 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
         );
       _probing = false;
     });
+  }
+
+  Future<void> _probeChannel(HostChannel channel) async {
+    if (_probingChannels.contains(channel.peerId)) return;
+    setState(() => _probingChannels.add(channel.peerId));
+    final result = await IosHostGroups.instance.probeChannel(channel);
+    if (!mounted) return;
+    setState(() {
+      _probes[channel.peerId] = result;
+      _probingChannels.remove(channel.peerId);
+    });
+  }
+
+  void _connectChannel(HostChannel channel) {
+    final probe = _probes[channel.peerId];
+    Navigator.pop(
+      context,
+      HostChannelChoice(
+        channel: channel,
+        fallback: !channel.isDirectAddress,
+        rttMs: probe?.state == HostProbeState.reachable ? probe?.rttMs : null,
+      ),
+    );
   }
 
   Future<void> _addChannel([String? suggestedPeerId]) async {
@@ -1100,7 +1406,10 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
 
   String _probeLabel(HostChannel channel) {
     if (!channel.isDirectAddress) return '回退';
-    if (_probing && !_probes.containsKey(channel.peerId)) return '测速中…';
+    if (_probingChannels.contains(channel.peerId) ||
+        (_probing && !_probes.containsKey(channel.peerId))) {
+      return '测速中…';
+    }
     final probe = _probes[channel.peerId];
     if (probe == null) return '未测速';
     switch (probe.state) {
@@ -1126,79 +1435,103 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
   }
 
   Widget _buildChannelRow(HostChannel channel) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
-      decoration: BoxDecoration(
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Material(
         color: const Color(0xFF26262E),
         borderRadius: BorderRadius.circular(12),
-      ),
-      child: Row(
-        children: [
-          Container(
-            constraints: const BoxConstraints(minWidth: 48),
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            decoration: BoxDecoration(
-              color: const Color(0xFF60A5FA).withOpacity(0.15),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Text(
-              channel.label,
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                color: Color(0xFF93C5FD),
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => _connectChannel(channel),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
+            child: Row(
               children: [
-                Text(
-                  channel.peerId,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w500,
+                Container(
+                  constraints: const BoxConstraints(minWidth: 48),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF60A5FA).withOpacity(0.15),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    channel.label,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Color(0xFF93C5FD),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  _probeLabel(channel),
-                  style: TextStyle(
-                    color: _probeColor(channel),
-                    fontSize: 11,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        channel.peerId,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _probeLabel(channel),
+                        style: TextStyle(
+                          color: _probeColor(channel),
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
                   ),
+                ),
+                Tooltip(
+                  message: '重新测速',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(16),
+                    onTap: () => unawaited(_probeChannel(channel)),
+                    child: Padding(
+                      padding: const EdgeInsets.all(6),
+                      child: Icon(
+                        Icons.speed,
+                        size: 18,
+                        color: _probingChannels.contains(channel.peerId)
+                            ? Colors.white30
+                            : Colors.white60,
+                      ),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '编辑标签',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(
+                    Icons.edit_outlined,
+                    size: 18,
+                    color: Colors.white60,
+                  ),
+                  onPressed: () => unawaited(_editLabel(channel)),
+                ),
+                IconButton(
+                  tooltip: '移除渠道',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(
+                    Icons.close,
+                    size: 18,
+                    color: Colors.white54,
+                  ),
+                  onPressed: () => unawaited(_removeChannel(channel)),
                 ),
               ],
             ),
           ),
-          IconButton(
-            tooltip: '编辑标签',
-            visualDensity: VisualDensity.compact,
-            icon: const Icon(
-              Icons.edit_outlined,
-              size: 18,
-              color: Colors.white60,
-            ),
-            onPressed: () => unawaited(_editLabel(channel)),
-          ),
-          IconButton(
-            tooltip: '移除渠道',
-            visualDensity: VisualDensity.compact,
-            icon: const Icon(
-              Icons.close,
-              size: 18,
-              color: Colors.white54,
-            ),
-            onPressed: () => unawaited(_removeChannel(channel)),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -1317,7 +1650,7 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                           minimumSize: const Size(0, 42),
                         ),
                         icon: const Icon(Icons.bolt, size: 18),
-                        label: const Text('快速连接 · 上次成功'),
+                        label: const Text('快速连接（上次成功且连通）'),
                         onPressed: () => unawaited(_quickConnect()),
                       ),
                     ),
@@ -1343,7 +1676,16 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                     children: [
                       _buildSuggestions(),
                       ...group.channels.map(_buildChannelRow),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 8),
+                      const Text(
+                        '管理/拆分渠道',
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
                       Row(
                         children: [
                           Expanded(
