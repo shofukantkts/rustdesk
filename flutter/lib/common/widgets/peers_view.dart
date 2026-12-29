@@ -375,7 +375,7 @@ class _PeersViewState extends State<_PeersView>
   Widget _buildIosPeersList(
     BuildContext context,
     List<Peer> peers,
-    String updateEvent,
+    UpdateEvent updateEvent,
   ) {
     buildOnePeer(Peer peer, bool isPortrait) {
       final peerCard = widget.peerCardBuilder(peer);
