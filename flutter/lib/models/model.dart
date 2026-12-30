@@ -2197,7 +2197,12 @@ class ImageModel with ChangeNotifier {
 
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 
-  clearImage() => _image = null;
+  clearImage() {
+    if (isIOS && _image != null && parent.target?.closed != true) {
+      return;
+    }
+    _image = null;
+  }
 
   bool _webDecodingRgba = false;
   final List<Uint8List> _webRgbaList = List.empty(growable: true);
@@ -2256,6 +2261,14 @@ class ImageModel with ChangeNotifier {
   Future<void> update(ui.Image? image,
       {bool Function()? isCurrentSession}) async {
     if (_disposeIfStale(image, isCurrentSession)) return;
+    // Keep the last rendered frame during iOS silent reconnects so the canvas
+    // never flashes black before the first post-reconnect frame arrives.
+    if (isIOS &&
+        image == null &&
+        _image != null &&
+        parent.target?.closed != true) {
+      return;
+    }
     if (_image == null && image != null) {
       if (isDesktop || isWebDesktop) {
         await parent.target?.canvasModel.updateViewStyle();

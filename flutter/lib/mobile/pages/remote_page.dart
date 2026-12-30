@@ -3294,6 +3294,7 @@ class ImagePaint extends StatelessWidget {
         s = s / displays[0].scale;
       }
     }
+    if (s <= 0) s = 1.0;
     final adjust = c.getAdjustY();
     return CustomPaint(
       painter: ImagePainter(
