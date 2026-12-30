@@ -1196,18 +1196,15 @@ impl<T: InvokeUiSession> Session<T> {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             extra_data: 0,
         };
-        let keyboard_mode = keyboard::client::get_keyboard_mode_enum(keyboard_mode);
-        if keyboard::client::is_long_press(&event) {
+        let keyboard_mode = keyboard::get_keyboard_mode_enum(keyboard_mode);
+        if keyboard::is_long_press(&event) {
             return false;
         }
         let peer = self.peer_platform().to_lowercase();
         let mut sent = false;
-        for key_event in keyboard::client::event_to_key_events(
-            peer.as_str(),
-            &event,
-            keyboard_mode,
-            Some(lock_modes),
-        ) {
+        for key_event in
+            keyboard::event_to_key_events(peer, &event, keyboard_mode, Some(lock_modes))
+        {
             sent |= self.send_key_event(&key_event);
         }
         sent
