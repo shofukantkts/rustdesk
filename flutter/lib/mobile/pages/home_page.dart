@@ -4,6 +4,7 @@ import 'package:flutter_hbb/mobile/pages/settings_page.dart';
 import 'package:flutter_hbb/web/settings_page.dart';
 import 'package:get/get.dart';
 import '../../common.dart';
+import '../../consts.dart';
 import '../../common/widgets/chat_page.dart';
 import '../../models/platform_model.dart';
 import '../../models/state_model.dart';
@@ -62,6 +63,17 @@ class HomePageState extends State<HomePage> {
             key: 'custom-rendezvous-server', value: _defaultIosHbbsHost);
         bind.mainSetOption(key: 'key', value: _defaultIosHbbsKey);
         bind.mainSetOption(key: 'relay-server', value: '');
+      }
+      // Enable UDP, IPv6, and WebRTC ICE punching by default so iOS bypasses
+      // RustDesk's TCP SYMMETRIC NAT relay fallback (same idea as UU Remote).
+      if (bind.mainGetLocalOption(key: kOptionEnableUdpPunch).isEmpty) {
+        bind.mainSetLocalOption(key: kOptionEnableUdpPunch, value: 'Y');
+      }
+      if (bind.mainGetLocalOption(key: kOptionEnableIpv6Punch).isEmpty) {
+        bind.mainSetLocalOption(key: kOptionEnableIpv6Punch, value: 'Y');
+      }
+      if (bind.mainGetLocalOption(key: kOptionEnableWebrtc).isEmpty) {
+        bind.mainSetLocalOption(key: kOptionEnableWebrtc, value: 'Y');
       }
     } catch (_) {}
   }
