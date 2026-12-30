@@ -362,8 +362,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 continue;
                             }
                             fps_instant = Instant::now();
-                            let mut speed = self.data_count.swap(0, Ordering::Relaxed);
-                            speed = speed * 1000 / elapsed as usize;
+                            let raw_bytes = self.data_count.swap(0, Ordering::Relaxed);
+                            let speed = raw_bytes * 1000 / elapsed as usize;
                             let speed = format!("{:.2}Mbps", speed as f32 * 8.0 / 1_000_000.0);
 
                             let fps = self.video_threads.iter().map(|(k, v)| {
@@ -400,6 +400,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             };
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
+                                rx_bytes: Some(raw_bytes as u64),
                                 fps,
                                 chroma,
                                 codec_format,

@@ -146,6 +146,9 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   void _sendPhysicalKey(String keyCode, {required bool down}) {
     final usbHid = _usbHidByKey[keyCode];
     if (usbHid == null) return;
+    // In Legacy mode on iOS, Rust event_to_key_events returns empty events,
+    // so skip sending raw HID press/release and rely on combined modifier flags.
+    if (widget.inputModel.keyboardMode == kKeyLegacyMode) return;
     widget.inputModel.newKeyboardMode('', usbHid & 0xFFFF, down, false);
   }
 
@@ -928,25 +931,20 @@ class _KeyboardKeyCap extends StatefulWidget {
 }
 
 class _KeyboardKeyCapState extends State<_KeyboardKeyCap> {
-  bool _suppressTap = false;
+  void _triggerKey() {
+    if (widget.hasModifiers()) {
+      widget.onModifiedTap();
+    } else {
+      widget.onTap();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     return Listener(
       behavior: HitTestBehavior.opaque,
-      onPointerDown: (event) {
-        if (widget.hasModifiers()) {
-          _suppressTap = true;
-          widget.onModifiedTap();
-        }
-      },
       onPointerUp: widget.repeat ? (_) => widget.onRepeatEnd() : null,
-      onPointerCancel: (event) {
-        _suppressTap = false;
-        if (widget.repeat) {
-          widget.onRepeatEnd();
-        }
-      },
+      onPointerCancel: widget.repeat ? (_) => widget.onRepeatEnd() : null,
       child: Material(
         color: RemoteKeyboardPanelState._keyColor,
         shape: RoundedRectangleBorder(
@@ -958,16 +956,9 @@ class _KeyboardKeyCapState extends State<_KeyboardKeyCap> {
         ),
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
-          onTap: () {
-            if (_suppressTap) {
-              _suppressTap = false;
-              return;
-            }
-            widget.onTap();
-          },
-          onTapCancel: () => _suppressTap = false,
+          onTap: _triggerKey,
           onLongPress:
-              widget.repeat ? () => widget.onRepeatStart(widget.onTap) : null,
+              widget.repeat ? () => widget.onRepeatStart(_triggerKey) : null,
           child: Center(
             child: FittedBox(
               fit: BoxFit.scaleDown,

@@ -245,14 +245,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _iosPipChannel.setMethodCallHandler(_handleIosPipCall);
       unawaited(_initIosPip());
       IosDataUsageStore.instance.startSession();
+      gFFI.qualityMonitorModel.onRxBytes = (bytes) {
+        if (!mounted || _iosDisposed || gFFI.closed) return;
+        IosDataUsageStore.instance.recordExactBytes(
+          peerId: widget.id,
+          bytes: bytes,
+          isCellular: _iosOnCellular,
+        );
+      };
       _iosTelemetryTimer = Timer.periodic(const Duration(seconds: 1), (_) {
         if (!mounted || _iosDisposed || gFFI.closed) return;
         final qmData = gFFI.qualityMonitorModel.data;
-        IosDataUsageStore.instance.recordOneSecondSample(
-          peerId: widget.id,
-          speedStr: qmData.speed,
-          isCellular: _iosOnCellular,
-        );
         final delayStr = qmData.delay;
         final delayMs = delayStr == null ? null : int.tryParse(delayStr.trim());
         if (delayMs != null && delayMs > 0) {
@@ -967,6 +970,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _iosPipFrameTimer = null;
       _iosTelemetryTimer?.cancel();
       _iosTelemetryTimer = null;
+      gFFI.qualityMonitorModel.onRxBytes = null;
       unawaited(IosDataUsageStore.instance.flush());
       _iosPipActive = false;
       gFFI.ffiModel.isIosPipActive = false;

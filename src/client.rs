@@ -4209,17 +4209,11 @@ pub fn start_audio_thread() -> MediaSender {
                         audio_handler.handle_format(f);
                     }
                     MediaData::ResetAudio => {
-                        let mut latest_format = None;
-                        while let Ok(data) = audio_receiver.try_recv() {
-                            if let MediaData::AudioFormat(f) = data {
-                                latest_format = Some(f);
-                            }
-                        }
+                        // The mpsc channel is FIFO, so everything still queued
+                        // after ResetAudio arrived *after* the reset request.
+                        // Only clear already-decoded PCM in audio_handler so
+                        // post-reset frames and format updates are preserved.
                         audio_handler.reset_audio();
-                        if let Some(f) = latest_format {
-                            log::debug!("recved audio format, sample rate={}", f.sample_rate);
-                            audio_handler.handle_format(f);
-                        }
                     }
                     _ => {}
                 }

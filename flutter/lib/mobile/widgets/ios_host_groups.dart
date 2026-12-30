@@ -829,13 +829,32 @@ class IosHostGroups extends ChangeNotifier {
     }
 
     final stopwatch = Stopwatch()..start();
-    dynamic socket;
+    io.Socket? socket;
     try {
       socket = await io.Socket.connect(
         address.host,
         address.port,
         timeout: timeout,
       );
+      // RustDesk server proactively sends a Message::Hash frame immediately
+      // after TCP accept. Waiting for at least 1 byte filters out fake local
+      // SYN-ACK replies synthesized by VPN/TUN proxy apps when off-LAN.
+      final remainingMs = timeout.inMilliseconds - stopwatch.elapsedMilliseconds;
+      if (remainingMs <= 0) {
+        return HostChannelProbe(
+          channel: channel,
+          state: HostProbeState.unreachable,
+        );
+      }
+      final firstChunk = await socket
+          .timeout(Duration(milliseconds: remainingMs))
+          .first;
+      if (firstChunk.isEmpty) {
+        return HostChannelProbe(
+          channel: channel,
+          state: HostProbeState.unreachable,
+        );
+      }
       final rttMs = stopwatch.elapsedMilliseconds;
       socket.destroy();
       return HostChannelProbe(

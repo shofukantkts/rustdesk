@@ -4075,6 +4075,7 @@ class QualityMonitorModel with ChangeNotifier {
   QualityMonitorModel(this.parent);
   var _show = false;
   final _data = QualityMonitorData();
+  void Function(int bytes)? onRxBytes;
 
   bool get show => _show;
   QualityMonitorData get data => _data;
@@ -4147,6 +4148,12 @@ class QualityMonitorModel with ChangeNotifier {
       } else if (evt.containsKey('frame_loss') && evt['frame_loss'] != null) {
         final v = evt['frame_loss'].toString().trim();
         if (v.isNotEmpty) _data.loss = v;
+      }
+      if (evt.containsKey('rx_bytes') && evt['rx_bytes'] != null) {
+        final rxBytes = int.tryParse(evt['rx_bytes'].toString().trim());
+        if (rxBytes != null && rxBytes > 0) {
+          onRxBytes?.call(rxBytes);
+        }
       }
       notifyListeners();
     } catch (e) {

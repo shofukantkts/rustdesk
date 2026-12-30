@@ -145,6 +145,18 @@ class IosDataUsageStore {
     required bool isCellular,
   }) {
     final bytes = parseSpeedBytesPerSec(speedStr);
+    recordExactBytes(
+      peerId: peerId,
+      bytes: bytes,
+      isCellular: isCellular,
+    );
+  }
+
+  void recordExactBytes({
+    required String peerId,
+    required int bytes,
+    required bool isCellular,
+  }) {
     if (bytes <= 0) return;
     final now = DateTime.now();
     final key = _dateKey(now);

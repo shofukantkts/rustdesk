@@ -707,6 +707,10 @@ impl InvokeUiSession for FlutterHandler {
                 ),
                 ("chroma", &status.chroma.map_or(NULL, |it| it.to_string())),
                 ("loss", &status.loss.map_or(NULL, |it| it)),
+                (
+                    "rx_bytes",
+                    &status.rx_bytes.map_or(NULL, |it| it.to_string()),
+                ),
             ],
             &[],
         );
