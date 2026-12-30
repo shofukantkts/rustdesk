@@ -1,0 +1,79 @@
+workflows:
+  ios-fast-dart:
+    name: RustDesk iOS Fast (M2 + Cached Rust Lib)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      flutter: 3.24.5
+      xcode: latest
+      cocoapods: default
+      vars:
+        CACHE_RELEASE_TAG: "ios-ci-cache"
+        MAC_RUST_VERSION: "1.81"
+        VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+        REPO_SLUG: "shofukantkts/rustdesk"
+        FALLBACK_RUSTLIB_ASSET: "liblibrustdesk-arm64-ios-c96f799663fea45a.tar.gz"
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/target/aarch64-apple-ios/release/liblibrustdesk.a
+        - $CM_BUILD_DIR/flutter/ios/Pods
+        - $HOME/.pub-cache
+    triggering:
+      events: []
+    scripts:
+      - name: Restore prebuilt liblibrustdesk.a from GitHub Release cache
+        script: |
+          set -euo pipefail
+          RUSTLIB_HASH="$(
+            {
+              printf '%s\n' "mac_rust=${MAC_RUST_VERSION}" "vcpkg=${VCPKG_COMMIT_ID}" "features=flutter,hwcodec"
+              shasum -a 256 Cargo.toml Cargo.lock vcpkg.json build.rs
+              git ls-tree -r HEAD src/ libs/ | sort
+              shasum -a 256 src/bridge_generated.rs src/bridge_generated.io.rs
+            } | shasum -a 256 | cut -c1-16
+          )"
+          ASSET="liblibrustdesk-arm64-ios-${RUSTLIB_HASH}.tar.gz"
+          URL="https://github.com/${REPO_SLUG}/releases/download/${CACHE_RELEASE_TAG}/${ASSET}"
+          FALLBACK_URL="https://github.com/${REPO_SLUG}/releases/download/${CACHE_RELEASE_TAG}/${FALLBACK_RUSTLIB_ASSET}"
+
+          mkdir -p target/aarch64-apple-ios/release
+          if [ -s target/aarch64-apple-ios/release/liblibrustdesk.a ]; then
+            echo "Using Codemagic cached liblibrustdesk.a"
+            ls -lh target/aarch64-apple-ios/release/liblibrustdesk.a
+            exit 0
+          fi
+
+          echo "Trying exact asset: $URL"
+          if curl -fSL --retry 3 -o /tmp/rustlib.tar.gz "$URL"; then
+            echo "Downloaded exact asset: $ASSET"
+          else
+            echo "Exact hash not found, falling back to latest cached lib: $FALLBACK_RUSTLIB_ASSET"
+            curl -fSL --retry 3 -o /tmp/rustlib.tar.gz "$FALLBACK_URL"
+          fi
+          tar -xzf /tmp/rustlib.tar.gz -C target/aarch64-apple-ios/release
+          rm -f /tmp/rustlib.tar.gz
+          ls -lh target/aarch64-apple-ios/release/liblibrustdesk.a
+
+      - name: Patch Flutter 3.24.5 dropdown menu patch
+        script: |
+          set -euo pipefail
+          FLUTTER_ROOT="$(dirname "$(dirname "$(which flutter)")")"
+          PATCH_FILE="$CM_BUILD_DIR/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          if [ -f "$PATCH_FILE" ]; then
+            (cd "$FLUTTER_ROOT" && git apply --check "$PATCH_FILE" 2>/dev/null && git apply "$PATCH_FILE" || echo "Patch already applied or skipped")
+          fi
+
+      - name: Build unsigned iOS Runner.ipa
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR/flutter"
+          flutter pub get
+          flutter build ios --release --no-codesign
+          mkdir -p build/ios/ipa/Payload
+          rm -rf build/ios/ipa/Payload/Runner.app build/ios/ipa/Runner.ipa
+          cp -r build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
+          cd build/ios/ipa
+          zip -qry Runner.ipa Payload
+          ls -lh Runner.ipa
+    artifacts:
+      - flutter/build/ios/ipa/*.ipa

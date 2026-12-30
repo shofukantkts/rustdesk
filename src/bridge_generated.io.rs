@@ -223,6 +223,11 @@ pub extern "C" fn wire_session_reconnect(
 }
 
 #[no_mangle]
+pub extern "C" fn wire_session_reset_audio(port_: i64, session_id: *mut wire_uint_8_list) {
+    wire_session_reset_audio_impl(port_, session_id)
+}
+
+#[no_mangle]
 pub extern "C" fn wire_session_toggle_option(
     port_: i64,
     session_id: *mut wire_uint_8_list,
@@ -547,6 +552,15 @@ pub extern "C" fn wire_session_input_string(
     value: *mut wire_uint_8_list,
 ) {
     wire_session_input_string_impl(port_, session_id, value)
+}
+
+#[no_mangle]
+pub extern "C" fn wire_session_send_clipboard_image(
+    port_: i64,
+    session_id: *mut wire_uint_8_list,
+    png_bytes: *mut wire_uint_8_list,
+) {
+    wire_session_send_clipboard_image_impl(port_, session_id, png_bytes)
 }
 
 #[no_mangle]

@@ -184,6 +184,8 @@ WireSyncReturn wire_session_get_is_recording(struct wire_uint_8_list *session_id
 
 void wire_session_reconnect(int64_t port_, struct wire_uint_8_list *session_id, bool force_relay);
 
+void wire_session_reset_audio(int64_t port_, struct wire_uint_8_list *session_id);
+
 void wire_session_toggle_option(int64_t port_,
                                 struct wire_uint_8_list *session_id,
                                 struct wire_uint_8_list *value);
@@ -319,6 +321,10 @@ void wire_session_input_key(int64_t port_,
 void wire_session_input_string(int64_t port_,
                                struct wire_uint_8_list *session_id,
                                struct wire_uint_8_list *value);
+
+void wire_session_send_clipboard_image(int64_t port_,
+                                       struct wire_uint_8_list *session_id,
+                                       struct wire_uint_8_list *png_bytes);
 
 void wire_session_send_chat(int64_t port_,
                             struct wire_uint_8_list *session_id,
@@ -1067,6 +1073,7 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_session_record_screen);
     dummy_var ^= ((int64_t) (void*) wire_session_get_is_recording);
     dummy_var ^= ((int64_t) (void*) wire_session_reconnect);
+    dummy_var ^= ((int64_t) (void*) wire_session_reset_audio);
     dummy_var ^= ((int64_t) (void*) wire_session_toggle_option);
     dummy_var ^= ((int64_t) (void*) wire_session_toggle_privacy_mode);
     dummy_var ^= ((int64_t) (void*) wire_session_get_flutter_option);
@@ -1106,6 +1113,7 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_session_enter_or_leave);
     dummy_var ^= ((int64_t) (void*) wire_session_input_key);
     dummy_var ^= ((int64_t) (void*) wire_session_input_string);
+    dummy_var ^= ((int64_t) (void*) wire_session_send_clipboard_image);
     dummy_var ^= ((int64_t) (void*) wire_session_send_chat);
     dummy_var ^= ((int64_t) (void*) wire_session_open_terminal);
     dummy_var ^= ((int64_t) (void*) wire_session_send_terminal_input);

@@ -157,6 +157,10 @@ abstract class Rustdesk {
 
   FlutterRustBridgeTaskConstMeta get kSessionReconnectConstMeta;
 
+  Future<void> sessionResetAudio({required UuidValue sessionId, dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kSessionResetAudioConstMeta;
+
   Future<void> sessionToggleOption(
       {required UuidValue sessionId, required String value, dynamic hint});
 
@@ -380,6 +384,13 @@ abstract class Rustdesk {
       {required UuidValue sessionId, required String value, dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kSessionInputStringConstMeta;
+
+  Future<void> sessionSendClipboardImage(
+      {required UuidValue sessionId,
+      required Uint8List pngBytes,
+      dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kSessionSendClipboardImageConstMeta;
 
   Future<void> sessionSendChat(
       {required UuidValue sessionId, required String text, dynamic hint});
@@ -2230,6 +2241,23 @@ class RustdeskImpl implements Rustdesk {
         argNames: ["sessionId", "forceRelay"],
       );
 
+  Future<void> sessionResetAudio({required UuidValue sessionId, dynamic hint}) {
+    var arg0 = _platform.api2wire_Uuid(sessionId);
+    return _platform.executeNormal(FlutterRustBridgeTask(
+      callFfi: (port_) => _platform.inner.wire_session_reset_audio(port_, arg0),
+      parseSuccessData: _wire2api_unit,
+      constMeta: kSessionResetAudioConstMeta,
+      argValues: [sessionId],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta get kSessionResetAudioConstMeta =>
+      const FlutterRustBridgeTaskConstMeta(
+        debugName: "session_reset_audio",
+        argNames: ["sessionId"],
+      );
+
   Future<void> sessionToggleOption(
       {required UuidValue sessionId, required String value, dynamic hint}) {
     var arg0 = _platform.api2wire_Uuid(sessionId);
@@ -3057,6 +3085,28 @@ class RustdeskImpl implements Rustdesk {
       const FlutterRustBridgeTaskConstMeta(
         debugName: "session_input_string",
         argNames: ["sessionId", "value"],
+      );
+
+  Future<void> sessionSendClipboardImage(
+      {required UuidValue sessionId,
+      required Uint8List pngBytes,
+      dynamic hint}) {
+    var arg0 = _platform.api2wire_Uuid(sessionId);
+    var arg1 = _platform.api2wire_uint_8_list(pngBytes);
+    return _platform.executeNormal(FlutterRustBridgeTask(
+      callFfi: (port_) =>
+          _platform.inner.wire_session_send_clipboard_image(port_, arg0, arg1),
+      parseSuccessData: _wire2api_unit,
+      constMeta: kSessionSendClipboardImageConstMeta,
+      argValues: [sessionId, pngBytes],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta get kSessionSendClipboardImageConstMeta =>
+      const FlutterRustBridgeTaskConstMeta(
+        debugName: "session_send_clipboard_image",
+        argNames: ["sessionId", "pngBytes"],
       );
 
   Future<void> sessionSendChat(
@@ -8513,6 +8563,23 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
   late final _wire_session_reconnect = _wire_session_reconnectPtr
       .asFunction<void Function(int, ffi.Pointer<wire_uint_8_list>, bool)>();
 
+  void wire_session_reset_audio(
+    int port_,
+    ffi.Pointer<wire_uint_8_list> session_id,
+  ) {
+    return _wire_session_reset_audio(
+      port_,
+      session_id,
+    );
+  }
+
+  late final _wire_session_reset_audioPtr = _lookup<
+      ffi.NativeFunction<
+          ffi.Void Function(ffi.Int64,
+              ffi.Pointer<wire_uint_8_list>)>>('wire_session_reset_audio');
+  late final _wire_session_reset_audio = _wire_session_reset_audioPtr
+      .asFunction<void Function(int, ffi.Pointer<wire_uint_8_list>)>();
+
   void wire_session_toggle_option(
     int port_,
     ffi.Pointer<wire_uint_8_list> session_id,
@@ -9308,6 +9375,28 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
               ffi.Pointer<wire_uint_8_list>)>>('wire_session_input_string');
   late final _wire_session_input_string =
       _wire_session_input_stringPtr.asFunction<
+          void Function(int, ffi.Pointer<wire_uint_8_list>,
+              ffi.Pointer<wire_uint_8_list>)>();
+
+  void wire_session_send_clipboard_image(
+    int port_,
+    ffi.Pointer<wire_uint_8_list> session_id,
+    ffi.Pointer<wire_uint_8_list> png_bytes,
+  ) {
+    return _wire_session_send_clipboard_image(
+      port_,
+      session_id,
+      png_bytes,
+    );
+  }
+
+  late final _wire_session_send_clipboard_imagePtr = _lookup<
+          ffi.NativeFunction<
+              ffi.Void Function(ffi.Int64, ffi.Pointer<wire_uint_8_list>,
+                  ffi.Pointer<wire_uint_8_list>)>>(
+      'wire_session_send_clipboard_image');
+  late final _wire_session_send_clipboard_image =
+      _wire_session_send_clipboard_imagePtr.asFunction<
           void Function(int, ffi.Pointer<wire_uint_8_list>,
               ffi.Pointer<wire_uint_8_list>)>();
 

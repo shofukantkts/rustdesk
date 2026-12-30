@@ -506,6 +506,22 @@ fn wire_session_reconnect_impl(
         },
     )
 }
+fn wire_session_reset_audio_impl(
+    port_: MessagePort,
+    session_id: impl Wire2Api<uuid::Uuid> + UnwindSafe,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap::<_, _, _, ()>(
+        WrapInfo {
+            debug_name: "session_reset_audio",
+            port: Some(port_),
+            mode: FfiCallMode::Normal,
+        },
+        move || {
+            let api_session_id = session_id.wire2api();
+            move |task_callback| Ok(session_reset_audio(api_session_id))
+        },
+    )
+}
 fn wire_session_toggle_option_impl(
     port_: MessagePort,
     session_id: impl Wire2Api<uuid::Uuid> + UnwindSafe,
@@ -1244,6 +1260,24 @@ fn wire_session_input_string_impl(
             let api_session_id = session_id.wire2api();
             let api_value = value.wire2api();
             move |task_callback| Ok(session_input_string(api_session_id, api_value))
+        },
+    )
+}
+fn wire_session_send_clipboard_image_impl(
+    port_: MessagePort,
+    session_id: impl Wire2Api<uuid::Uuid> + UnwindSafe,
+    png_bytes: impl Wire2Api<Vec<u8>> + UnwindSafe,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap::<_, _, _, ()>(
+        WrapInfo {
+            debug_name: "session_send_clipboard_image",
+            port: Some(port_),
+            mode: FfiCallMode::Normal,
+        },
+        move || {
+            let api_session_id = session_id.wire2api();
+            let api_png_bytes = png_bytes.wire2api();
+            move |task_callback| Ok(session_send_clipboard_image(api_session_id, api_png_bytes))
         },
     )
 }
