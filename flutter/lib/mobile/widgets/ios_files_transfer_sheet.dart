@@ -112,7 +112,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
         final dlPath = PathUtil.join(home.path, 'Downloads', _isWindows);
         _downloadsDir = dlPath;
         final loadedDl = await _loadDirectory(dlPath, fallbackDir: home);
-        if (!loadedDl && mounted && reqGen == _dirRequestGen) {
+        // Note: _loadDirectory bumps _dirRequestGen internally, so compare
+        // against the current generation captured inside _loadDirectory.
+        if (!loadedDl && mounted) {
           _applyDirectory(home);
         }
       } else {
@@ -277,6 +279,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     HapticFeedback.lightImpact();
     try {
       final tmpBase = await getTemporaryDirectory();
+      if (!mounted || widget.ffi.closed) return;
       final safeName = entry.name.replaceAll('/', '_').replaceAll('\\', '_');
       final remoteEntry = Entry()
         ..name = entry.name

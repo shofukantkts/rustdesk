@@ -64,16 +64,14 @@ class HomePageState extends State<HomePage> {
         bind.mainSetOption(key: 'key', value: _defaultIosHbbsKey);
         bind.mainSetOption(key: 'relay-server', value: '');
       }
-      // Enable UDP, IPv6, and WebRTC ICE punching by default so iOS bypasses
-      // RustDesk's TCP SYMMETRIC NAT relay fallback (same idea as UU Remote).
-      if (bind.mainGetLocalOption(key: kOptionEnableUdpPunch).isEmpty) {
+      // One-time migration: mainGetLocalOption returns 'N' (not '') for private
+      // servers, so gate on a dedicated local migration key instead of isEmpty.
+      const migratedKey = 'ios-p2p-defaults-v1';
+      if (bind.mainGetLocalOption(key: migratedKey) != 'Y') {
         bind.mainSetLocalOption(key: kOptionEnableUdpPunch, value: 'Y');
-      }
-      if (bind.mainGetLocalOption(key: kOptionEnableIpv6Punch).isEmpty) {
         bind.mainSetLocalOption(key: kOptionEnableIpv6Punch, value: 'Y');
-      }
-      if (bind.mainGetLocalOption(key: kOptionEnableWebrtc).isEmpty) {
         bind.mainSetLocalOption(key: kOptionEnableWebrtc, value: 'Y');
+        bind.mainSetLocalOption(key: migratedKey, value: 'Y');
       }
     } catch (_) {}
   }
