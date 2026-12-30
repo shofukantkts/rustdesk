@@ -785,8 +785,13 @@ class IosHostGroups extends ChangeNotifier {
         break;
       }
     }
-    if (selected == null && last != null) {
-      selected = last;
+    if (selected == null && group.lastSuccessfulPeerId != null) {
+      for (final channel in group.channels) {
+        if (channel.peerId == group.lastSuccessfulPeerId) {
+          selected = channel;
+          break;
+        }
+      }
     }
     return HostChannelChoice(
       channel: selected ?? group.channels.first,
