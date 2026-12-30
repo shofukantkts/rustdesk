@@ -33,6 +33,7 @@ class RemoteKeyboardPanel extends StatefulWidget {
     required this.onTabSelected,
     required this.onClose,
     required this.onHeightChanged,
+    this.onPasteMedia,
     this.lockedTotalHeight,
     this.reservedInset = 0,
   });
@@ -44,6 +45,7 @@ class RemoteKeyboardPanel extends StatefulWidget {
   final ValueChanged<RemoteKeyboardTab> onTabSelected;
   final VoidCallback onClose;
   final ValueChanged<double> onHeightChanged;
+  final VoidCallback? onPasteMedia;
   final double? lockedTotalHeight;
 
   @override
@@ -289,53 +291,84 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
           final compact = constraints.maxWidth < 600;
           return Row(
             children: [
+              const SizedBox(width: 6),
               for (final (tab, label) in tabs)
                 Expanded(
-                  child: InkWell(
-                    onTap: tab == widget.tab
-                        ? null
-                        : () => widget.onTabSelected(tab),
-                    child: Padding(
-                      padding:
-                          EdgeInsets.symmetric(horizontal: compact ? 4 : 10),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text(
-                              label,
-                              maxLines: 1,
-                              style: TextStyle(
-                                color: widget.tab == tab
-                                    ? _selectedColor
-                                    : Colors.white,
-                                fontSize: compact ? 15 : 18,
-                                fontWeight: FontWeight.w500,
+                  child: Padding(
+                    padding:
+                        EdgeInsets.symmetric(horizontal: compact ? 2 : 4, vertical: 5),
+                    child: Material(
+                      color: widget.tab == tab
+                          ? _selectedColor.withOpacity(0.18)
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(8),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: tab == widget.tab
+                            ? null
+                            : () {
+                                HapticFeedback.selectionClick();
+                                widget.onTabSelected(tab);
+                              },
+                        child: Center(
+                          child: Padding(
+                            padding: EdgeInsets.symmetric(horizontal: compact ? 4 : 8),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                label,
+                                maxLines: 1,
+                                style: TextStyle(
+                                  color: widget.tab == tab
+                                      ? _selectedColor
+                                      : Colors.white70,
+                                  fontSize: compact ? 13 : 15,
+                                  fontWeight: widget.tab == tab
+                                      ? FontWeight.w600
+                                      : FontWeight.w500,
+                                ),
                               ),
                             ),
                           ),
-                          const SizedBox(height: 4),
-                          Container(
-                            width: compact ? 40 : 64,
-                            height: 2,
-                            color: widget.tab == tab
-                                ? _selectedColor
-                                : Colors.transparent,
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
                 ),
+              if (widget.onPasteMedia != null)
+                SizedBox(
+                  width: compact ? 40 : 46,
+                  child: IconButton(
+                    padding: EdgeInsets.zero,
+                    tooltip: '粘贴图片',
+                    onPressed: () {
+                      HapticFeedback.selectionClick();
+                      widget.onPasteMedia!.call();
+                    },
+                    icon: Icon(
+                      Icons.add_photo_alternate_outlined,
+                      color: Colors.white,
+                      size: compact ? 21 : 23,
+                    ),
+                  ),
+                ),
               SizedBox(
-                width: compact ? 48 : 56,
+                width: compact ? 40 : 46,
                 child: IconButton(
+                  padding: EdgeInsets.zero,
                   tooltip: translate('Close'),
-                  onPressed: widget.onClose,
-                  icon: const Icon(Icons.close, color: Colors.white, size: 26),
+                  onPressed: () {
+                    HapticFeedback.selectionClick();
+                    widget.onClose();
+                  },
+                  icon: Icon(
+                    Icons.keyboard_hide_rounded,
+                    color: Colors.white70,
+                    size: compact ? 22 : 24,
+                  ),
                 ),
               ),
+              const SizedBox(width: 2),
             ],
           );
         }),

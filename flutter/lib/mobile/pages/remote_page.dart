@@ -1522,6 +1522,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           onTabSelected: _selectKeyboardTab,
           onClose: _closeKeyboardPanel,
           onHeightChanged: _onKeyboardPanelHeightChanged,
+          onPasteMedia: isIOS ? _pasteMediaToRemoteClipboard : null,
           lockedTotalHeight: budget,
           reservedInset: reserved,
         ),
