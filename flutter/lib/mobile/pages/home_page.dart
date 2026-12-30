@@ -73,34 +73,52 @@ class HomePageState extends State<HomePage> {
           return false;
         },
         child: Scaffold(
-          // backgroundColor: MyTheme.grayBg,
-          appBar: AppBar(
-            centerTitle: true,
-            title: appTitle(),
-            actions: _pages.elementAt(_selectedIndex).appBarActions,
-          ),
-          bottomNavigationBar: BottomNavigationBar(
-            key: navigationBarKey,
-            items: _pages
-                .map((page) =>
-                    BottomNavigationBarItem(icon: page.icon, label: page.title))
-                .toList(),
-            currentIndex: _selectedIndex,
-            type: BottomNavigationBarType.fixed,
-            selectedItemColor: MyTheme.accent, //
-            unselectedItemColor: MyTheme.darkGray,
-            onTap: (index) => setState(() {
-              // close chat overlay when go chat page
-              if (_selectedIndex != index) {
-                _selectedIndex = index;
-                if (isChatPageCurrentTab) {
-                  gFFI.chatModel.hideChatIconOverlay();
-                  gFFI.chatModel.hideChatWindowOverlay();
-                  gFFI.chatModel.mobileClearClientUnread(
-                      gFFI.chatModel.currentKey.connId);
+          backgroundColor: isIOS ? const Color(0xFF0A0B0F) : null,
+          appBar: isIOS && _selectedIndex == 0
+              ? null
+              : AppBar(
+                  backgroundColor: isIOS ? const Color(0xFF0A0B0F) : null,
+                  elevation: isIOS ? 0 : null,
+                  centerTitle: true,
+                  title: appTitle(),
+                  actions: _pages.elementAt(_selectedIndex).appBarActions,
+                ),
+          bottomNavigationBar: Container(
+            decoration: isIOS
+                ? const BoxDecoration(
+                    color: Color(0xFF0E1016),
+                    border: Border(
+                      top: BorderSide(color: Color(0x14FFFFFF), width: 0.6),
+                    ),
+                  )
+                : null,
+            child: BottomNavigationBar(
+              key: navigationBarKey,
+              backgroundColor: isIOS ? const Color(0xFF0E1016) : null,
+              elevation: isIOS ? 0 : 8,
+              items: _pages
+                  .map((page) =>
+                      BottomNavigationBarItem(icon: page.icon, label: page.title))
+                  .toList(),
+              currentIndex: _selectedIndex,
+              type: BottomNavigationBarType.fixed,
+              selectedItemColor:
+                  isIOS ? const Color(0xFF3B82F6) : MyTheme.accent,
+              unselectedItemColor:
+                  isIOS ? Colors.white38 : MyTheme.darkGray,
+              onTap: (index) => setState(() {
+                // close chat overlay when go chat page
+                if (_selectedIndex != index) {
+                  _selectedIndex = index;
+                  if (isChatPageCurrentTab) {
+                    gFFI.chatModel.hideChatIconOverlay();
+                    gFFI.chatModel.hideChatWindowOverlay();
+                    gFFI.chatModel.mobileClearClientUnread(
+                        gFFI.chatModel.currentKey.connId);
+                  }
                 }
-              }
-            }),
+              }),
+            ),
           ),
           body: _pages.elementAt(_selectedIndex),
         ));

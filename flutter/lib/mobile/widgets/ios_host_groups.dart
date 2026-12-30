@@ -1078,19 +1078,19 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
   }) {
     return Container(
       padding: EdgeInsets.symmetric(
-        horizontal: compact ? 4 : 5,
-        vertical: compact ? 1 : 2,
+        horizontal: compact ? 5 : 8,
+        vertical: compact ? 2 : 4,
       ),
       decoration: BoxDecoration(
         color: isLastSuccessful
-            ? const Color(0x332563EB)
-            : const Color(0x14FFFFFF),
-        borderRadius: BorderRadius.circular(5),
+            ? const Color(0x522563EB)
+            : const Color(0x59000000),
+        borderRadius: BorderRadius.circular(8),
         border: Border.all(
           color: isLastSuccessful
-              ? const Color(0x8060A5FA)
-              : Colors.white12,
-          width: 0.5,
+              ? const Color(0xCC60A5FA)
+              : Colors.white24,
+          width: 0.6,
         ),
       ),
       child: Row(
@@ -1207,21 +1207,22 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
           builder: (context, constraints) {
             final compact =
                 constraints.maxHeight.isFinite && constraints.maxHeight < 64;
-            final cardHeight = compact ? 52.0 : 126.0;
-            final leadingSize = compact ? 28.0 : 32.0;
-            final titleSize = compact ? 13.5 : 17.0;
+            final cardHeight = compact ? 52.0 : 192.0;
+            final leadingSize = compact ? 28.0 : 40.0;
+            final titleSize = compact ? 13.5 : 20.0;
             return Align(
               alignment: Alignment.center,
               child: SizedBox(
                 width: double.infinity,
                 height: cardHeight,
                 child: Material(
-                  color: const Color(0xFF17171D),
-                  elevation: 0,
+                  color: const Color(0xFF14161F),
+                  elevation: compact ? 0 : 8,
+                  shadowColor: Colors.black54,
                   shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(compact ? 10 : 16),
+                    borderRadius: BorderRadius.circular(compact ? 10 : 20),
                     side: BorderSide(
-                      color: Colors.white.withOpacity(0.16),
+                      color: Colors.white.withOpacity(0.14),
                       width: 0.8,
                     ),
                   ),
@@ -1316,99 +1317,285 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
                                       MainAxisAlignment.spaceBetween,
                                   children: [
                                     Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.center,
                                       children: [
-                                        _buildCollapsedLeading(
-                                            size: leadingSize),
-                                        const SizedBox(width: 9),
-                                        Expanded(
-                                          child: Text(
-                                            group.displayName.trim().isEmpty
-                                                ? widget.peerId
-                                                : group.displayName,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              color: Colors.white,
-                                              fontSize: titleSize,
-                                              fontWeight: FontWeight.w700,
-                                              shadows: const [
-                                                Shadow(
-                                                  color: Color(0xAA000000),
-                                                  blurRadius: 4,
-                                                ),
-                                              ],
+                                        Container(
+                                          padding: const EdgeInsets.all(4),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0x66000000),
+                                            borderRadius:
+                                                BorderRadius.circular(12),
+                                            border: Border.all(
+                                              color: Colors.white24,
+                                              width: 0.6,
                                             ),
                                           ),
+                                          child: _buildCollapsedLeading(
+                                              size: leadingSize - 8),
                                         ),
-                                        _buildCountBadge(group, compact: false),
-                                        const SizedBox(width: 4),
+                                        const SizedBox(width: 11),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                group.displayName.trim().isEmpty
+                                                    ? widget.peerId
+                                                    : group.displayName,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: titleSize,
+                                                  fontWeight: FontWeight.w800,
+                                                  letterSpacing: -0.3,
+                                                  height: 1.15,
+                                                  shadows: const [
+                                                    Shadow(
+                                                      color: Color(0xCC000000),
+                                                      blurRadius: 6,
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                              const SizedBox(height: 3),
+                                              Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Container(
+                                                    width: 6,
+                                                    height: 6,
+                                                    decoration:
+                                                        const BoxDecoration(
+                                                      color: Color(0xFF34D399),
+                                                      shape: BoxShape.circle,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 5),
+                                                  Text(
+                                                    '${group.channels.length} 个可用渠道',
+                                                    style: const TextStyle(
+                                                      color: Colors.white70,
+                                                      fontSize: 11.5,
+                                                      fontWeight:
+                                                          FontWeight.w500,
+                                                      shadows: [
+                                                        Shadow(
+                                                          color:
+                                                              Color(0xAA000000),
+                                                          blurRadius: 4,
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ],
+                                          ),
+                                        ),
                                         Tooltip(
-                                          message: '主机渠道',
-                                          child: InkWell(
-                                            borderRadius:
-                                                BorderRadius.circular(14),
-                                            onTap: _handleMenuTap,
-                                            child: const SizedBox(
-                                              width: 30,
-                                              height: 30,
-                                              child: Icon(
-                                                Icons.more_vert,
-                                                size: 19,
-                                                color: Colors.white,
+                                          message: '主机渠道与壁纸',
+                                          child: Material(
+                                            color: const Color(0x66000000),
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(11),
+                                              side: const BorderSide(
+                                                color: Colors.white24,
+                                                width: 0.6,
+                                              ),
+                                            ),
+                                            child: InkWell(
+                                              borderRadius:
+                                                  BorderRadius.circular(11),
+                                              onTap: _handleMenuTap,
+                                              child: const SizedBox(
+                                                width: 34,
+                                                height: 34,
+                                                child: Icon(
+                                                  Icons.more_horiz_rounded,
+                                                  size: 20,
+                                                  color: Colors.white,
+                                                ),
                                               ),
                                             ),
                                           ),
                                         ),
                                       ],
                                     ),
-                                    Row(
+                                    Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
                                       children: [
-                                        Expanded(
-                                          child: _buildChannelPills(group,
-                                              compact: false),
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: _buildChannelPills(group,
+                                                  compact: false),
+                                            ),
+                                            if (realDelay != null) ...[
+                                              const SizedBox(width: 8),
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 4),
+                                                decoration: BoxDecoration(
+                                                  color:
+                                                      const Color(0xA6000000),
+                                                  borderRadius:
+                                                      BorderRadius.circular(8),
+                                                  border: Border.all(
+                                                    color: Colors.white24,
+                                                    width: 0.5,
+                                                  ),
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    Container(
+                                                      width: 5,
+                                                      height: 5,
+                                                      decoration: BoxDecoration(
+                                                        color: realDelay < 60
+                                                            ? const Color(
+                                                                0xFF34D399)
+                                                            : const Color(
+                                                                0xFFFBBF24),
+                                                        shape: BoxShape.circle,
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 5),
+                                                    Text(
+                                                      '实测 ${realDelay}ms',
+                                                      style: TextStyle(
+                                                        color: realDelay < 60
+                                                            ? const Color(
+                                                                0xFF86EFAC)
+                                                            : const Color(
+                                                                0xFFFDE68A),
+                                                        fontSize: 10.5,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ],
+                                          ],
                                         ),
-                                        if (realDelay != null) ...[
-                                          const SizedBox(width: 8),
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(
-                                                horizontal: 7, vertical: 3),
-                                            decoration: BoxDecoration(
-                                              color: const Color(0x99000000),
-                                              borderRadius:
-                                                  BorderRadius.circular(8),
-                                              border: Border.all(
-                                                color: Colors.white12,
-                                                width: 0.5,
+                                        const SizedBox(height: 10),
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              flex: 2,
+                                              child: Material(
+                                                color: Colors.transparent,
+                                                borderRadius:
+                                                    BorderRadius.circular(12),
+                                                child: Ink(
+                                                  decoration: BoxDecoration(
+                                                    gradient:
+                                                        const LinearGradient(
+                                                      colors: [
+                                                        Color(0xFF3B82F6),
+                                                        Color(0xFF2563EB),
+                                                      ],
+                                                    ),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                            12),
+                                                  ),
+                                                  child: InkWell(
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                            12),
+                                                    onTap: _handleCardTap,
+                                                    child: const SizedBox(
+                                                      height: 40,
+                                                      child: Row(
+                                                        mainAxisAlignment:
+                                                            MainAxisAlignment
+                                                                .center,
+                                                        children: [
+                                                          Icon(
+                                                            Icons
+                                                                .play_arrow_rounded,
+                                                            color: Colors.white,
+                                                            size: 20,
+                                                          ),
+                                                          SizedBox(width: 4),
+                                                          Text(
+                                                            '立即连接',
+                                                            style: TextStyle(
+                                                              color:
+                                                                  Colors.white,
+                                                              fontSize: 14,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w700,
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
                                               ),
                                             ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                Container(
-                                                  width: 5,
-                                                  height: 5,
-                                                  decoration: BoxDecoration(
-                                                    color: realDelay < 60
-                                                        ? const Color(0xFF34D399)
-                                                        : const Color(0xFFFBBF24),
-                                                    shape: BoxShape.circle,
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              flex: 1,
+                                              child: Material(
+                                                color: const Color(0x8C151822),
+                                                shape: RoundedRectangleBorder(
+                                                  borderRadius:
+                                                      BorderRadius.circular(12),
+                                                  side: const BorderSide(
+                                                    color: Colors.white24,
+                                                    width: 0.6,
                                                   ),
                                                 ),
-                                                const SizedBox(width: 5),
-                                                Text(
-                                                  '实测 ${realDelay}ms',
-                                                  style: TextStyle(
-                                                    color: realDelay < 60
-                                                        ? const Color(0xFF86EFAC)
-                                                        : const Color(0xFFFDE68A),
-                                                    fontSize: 10.5,
-                                                    fontWeight: FontWeight.w600,
+                                                child: InkWell(
+                                                  borderRadius:
+                                                      BorderRadius.circular(12),
+                                                  onTap: _handleMenuTap,
+                                                  child: const SizedBox(
+                                                    height: 40,
+                                                    child: Row(
+                                                      mainAxisAlignment:
+                                                          MainAxisAlignment
+                                                              .center,
+                                                      children: [
+                                                        Icon(
+                                                          Icons.speed_rounded,
+                                                          color: Colors.white,
+                                                          size: 16,
+                                                        ),
+                                                        SizedBox(width: 4),
+                                                        Text(
+                                                          '测速',
+                                                          style: TextStyle(
+                                                            color: Colors.white,
+                                                            fontSize: 13,
+                                                            fontWeight:
+                                                                FontWeight.w600,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
                                                   ),
                                                 ),
-                                              ],
+                                              ),
                                             ),
-                                          ),
-                                        ],
+                                          ],
+                                        ),
                                       ],
                                     ),
                                   ],
