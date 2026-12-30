@@ -3335,6 +3335,23 @@ class CursorPaint extends StatelessWidget {
       return Offstage();
     }
 
+    final adjust = c.getAdjustY();
+    if (isIOS || isAndroid) {
+      // Keep remote cursor a constant, readable screen-space size on mobile
+      // regardless of canvas zoom level, while keeping the hotspot exact.
+      const mobileCursorLogicalSize = 24.0;
+      final maxDim = image.width > image.height ? image.width : image.height;
+      final s2 = maxDim > 0 ? mobileCursorLogicalSize / maxDim : 1.0;
+      return CustomPaint(
+        painter: ImagePainter(
+          image: image,
+          x: (m.x * s + c.x) / s2 - hotx,
+          y: (m.y * s + c.y + adjust) / s2 - hoty,
+          scale: s2,
+        ),
+      );
+    }
+
     final minSize = 12.0;
     double mins =
         minSize / (image.width > image.height ? image.width : image.height);
@@ -3343,7 +3360,6 @@ class CursorPaint extends StatelessWidget {
       factor = s / mins;
     }
     final s2 = s < mins ? mins : s;
-    final adjust = c.getAdjustY();
     return CustomPaint(
       painter: ImagePainter(
           image: image,

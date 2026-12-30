@@ -1553,7 +1553,7 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
                                             Expanded(
                                               flex: 1,
                                               child: Material(
-                                                color: const Color(0x8C151822),
+                                                color: const Color(0xB3151822),
                                                 shape: RoundedRectangleBorder(
                                                   borderRadius:
                                                       BorderRadius.circular(12),

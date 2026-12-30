@@ -497,7 +497,14 @@ class _ConnectionPageState extends State<ConnectionPage> {
                             _idController.clear();
                           });
                         },
-                        icon: Icon(Icons.clear, color: MyTheme.darkGray)),
+                        icon: Icon(
+                          Icons.clear,
+                          color: isIOS
+                              ? (isDark
+                                  ? Colors.white60
+                                  : const Color(0xFF64748B))
+                              : MyTheme.darkGray,
+                        )),
                   )),
               isIOS
                   ? Padding(
