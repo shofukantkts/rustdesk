@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' as io;
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -158,6 +159,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       'ios-cursor-sensitivity-';
   bool _iosPipSupported = false;
   bool _iosPipActive = false;
+  bool _iosWallpaperSyncTried = false;
   Timer? _iosPipFrameTimer;
   Timer? _iosTelemetryTimer;
   bool _iosPipFrameBusy = false;
@@ -256,22 +258,57 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (delayMs != null && delayMs > 0) {
           unawaited(IosHostGroups.instance.recordRealDelay(widget.id, delayMs));
         }
-        final frame = gFFI.imageModel.image;
-        if (frame != null) {
-          final group = IosHostGroups.instance.groupForPeer(widget.id);
-          final keys = <String>[
-            if (group != null) group.id,
-            if (group != null) ...group.channels.map((c) => c.peerId),
-            widget.id,
-            gFFI.ffiModel.pi.hostname,
-          ];
-          unawaited(IosWallpaperCache.instance.captureFromImage(
-            keys: keys,
-            image: frame,
-          ));
-        }
+        _maybeSyncLinuxWallpaper();
       });
     }
+  }
+
+  void _maybeSyncLinuxWallpaper() {
+    if (_iosWallpaperSyncTried || !isIOS || gFFI.closed) return;
+    if (!gFFI.ffiModel.isPeerLinux) return;
+    final group = IosHostGroups.instance.groupForPeer(widget.id);
+    final keys = <String>[
+      if (group != null) group.id,
+      if (group != null) ...group.channels.map((c) => c.peerId),
+      widget.id,
+      gFFI.ffiModel.pi.hostname,
+    ];
+    if (IosWallpaperCache.instance.fileForKeys(keys) != null) {
+      _iosWallpaperSyncTried = true;
+      return;
+    }
+    _iosWallpaperSyncTried = true;
+    unawaited(() async {
+      final primaryKey = group?.id ?? widget.id;
+      final dest =
+          await IosWallpaperCache.instance.targetPathForKey(primaryKey);
+      if (dest == null || gFFI.closed) return;
+      try {
+        final jobId = JobController.jobID.next();
+        await bind.sessionSendFiles(
+          sessionId: sessionId,
+          actId: jobId,
+          path: '/usr/share/backgrounds/bing/wallpaper_b.jpg',
+          to: dest,
+          fileNum: 0,
+          includeHidden: false,
+          isRemote: true,
+          isDir: false,
+        );
+        // Wait briefly for the transfer to write, then reload cache.
+        await Future.delayed(const Duration(seconds: 4));
+        await IosWallpaperCache.instance.ensureLoaded();
+        final file = io.File(dest);
+        if (file.existsSync() && file.lengthSync() > 0) {
+          await IosWallpaperCache.instance.saveCustomFile(
+            keys: keys,
+            sourceFile: file,
+          );
+        }
+      } catch (e) {
+        debugPrint('Sync Linux wallpaper skipped: $e');
+      }
+    }());
   }
 
   void _loadIosCellularThrottleSettings() {

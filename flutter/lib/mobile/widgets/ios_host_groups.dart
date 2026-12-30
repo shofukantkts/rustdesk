@@ -5,6 +5,7 @@ import 'dart:io'
     if (dart.library.js_interop) 'ios_host_groups.dart' as io;
 
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../../common.dart';
 import '../../models/platform_model.dart';
@@ -1596,15 +1597,15 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
     if (!channel.isDirectAddress) return '回退$realPart';
     if (_probingChannels.contains(channel.peerId) ||
         (_probing && !_probes.containsKey(channel.peerId))) {
-      return '测速中…$realPart';
+      return '测速中…';
     }
     final probe = _probes[channel.peerId];
-    if (probe == null) return '未测速$realPart';
+    if (probe == null) return '未测速';
     switch (probe.state) {
       case HostProbeState.reachable:
         return '探活 ${probe.rttMs}ms$realPart';
       case HostProbeState.unreachable:
-        return '不可达$realPart';
+        return '不可达';
       case HostProbeState.fallback:
         return '回退$realPart';
     }
@@ -1808,6 +1809,37 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                           ),
                         ],
                       ),
+                    ),
+                    IconButton(
+                      tooltip: '设置壁纸',
+                      icon: const Icon(
+                        Icons.wallpaper_outlined,
+                        size: 20,
+                        color: Colors.white70,
+                      ),
+                      onPressed: () async {
+                        try {
+                          final picker = ImagePicker();
+                          final picked = await picker.pickImage(
+                            source: ImageSource.gallery,
+                            maxWidth: 1280,
+                            imageQuality: 85,
+                          );
+                          if (picked == null) return;
+                          await IosWallpaperCache.instance.saveCustomFile(
+                            keys: [
+                              group.id,
+                              ...group.channels.map((c) => c.peerId),
+                              widget.peerId,
+                              widget.hostname,
+                            ],
+                            sourceFile: io.File(picked.path),
+                          );
+                          if (mounted) showToast('已更新主机壁纸');
+                        } catch (e) {
+                          debugPrint('Pick wallpaper failed: $e');
+                        }
+                      },
                     ),
                     IconButton(
                       tooltip: '编辑主机名称',

@@ -370,9 +370,21 @@ impl<T: InvokeUiSession> Remote<T> {
                                 // Correcting the inaccuracy of status_timer
                                 (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
                             }).collect::<HashMap<usize, i32>>();
+                            let mut recv_total = 0usize;
+                            let mut drop_total = 0usize;
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.frame_count.write().unwrap() = 0;
+                                recv_total += v.recv_frame_count.swap(0, Ordering::Relaxed);
+                                drop_total += v.drop_frame_count.swap(0, Ordering::Relaxed);
                             });
+                            let loss = if recv_total > 0 {
+                                Some(format!(
+                                    "{:.1}%",
+                                    (drop_total as f32 * 100.0 / recv_total as f32).clamp(0.0, 100.0)
+                                ))
+                            } else {
+                                Some("0.0%".to_string())
+                            };
                             self.fps_control(direct, fps.clone());
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
@@ -391,6 +403,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 fps,
                                 chroma,
                                 codec_format,
+                                loss,
                                 ..Default::default()
                             });
                         }
@@ -1403,6 +1416,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
                     };
+                    thread.recv_frame_count.fetch_add(1, Ordering::Relaxed);
                     if Self::contains_key_frame(&vf) {
                         thread
                             .video_sender
@@ -1411,6 +1425,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     } else {
                         let video_queue = thread.video_queue.read().unwrap();
                         if video_queue.force_push(vf).is_some() {
+                            thread.drop_frame_count.fetch_add(1, Ordering::Relaxed);
                             drop(video_queue);
                             self.handler.refresh_video(display as _);
                         } else {
@@ -2482,12 +2497,16 @@ impl<T: InvokeUiSession> Remote<T> {
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
+        let recv_frame_count = Arc::new(AtomicUsize::new(0));
+        let drop_frame_count = Arc::new(AtomicUsize::new(0));
         let discard_queue = Arc::new(RwLock::new(false));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
             decode_fps: decode_fps.clone(),
             frame_count: frame_count.clone(),
+            recv_frame_count,
+            drop_frame_count,
             fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
         };
@@ -2591,6 +2610,8 @@ struct VideoThread {
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<RwLock<usize>>,
+    recv_frame_count: Arc<AtomicUsize>,
+    drop_frame_count: Arc<AtomicUsize>,
     discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
 }
