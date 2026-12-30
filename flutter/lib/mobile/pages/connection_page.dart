@@ -149,13 +149,16 @@ class _ConnectionPageState extends State<ConnectionPage> {
   /// Search for a peer and connect to it if the id exists.
   Widget _buildRemoteIDTextField() {
     final w = SizedBox(
-      height: 84,
+      height: isIOS ? 64 : 84,
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 2),
+        padding: EdgeInsets.symmetric(vertical: isIOS ? 6 : 8, horizontal: 2),
         child: Ink(
           decoration: BoxDecoration(
-            color: Theme.of(context).cardColor,
-            borderRadius: BorderRadius.all(Radius.circular(13)),
+            color: isIOS ? const Color(0xFF1A1A22) : Theme.of(context).cardColor,
+            borderRadius: BorderRadius.all(Radius.circular(isIOS ? 14 : 13)),
+            border: isIOS
+                ? Border.all(color: Colors.white12, width: 0.7)
+                : null,
           ),
           child: Row(
             children: <Widget>[
@@ -222,7 +225,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                       return AutoSizeTextField(
                         controller: fieldTextEditingController,
                         focusNode: fieldFocusNode,
-                        minFontSize: 18,
+                        minFontSize: isIOS ? 14 : 18,
                         autocorrect: false,
                         enableSuggestions: false,
                         keyboardType: TextInputType.visiblePassword,
@@ -230,14 +233,15 @@ class _ConnectionPageState extends State<ConnectionPage> {
                         onChanged: (String text) {
                           _idController.id = text;
                         },
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontFamily: 'WorkSans',
-                          fontWeight: FontWeight.bold,
-                          fontSize: 30,
-                          color: MyTheme.idColor,
+                          fontWeight: isIOS ? FontWeight.w600 : FontWeight.bold,
+                          fontSize: isIOS ? 19 : 30,
+                          color: isIOS ? Colors.white : MyTheme.idColor,
                         ),
                         decoration: InputDecoration(
                           labelText: translate('Remote ID'),
+                          isDense: isIOS,
                           // hintText: 'Enter your remote ID',
                           border: InputBorder.none,
                           helperStyle: const TextStyle(
@@ -245,11 +249,11 @@ class _ConnectionPageState extends State<ConnectionPage> {
                             fontSize: 16,
                             color: MyTheme.darkGray,
                           ),
-                          labelStyle: const TextStyle(
-                            fontWeight: FontWeight.w600,
-                            fontSize: 16,
+                          labelStyle: TextStyle(
+                            fontWeight: FontWeight.w500,
+                            fontSize: isIOS ? 13 : 16,
                             letterSpacing: 0.2,
-                            color: MyTheme.darkGray,
+                            color: isIOS ? Colors.white54 : MyTheme.darkGray,
                           ),
                         ),
                         inputFormatters: [IDTextInputFormatter()],
@@ -334,15 +338,36 @@ class _ConnectionPageState extends State<ConnectionPage> {
                         },
                         icon: Icon(Icons.clear, color: MyTheme.darkGray)),
                   )),
-              SizedBox(
-                width: 60,
-                height: 60,
-                child: IconButton(
-                  icon: const Icon(Icons.arrow_forward,
-                      color: MyTheme.darkGray, size: 45),
-                  onPressed: onConnect,
-                ),
-              ),
+              isIOS
+                  ? Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: SizedBox(
+                        width: 40,
+                        height: 36,
+                        child: Material(
+                          color: const Color(0xFF2563EB),
+                          borderRadius: BorderRadius.circular(10),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: onConnect,
+                            child: const Icon(
+                              Icons.arrow_forward_rounded,
+                              color: Colors.white,
+                              size: 20,
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                  : SizedBox(
+                      width: 60,
+                      height: 60,
+                      child: IconButton(
+                        icon: const Icon(Icons.arrow_forward,
+                            color: MyTheme.darkGray, size: 45),
+                        onPressed: onConnect,
+                      ),
+                    ),
             ],
           ),
         ),

@@ -1169,8 +1169,9 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
             vertical: compact ? 2 : 3,
           ),
           decoration: BoxDecoration(
-            color: const Color(0xFF2563EB),
+            color: const Color(0x8C000000),
             borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: Colors.white24, width: 0.6),
           ),
           alignment: Alignment.center,
           child: Text(
@@ -1206,9 +1207,9 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
           builder: (context, constraints) {
             final compact =
                 constraints.maxHeight.isFinite && constraints.maxHeight < 64;
-            final cardHeight = compact ? 52.0 : 112.0;
+            final cardHeight = compact ? 52.0 : 126.0;
             final leadingSize = compact ? 28.0 : 32.0;
-            final titleSize = compact ? 13.5 : 16.0;
+            final titleSize = compact ? 13.5 : 17.0;
             return Align(
               alignment: Alignment.center,
               child: SizedBox(
@@ -1218,8 +1219,11 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
                   color: const Color(0xFF17171D),
                   elevation: 0,
                   shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(compact ? 10 : 14),
-                    side: const BorderSide(color: Colors.white12, width: 0.7),
+                    borderRadius: BorderRadius.circular(compact ? 10 : 16),
+                    side: BorderSide(
+                      color: Colors.white.withOpacity(0.16),
+                      width: 0.8,
+                    ),
                   ),
                   clipBehavior: Clip.antiAlias,
                   child: InkWell(
@@ -1253,11 +1257,14 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
                             gradient: LinearGradient(
                               begin: Alignment.topCenter,
                               end: Alignment.bottomCenter,
+                              stops: const [0.0, 0.42, 1.0],
                               colors: [
+                                Colors.black
+                                    .withOpacity(wallpaperFile != null ? 0.50 : 0.14),
                                 Colors.black
                                     .withOpacity(wallpaperFile != null ? 0.18 : 0.08),
                                 Colors.black
-                                    .withOpacity(wallpaperFile != null ? 0.78 : 0.45),
+                                    .withOpacity(wallpaperFile != null ? 0.86 : 0.52),
                               ],
                             ),
                           ),
@@ -1364,19 +1371,41 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
                                           const SizedBox(width: 8),
                                           Container(
                                             padding: const EdgeInsets.symmetric(
-                                                horizontal: 6, vertical: 2),
+                                                horizontal: 7, vertical: 3),
                                             decoration: BoxDecoration(
-                                              color: const Color(0x80000000),
+                                              color: const Color(0x99000000),
                                               borderRadius:
-                                                  BorderRadius.circular(6),
-                                            ),
-                                            child: Text(
-                                              '实测 ${realDelay}ms',
-                                              style: const TextStyle(
-                                                color: Color(0xFF86EFAC),
-                                                fontSize: 10.5,
-                                                fontWeight: FontWeight.w600,
+                                                  BorderRadius.circular(8),
+                                              border: Border.all(
+                                                color: Colors.white12,
+                                                width: 0.5,
                                               ),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Container(
+                                                  width: 5,
+                                                  height: 5,
+                                                  decoration: BoxDecoration(
+                                                    color: realDelay < 60
+                                                        ? const Color(0xFF34D399)
+                                                        : const Color(0xFFFBBF24),
+                                                    shape: BoxShape.circle,
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 5),
+                                                Text(
+                                                  '实测 ${realDelay}ms',
+                                                  style: TextStyle(
+                                                    color: realDelay < 60
+                                                        ? const Color(0xFF86EFAC)
+                                                        : const Color(0xFFFDE68A),
+                                                    fontSize: 10.5,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                                ),
+                                              ],
                                             ),
                                           ),
                                         ],
