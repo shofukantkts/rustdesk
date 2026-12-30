@@ -1035,6 +1035,10 @@ impl Connection {
                 },
                 _ = conn.file_timer.tick() => {
                     if !conn.read_jobs.is_empty() {
+                        if !conn.file && conn.file_transfer.is_none() {
+                            conn.read_jobs.clear();
+                            continue;
+                        }
                         conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
                         match fs::handle_read_jobs(&mut conn.read_jobs, &mut conn.stream).await {
                             Ok(log) => {
@@ -3781,7 +3785,11 @@ impl Connection {
                         }
                     }
                 }
-                Some(message::Union::FileResponse(fr)) => match fr.union {
+                Some(message::Union::FileResponse(fr)) => {
+                    if !self.file && self.file_transfer.is_none() {
+                        return true;
+                    }
+                    match fr.union {
                     Some(file_response::Union::Block(block)) => {
                         self.send_fs(ipc::FS::WriteBlock {
                             id: block.id,
@@ -3812,7 +3820,8 @@ impl Connection {
                         });
                     }
                     _ => {}
-                },
+                }
+                }
                 Some(message::Union::Misc(misc)) => match misc.union {
                     Some(misc::Union::SwitchDisplay(s)) => {
                         self.handle_switch_display(s).await;

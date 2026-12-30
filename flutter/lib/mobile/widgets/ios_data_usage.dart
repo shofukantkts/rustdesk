@@ -40,16 +40,15 @@ class IosDataUsageStore {
   static final IosDataUsageStore instance = IosDataUsageStore._();
 
   Database? _db;
-  bool _opening = false;
+  Future<Database?>? _openFuture;
   final ValueNotifier<int> revision = ValueNotifier<int>(0);
   int _sessionCellularBytes = 0;
   int _sessionWifiBytes = 0;
   int _todayCellularBytes = 0;
   int _todayWifiBytes = 0;
   String _todayKey = _dateKey(DateTime.now());
-  int _pendingCellBytes = 0;
-  int _pendingWifiBytes = 0;
-  String _pendingPeerId = '';
+  final Map<String, ({int cell, int wifi})> _pendingBuckets =
+      <String, ({int cell, int wifi})>{};
   DateTime _lastFlushAt = DateTime.now();
 
   int get sessionCellularBytes => _sessionCellularBytes;
@@ -84,35 +83,37 @@ class IosDataUsageStore {
 
   Future<Database?> _ensureDb() async {
     if (_db != null) return _db;
-    if (_opening) return null;
-    _opening = true;
-    try {
-      final dbDir = await getDatabasesPath();
-      final dbPath = p.join(dbDir, 'ios_data_usage.db');
-      final db = await openDatabase(
-        dbPath,
-        version: 1,
-        onCreate: (db, _) async {
-          await db.execute('''
-            CREATE TABLE usage_daily (
-              date TEXT NOT NULL,
-              peer_id TEXT NOT NULL,
-              cellular_bytes INTEGER NOT NULL DEFAULT 0,
-              wifi_bytes INTEGER NOT NULL DEFAULT 0,
-              PRIMARY KEY (date, peer_id)
-            )
-          ''');
-        },
-      );
-      _db = db;
-      await _reloadToday();
-      return db;
-    } catch (e) {
-      debugPrint('IosDataUsageStore open failed: $e');
-      return null;
-    } finally {
-      _opening = false;
-    }
+    if (_openFuture != null) return _openFuture!;
+    _openFuture = () async {
+      try {
+        final dbDir = await getDatabasesPath();
+        final dbPath = p.join(dbDir, 'ios_data_usage.db');
+        final db = await openDatabase(
+          dbPath,
+          version: 1,
+          onCreate: (db, _) async {
+            await db.execute('''
+              CREATE TABLE usage_daily (
+                date TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                cellular_bytes INTEGER NOT NULL DEFAULT 0,
+                wifi_bytes INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (date, peer_id)
+              )
+            ''');
+          },
+        );
+        _db = db;
+        await _reloadToday();
+        return db;
+      } catch (e) {
+        debugPrint('IosDataUsageStore open failed: $e');
+        return null;
+      } finally {
+        _openFuture = null;
+      }
+    }();
+    return _openFuture!;
   }
 
   Future<void> _reloadToday() async {
@@ -153,16 +154,17 @@ class IosDataUsageStore {
       _todayCellularBytes = 0;
       _todayWifiBytes = 0;
     }
+    final bucketKey = '$key|${peerId.isEmpty ? 'unknown' : peerId}';
+    final prev = _pendingBuckets[bucketKey] ?? (cell: 0, wifi: 0);
     if (isCellular) {
       _sessionCellularBytes += bytes;
       _todayCellularBytes += bytes;
-      _pendingCellBytes += bytes;
+      _pendingBuckets[bucketKey] = (cell: prev.cell + bytes, wifi: prev.wifi);
     } else {
       _sessionWifiBytes += bytes;
       _todayWifiBytes += bytes;
-      _pendingWifiBytes += bytes;
+      _pendingBuckets[bucketKey] = (cell: prev.cell, wifi: prev.wifi + bytes);
     }
-    _pendingPeerId = peerId;
     revision.value++;
     if (now.difference(_lastFlushAt) >= const Duration(seconds: 10)) {
       unawaited(flush());
@@ -170,29 +172,44 @@ class IosDataUsageStore {
   }
 
   Future<void> flush() async {
-    final cell = _pendingCellBytes;
-    final wifi = _pendingWifiBytes;
-    final peerId = _pendingPeerId;
-    if (cell <= 0 && wifi <= 0) return;
-    _pendingCellBytes = 0;
-    _pendingWifiBytes = 0;
-    _lastFlushAt = DateTime.now();
+    if (_pendingBuckets.isEmpty) return;
     final db = await _ensureDb();
     if (db == null) return;
-    final key = _dateKey(DateTime.now());
+    final snapshot = Map<String, ({int cell, int wifi})>.from(_pendingBuckets);
+    _lastFlushAt = DateTime.now();
     try {
       await db.transaction((txn) async {
-        await txn.rawInsert(
-          '''
-          INSERT INTO usage_daily (date, peer_id, cellular_bytes, wifi_bytes)
-          VALUES (?, ?, ?, ?)
-          ON CONFLICT(date, peer_id) DO UPDATE SET
-            cellular_bytes = cellular_bytes + excluded.cellular_bytes,
-            wifi_bytes = wifi_bytes + excluded.wifi_bytes
-          ''',
-          [key, peerId.isEmpty ? 'unknown' : peerId, cell, wifi],
-        );
+        for (final entry in snapshot.entries) {
+          final sep = entry.key.indexOf('|');
+          final dateKey = sep > 0 ? entry.key.substring(0, sep) : _todayKey;
+          final peerId = sep > 0 ? entry.key.substring(sep + 1) : 'unknown';
+          await txn.rawInsert(
+            '''
+            INSERT INTO usage_daily (date, peer_id, cellular_bytes, wifi_bytes)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(date, peer_id) DO UPDATE SET
+              cellular_bytes = cellular_bytes + excluded.cellular_bytes,
+              wifi_bytes = wifi_bytes + excluded.wifi_bytes
+            ''',
+            [dateKey, peerId, entry.value.cell, entry.value.wifi],
+          );
+        }
       });
+      // Deduct only the bytes that were actually committed.
+      for (final entry in snapshot.entries) {
+        final cur = _pendingBuckets[entry.key];
+        if (cur == null) continue;
+        final remCell = cur.cell - entry.value.cell;
+        final remWifi = cur.wifi - entry.value.wifi;
+        if (remCell <= 0 && remWifi <= 0) {
+          _pendingBuckets.remove(entry.key);
+        } else {
+          _pendingBuckets[entry.key] = (
+            cell: remCell < 0 ? 0 : remCell,
+            wifi: remWifi < 0 ? 0 : remWifi,
+          );
+        }
+      }
     } catch (e) {
       debugPrint('IosDataUsageStore flush failed: $e');
     }

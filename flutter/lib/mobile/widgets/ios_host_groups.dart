@@ -34,12 +34,24 @@ class HostChannel {
     required this.label,
     required this.isDirectAddress,
     this.lastRealDelayMs,
+    this.lastRealDelayAtMs,
   });
 
   final String peerId;
   final String label;
   final bool isDirectAddress;
   final int? lastRealDelayMs;
+  final int? lastRealDelayAtMs;
+
+  int? get freshRealDelayMs {
+    final ms = lastRealDelayMs;
+    final at = lastRealDelayAtMs;
+    if (ms == null || ms <= 0) return null;
+    if (at == null) return null;
+    final ageMs = DateTime.now().millisecondsSinceEpoch - at;
+    if (ageMs < 0 || ageMs > 5 * 60 * 1000) return null;
+    return ms;
+  }
 
   factory HostChannel.fromJson(Map<String, dynamic> json) {
     final peerId = (json['peerId'] ?? '').toString().trim();
@@ -49,6 +61,10 @@ class HostChannel {
     final realDelay = rawRealDelay is int
         ? rawRealDelay
         : int.tryParse((rawRealDelay ?? '').toString());
+    final rawRealDelayAt = json['lastRealDelayAtMs'];
+    final realDelayAt = rawRealDelayAt is int
+        ? rawRealDelayAt
+        : int.tryParse((rawRealDelayAt ?? '').toString());
     return HostChannel(
       peerId: peerId,
       label: rawLabel.isEmpty ? inferHostChannelLabel(peerId) : rawLabel,
@@ -56,6 +72,8 @@ class HostChannel {
           direct is bool ? direct : _parseDirectHostAddress(peerId) != null,
       lastRealDelayMs:
           realDelay != null && realDelay > 0 ? realDelay : null,
+      lastRealDelayAtMs:
+          realDelayAt != null && realDelayAt > 0 ? realDelayAt : null,
     );
   }
 
@@ -64,17 +82,20 @@ class HostChannel {
         'label': label,
         'isDirectAddress': isDirectAddress,
         if (lastRealDelayMs != null) 'lastRealDelayMs': lastRealDelayMs,
+        if (lastRealDelayAtMs != null) 'lastRealDelayAtMs': lastRealDelayAtMs,
       };
 
   HostChannel copyWith({
     String? label,
     int? lastRealDelayMs,
+    int? lastRealDelayAtMs,
   }) =>
       HostChannel(
         peerId: peerId,
         label: label ?? this.label,
         isDirectAddress: isDirectAddress,
         lastRealDelayMs: lastRealDelayMs ?? this.lastRealDelayMs,
+        lastRealDelayAtMs: lastRealDelayAtMs ?? this.lastRealDelayAtMs,
       );
 }
 
@@ -612,52 +633,9 @@ class IosHostGroups extends ChangeNotifier {
       return;
     }
 
-    HostGroup? matching;
-    final hostnameGroupId = 'host:$normalized';
-    matching = groupById(hostnameGroupId);
-    if (matching == null) {
-      for (final group in _groups) {
-        if (group.channels.any(
-          (channel) => _hostnames[channel.peerId] == normalized,
-        )) {
-          matching = group;
-          break;
-        }
-      }
-    }
-    if (matching != null) {
-      _replaceGroup(matching.copyWith(
-        channels: [...matching.channels, _newChannel(peerId)],
-        lastSuccessfulPeerId: peerId,
-      ));
-      notifyListeners();
-      await _persist();
-      return;
-    }
-
-    final matchingPeers = _hostnames.entries
-        .where(
-          (entry) => entry.key != peerId && entry.value == normalized,
-        )
-        .map((entry) => entry.key)
-        .toList(growable: false);
-    if (matchingPeers.isNotEmpty) {
-      final group = HostGroup(
-        id: _newGroupId(peerId, hostname),
-        displayName: hostname.trim(),
-        channels: [
-          for (final matchingPeerId in matchingPeers)
-            _newChannel(matchingPeerId),
-          _newChannel(peerId),
-        ],
-        lastSuccessfulPeerId: peerId,
-      );
-      _groups.add(group);
-      notifyListeners();
-      await _persist();
-      return;
-    }
-
+    // Do not auto-merge distinct peers solely by hostname (two hosts can share
+    // a generic name like "Windows" or "Linux"). Users merge explicitly via the
+    // channel sheet.
     if (previousHostname != normalized) {
       notifyListeners();
       await _persist();
@@ -683,7 +661,10 @@ class IosHostGroups extends ChangeNotifier {
     if (!significantChange && !stale) return;
     _lastRealDelayPersistAt[peerId] = now;
     final updatedChannels = [...group.channels];
-    updatedChannels[idx] = current.copyWith(lastRealDelayMs: delayMs);
+    updatedChannels[idx] = current.copyWith(
+      lastRealDelayMs: delayMs,
+      lastRealDelayAtMs: now.millisecondsSinceEpoch,
+    );
     _replaceGroup(group.copyWith(channels: updatedChannels));
     notifyListeners();
     await _persist();
@@ -776,7 +757,15 @@ class IosHostGroups extends ChangeNotifier {
     final reachable = probes
         .where((probe) => probe.state == HostProbeState.reachable)
         .toList(growable: false)
-      ..sort((left, right) => (left.rttMs ?? 0).compareTo(right.rttMs ?? 0));
+      ..sort((left, right) {
+        final rankCompare = _channelPriorityRank(left.channel)
+            .compareTo(_channelPriorityRank(right.channel));
+        if (rankCompare != 0) return rankCompare;
+        final leftLast = left.channel.peerId == group.lastSuccessfulPeerId;
+        final rightLast = right.channel.peerId == group.lastSuccessfulPeerId;
+        if (leftLast != rightLast) return leftLast ? -1 : 1;
+        return (left.rttMs ?? 0).compareTo(right.rttMs ?? 0);
+      });
     if (reachable.isNotEmpty) {
       final probe = reachable.first;
       return HostChannelChoice(
@@ -791,10 +780,13 @@ class IosHostGroups extends ChangeNotifier {
   HostChannelChoice _fallbackChoice(HostGroup group) {
     HostChannel? selected;
     for (final channel in group.channels) {
-      if (channel.peerId == group.lastSuccessfulPeerId) {
+      if (!channel.isDirectAddress) {
         selected = channel;
         break;
       }
+    }
+    if (selected == null && last != null) {
+      selected = last;
     }
     return HostChannelChoice(
       channel: selected ?? group.channels.first,
@@ -1177,7 +1169,7 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
             .where((c) => c.peerId == group.lastSuccessfulPeerId)
             .cast<HostChannel?>()
             .firstWhere((_) => true, orElse: () => null);
-        final realDelay = lastChannel?.lastRealDelayMs;
+        final realDelay = lastChannel?.freshRealDelayMs;
         return LayoutBuilder(
           builder: (context, constraints) {
             final compact =
@@ -1591,9 +1583,8 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
   }
 
   String _probeLabel(HostChannel channel) {
-    final realPart = channel.lastRealDelayMs != null
-        ? ' · 实测 ${channel.lastRealDelayMs}ms'
-        : '';
+    final freshReal = channel.freshRealDelayMs;
+    final realPart = freshReal != null ? ' · 实测 ${freshReal}ms' : '';
     if (!channel.isDirectAddress) return '回退$realPart';
     if (_probingChannels.contains(channel.peerId) ||
         (_probing && !_probes.containsKey(channel.peerId))) {
@@ -1603,7 +1594,7 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
     if (probe == null) return '未测速';
     switch (probe.state) {
       case HostProbeState.reachable:
-        return '探活 ${probe.rttMs}ms$realPart';
+        return '端口可达 ${probe.rttMs}ms$realPart';
       case HostProbeState.unreachable:
         return '不可达';
       case HostProbeState.fallback:

@@ -140,6 +140,7 @@ class _RawTouchGestureDetectorRegionState
   Future<void> _iosLongPressDragChain = Future.value();
   Offset _iosLastLongPressDragPos = Offset.zero;
   final Set<int> _iosActivePointers = <int>{};
+  final Set<int> _iosPanConsumedPointers = <int>{};
   int _iosTapCount = 0;
   DateTime? _iosPointerDownAt;
   Offset? _iosPointerDownPos;
@@ -393,11 +394,18 @@ class _RawTouchGestureDetectorRegionState
   void _onIosPointerUp(PointerUpEvent e) {
     if (!isIOS) return;
     _iosActivePointers.remove(e.pointer);
+    final wasPanConsumed = _iosPanConsumedPointers.remove(e.pointer);
     if (_iosActivePointers.isEmpty) {
       scheduleMicrotask(_resetIosMultiFingerGesture);
     }
     _endIosLongPressDrag();
     if (!_iosHandleSinglePointerTap()) return;
+    if (wasPanConsumed) {
+      _iosPointerDownAt = null;
+      _iosPointerDownPos = null;
+      _iosPointerMaxTravel = 0;
+      return;
+    }
     final downAt = _iosPointerDownAt;
     final downPos = _iosPointerDownPos;
     final previousMaxTravel = _iosPointerMaxTravel;
@@ -433,8 +441,10 @@ class _RawTouchGestureDetectorRegionState
         lastUp == null ? null : now.difference(lastUp).inMilliseconds;
     final nearLast = lastUp != null &&
         (e.localPosition - _iosLastTapUpPos).distance <= 28.0;
-    final continuesChain =
-        _iosTapCount > 0 && gapMs != null && gapMs <= 650 && nearLast;
+    final continuesChain = _iosTapCount > 0 &&
+        gapMs != null &&
+        gapMs <= _iosMultiTapWindow.inMilliseconds &&
+        nearLast;
     if (_iosTapCount > 0 && !continuesChain) {
       _flushIosClickChain();
     }
@@ -463,6 +473,7 @@ class _RawTouchGestureDetectorRegionState
   void _onIosPointerCancel(PointerCancelEvent e) {
     if (!isIOS) return;
     _iosActivePointers.remove(e.pointer);
+    _iosPanConsumedPointers.remove(e.pointer);
     _endIosLongPressDrag();
     _resetIosMultiFingerGesture();
     if (_iosHandleSinglePointerTap()) {
@@ -801,6 +812,7 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (isIOS) {
+      _iosPanConsumedPointers.addAll(_iosActivePointers);
       _flushIosClickChain();
       await _iosClickChain;
     }
@@ -838,6 +850,7 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (isIOS) {
+      _iosPanConsumedPointers.addAll(_iosActivePointers);
       _flushIosClickChain();
       await _iosClickChain;
     }

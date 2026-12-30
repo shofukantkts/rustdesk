@@ -158,6 +158,11 @@ private final class IosPipController: NSObject,
       return false
     }
 
+    guard controller.isPictureInPicturePossible else {
+      notifyState(false)
+      return false
+    }
+
     controller.startPictureInPicture()
     return true
   }

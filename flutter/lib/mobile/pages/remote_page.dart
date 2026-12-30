@@ -279,25 +279,47 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     _iosWallpaperSyncTried = true;
     unawaited(() async {
-      final primaryKey = group?.id ?? widget.id;
-      final dest =
-          await IosWallpaperCache.instance.targetPathForKey(primaryKey);
-      if (dest == null || gFFI.closed) return;
+      final jobId = JobController.jobID.next();
+      final tmpDir = io.Directory(
+          '${io.Directory.systemTemp.path}/rustdesk_wp_$jobId');
+      final dest = '${tmpDir.path}/wallpaper_b.jpg';
       try {
-        final jobId = JobController.jobID.next();
+        tmpDir.createSync(recursive: true);
+        final remoteEntry = Entry()
+          ..name = 'wallpaper_b.jpg'
+          ..path = '/usr/share/backgrounds/bing/wallpaper_b.jpg'
+          ..entryType = 4;
+        final trackedId =
+            gFFI.fileModel.jobController.addTransferJob(remoteEntry, true);
         await bind.sessionSendFiles(
           sessionId: sessionId,
-          actId: jobId,
-          path: '/usr/share/backgrounds/bing/wallpaper_b.jpg',
+          actId: trackedId,
+          path: remoteEntry.path,
           to: dest,
           fileNum: 0,
           includeHidden: false,
           isRemote: true,
           isDir: false,
         );
-        // Wait briefly for the transfer to write, then reload cache.
-        await Future.delayed(const Duration(seconds: 4));
-        await IosWallpaperCache.instance.ensureLoaded();
+        // Poll the actual transfer job instead of guessing with a fixed sleep.
+        var done = false;
+        for (var i = 0; i < 60; i++) {
+          if (gFFI.closed || _iosDisposed) return;
+          await Future.delayed(const Duration(milliseconds: 500));
+          final idx = gFFI.fileModel.jobController.getJob(trackedId);
+          if (idx == -1) continue;
+          final state = gFFI.fileModel.jobController.jobTable[idx].state;
+          if (state == JobState.done) {
+            done = true;
+            break;
+          }
+          if (state == JobState.error) {
+            return;
+          }
+        }
+        if (!done || gFFI.closed || _iosDisposed) return;
+        // Do not overwrite if user selected a custom wallpaper meanwhile.
+        if (IosWallpaperCache.instance.fileForKeys(keys) != null) return;
         final file = io.File(dest);
         if (file.existsSync() && file.lengthSync() > 0) {
           await IosWallpaperCache.instance.saveCustomFile(
@@ -307,6 +329,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         }
       } catch (e) {
         debugPrint('Sync Linux wallpaper skipped: $e');
+      } finally {
+        try {
+          if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+        } catch (_) {}
       }
     }());
   }
@@ -2790,14 +2816,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     openKeyboard();
                   },
                   onShowDesktop: () {
-                    _startIosQuickBarAutoCollapse();
+                    _iosQuickBarAutoCollapseTimer?.cancel();
+                    _iosQuickBarAutoCollapseTimer = null;
                     sendIosShowDesktop(
                       inputModel,
                       isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
                     );
                   },
                   onSwitchWindows: () {
-                    _startIosQuickBarAutoCollapse();
+                    _iosQuickBarAutoCollapseTimer?.cancel();
+                    _iosQuickBarAutoCollapseTimer = null;
                     sendIosOverview(
                       inputModel,
                       isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,

@@ -383,7 +383,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     (drop_total as f32 * 100.0 / recv_total as f32).clamp(0.0, 100.0)
                                 ))
                             } else {
-                                Some("0.0%".to_string())
+                                None
                             };
                             self.fps_control(direct, fps.clone());
                             let chroma = self.chroma.read().unwrap().clone();

@@ -145,14 +145,17 @@ class _IosStatusHudState extends State<IosStatusHud> {
 
   String _transportLabel() {
     final direct = widget.ffiModel.direct;
+    final streamType = widget.ffiModel.cachedPeerData.streamType.trim();
     final channel = widget.channelLabel;
     final path = channel.isNotEmpty
-        ? (channel == 'LAN' && direct == true ? 'UDP LAN' : channel)
-        : (direct == true
-            ? 'DIRECT'
-            : direct == false
-                ? 'RELAY'
-                : 'CONN');
+        ? (streamType.isNotEmpty ? '$streamType $channel' : channel)
+        : (streamType.isNotEmpty
+            ? streamType
+            : direct == true
+                ? 'DIRECT'
+                : direct == false
+                    ? 'RELAY'
+                    : 'CONN');
     final codec = widget.qualityMonitorModel.data.codecFormat;
     if (codec != null && codec.isNotEmpty) {
       return '$path · $codec';

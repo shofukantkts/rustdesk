@@ -204,6 +204,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     setState(() => _sending = true);
     var started = 0;
     try {
+      final batch = <({String path, String name, int jobId})>[];
       for (final item in picked) {
         if (item is! Map) continue;
         final path = item['path'];
@@ -223,11 +224,19 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
           ..entryType = 4;
         final jobId = _jobController.addTransferJob(entry, false);
         _trackedJobIds.insert(0, jobId);
+        batch.add((path: path, name: fileName, jobId: jobId));
+      }
+      if (batch.isNotEmpty) {
+        _jobController.registerTransferConflictBatch(
+          batch.map((item) => item.jobId).toList(growable: false),
+        );
+      }
+      for (final item in batch) {
         await bind.sessionSendFiles(
           sessionId: widget.ffi.sessionId,
-          actId: jobId,
-          path: path,
-          to: PathUtil.join(targetDir, fileName, _isWindows),
+          actId: item.jobId,
+          path: item.path,
+          to: PathUtil.join(targetDir, item.name, _isWindows),
           fileNum: 0,
           includeHidden: false,
           isRemote: false,
@@ -251,18 +260,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     HapticFeedback.lightImpact();
     try {
       final tmpBase = await getTemporaryDirectory();
-      final exportDir = Directory('${tmpBase.path}/rustdesk_downloads');
-      if (!exportDir.existsSync()) {
-        exportDir.createSync(recursive: true);
-      }
       final safeName = entry.name.replaceAll('/', '_').replaceAll('\\', '_');
-      final localPath = '${exportDir.path}/$safeName';
-      final f = File(localPath);
-      if (f.existsSync()) {
-        try {
-          f.deleteSync();
-        } catch (_) {}
-      }
       final remoteEntry = Entry()
         ..name = entry.name
         ..path = entry.path.isNotEmpty
@@ -271,6 +269,11 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
         ..size = entry.size
         ..entryType = entry.entryType;
       final jobId = _jobController.addTransferJob(remoteEntry, true);
+      final exportDir = Directory('${tmpBase.path}/rustdesk_downloads/$jobId');
+      if (!exportDir.existsSync()) {
+        exportDir.createSync(recursive: true);
+      }
+      final localPath = '${exportDir.path}/$safeName';
       _trackedJobIds.insert(0, jobId);
       _pendingExports[jobId] = _PendingExport(
         jobId: jobId,
@@ -295,16 +298,18 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     }
   }
 
+  bool _exportInFlight = false;
+
   void _checkPendingExports() {
-    if (!mounted || _pendingExports.isEmpty) return;
+    if (!mounted || _pendingExports.isEmpty || _exportInFlight) return;
     for (final pending in _pendingExports.values.toList()) {
       if (pending.exported || pending.failed) continue;
       final idx = _jobController.getJob(pending.jobId);
       if (idx == -1) continue;
       final job = _jobController.jobTable[idx];
       if (job.state == JobState.done) {
-        pending.exported = true;
-        _exportToFiles(pending.localPath, pending.fileName);
+        _exportToFiles(pending);
+        break;
       } else if (job.state == JobState.error) {
         pending.failed = true;
         pending.error = job.err;
@@ -316,23 +321,26 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     }
   }
 
-  Future<void> _exportToFiles(String localPath, String fileName) async {
-    if (!mounted || widget.ffi.closed) return;
+  Future<void> _exportToFiles(_PendingExport pending) async {
+    if (!mounted || widget.ffi.closed || _exportInFlight) return;
+    _exportInFlight = true;
     final ffiModel = widget.ffi.ffiModel;
     ffiModel.beginIosDocumentPicker();
     try {
       final ok = await widget.filesChannel.invokeMethod<bool>(
         'exportFileToFiles',
-        {'path': localPath},
+        {'path': pending.localPath},
       );
       if (!mounted) return;
       if (ok == true) {
-        showToast('已保存到「文件」：$fileName');
+        pending.exported = true;
+        showToast('已保存到「文件」：${pending.fileName}');
       }
     } catch (e) {
       debugPrint('exportFileToFiles failed: $e');
       if (mounted) showToast('导出到「文件」失败');
     } finally {
+      _exportInFlight = false;
       ffiModel.endIosDocumentPicker();
       if (mounted) setState(() {});
     }
@@ -432,8 +440,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                       pending != null) ...[
                     const SizedBox(width: 6),
                     InkWell(
-                      onTap: () =>
-                          _exportToFiles(pending.localPath, pending.fileName),
+                      onTap: () => _exportToFiles(pending),
                       child: const Padding(
                         padding:
                             EdgeInsets.symmetric(horizontal: 6, vertical: 2),
