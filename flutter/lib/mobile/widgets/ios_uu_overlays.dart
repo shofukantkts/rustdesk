@@ -144,23 +144,51 @@ class _IosStatusHudState extends State<IosStatusHud> {
   }
 
   String _transportLabel() {
-    final direct = widget.ffiModel.direct;
-    final streamType = widget.ffiModel.cachedPeerData.streamType.trim();
-    final channel = widget.channelLabel;
-    final path = channel.isNotEmpty
-        ? (streamType.isNotEmpty ? '$streamType $channel' : channel)
-        : (streamType.isNotEmpty
-            ? streamType
-            : direct == true
-                ? 'DIRECT'
-                : direct == false
-                    ? 'RELAY'
-                    : 'CONN');
+    final ffiModel = widget.ffiModel;
+    final direct = ffiModel.direct;
+    final secure = ffiModel.secure;
+    final streamType = ffiModel.cachedPeerData.streamType.trim();
+    final upper = streamType.toUpperCase();
+    String path;
+    if (upper.startsWith('WEBRTC')) {
+      if (direct == false) {
+        path = 'ICE 中继';
+      } else if (upper.contains('IPV6')) {
+        path = 'WebRTC 直连 · IPv6';
+      } else {
+        path = 'WebRTC 直连';
+      }
+    } else if (upper.contains('IPV6')) {
+      path = 'IPv6/KCP';
+    } else if (upper == 'UDP') {
+      path = 'UDP/KCP';
+    } else if (upper == 'RELAY' || upper == 'WEBSOCKET') {
+      path = 'RustDesk 中继';
+    } else if (upper == 'TCP') {
+      path = direct == false ? 'RustDesk 中继' : 'TCP 直连';
+    } else if (streamType.isNotEmpty) {
+      path = streamType;
+    } else if (direct == true) {
+      path = '直连';
+    } else if (direct == false) {
+      path = 'RustDesk 中继';
+    } else {
+      path = '连接中';
+    }
+    if (secure == false) {
+      path = '$path · 未加密';
+    }
     final codec = widget.qualityMonitorModel.data.codecFormat;
     if (codec != null && codec.isNotEmpty) {
       return '$path · $codec';
     }
     return path;
+  }
+
+  String? _entryLabel() {
+    final channel = widget.channelLabel.trim();
+    if (channel.isEmpty || channel == 'ID') return null;
+    return '入口 $channel';
   }
 
   Widget _line(String text, {Color color = _textColor}) {
@@ -190,6 +218,7 @@ class _IosStatusHudState extends State<IosStatusHud> {
           final d = qm.data;
           final delayText = d.delay == null ? '- ms' : '${d.delay} ms';
           final bitrateText = _formatBitrate(d.targetBitrate);
+          final entryText = _entryLabel();
 
           return IgnorePointer(
             child: Padding(
@@ -200,11 +229,12 @@ class _IosStatusHudState extends State<IosStatusHud> {
                 children: [
                   _line(_formatElapsed(_stopwatch.elapsed)),
                   _line(_transportLabel()),
+                  if (entryText != null) _line(entryText),
                   if (d.fps != null && d.fps!.isNotEmpty) _line('${d.fps} fps'),
                   if (d.speed != null && d.speed!.isNotEmpty) _line(d.speed!),
                   _line(delayText, color: _delayColor(d.delay)),
                   _line('Tgt $bitrateText'),
-                  _line('Loss ${d.loss == null || d.loss!.isEmpty ? '—' : d.loss}'),
+                  _line('丢帧 ${d.loss == null || d.loss!.isEmpty ? '—' : d.loss}'),
                   if (d.chroma != null && d.chroma!.isNotEmpty) _line(d.chroma!),
                   if (widget.networkLabel.isNotEmpty) _line(widget.networkLabel),
                 ],

@@ -48,7 +48,7 @@ use hbb_common::{
     anyhow::{anyhow, Context},
     bail,
     config::{
-        self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
+        self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution, TransferSerde,
         CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
     },
     futures::future::{select_ok, BoxFuture, FutureExt},
@@ -1014,11 +1014,18 @@ impl Client {
                         } else {
                             peer_nat_type = ph.nat_type();
                             is_local = ph.is_local();
+                            let has_signed_id_pk = !ph.pk.is_empty();
                             signed_id_pk = ph.pk.into();
                             relay_server = ph.relay_server;
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
+                            log::info!(
+                                "P2P handshake response: type=PunchHoleResponse, peer={}, punch_type={}, signed_id_pk={}",
+                                peer,
+                                punch_type,
+                                has_signed_id_pk
+                            );
                             let s = udp.0.take();
                             if udp_nat_port > 0 && ph.is_udp && s.is_some() {
                                 if let Some(s) = s {
@@ -1041,10 +1048,13 @@ impl Client {
                         }
                     }
                     Some(rendezvous_message::Union::RelayResponse(rr)) => {
+                        let has_signed_id_pk = !rr.pk().is_empty();
                         log::info!(
-                            "relay requested from peer, time used: {:?}, relay_server: {}",
+                            "P2P handshake response: type=RelayResponse, peer={}, relay_server={}, signed_id_pk={}, time_used={:?}",
+                            peer,
+                            rr.relay_server,
+                            has_signed_id_pk,
                             start.elapsed(),
-                            rr.relay_server
                         );
                         start = Instant::now();
                         let mut connect_futures = Vec::new();
@@ -1250,6 +1260,15 @@ impl Client {
                                 let _ = guard.into_inner();
                             }
                         }
+                        log::info!(
+                            "P2P handshake result: response=RelayResponse, peer={}, winner={}, signed_id_pk_present={}, server_signed_pk_verified={}, secure={}, direct={}",
+                            peer,
+                            typ,
+                            has_signed_id_pk,
+                            pk.is_some(),
+                            conn.is_secured(),
+                            direct
+                        );
                         return Ok((
                             (conn, direct, pk, kcp, typ),
                             (feedback, rendezvous_server),
@@ -1417,6 +1436,7 @@ impl Client {
         // Guard the offerer for the whole of connect(): any early return — cancellation during the
         // awaits below, the relay override, or a secure_connection failure — closes its pc via the
         // guard's drop. Disarmed only once WebRTC is the confirmed winning, secured transport.
+        let has_signed_id_pk = !signed_id_pk.is_empty();
         let mut webrtc_guard = webrtc_offerer.map(OffererGuard::new);
         let direct_failures = interface.get_lch().read().unwrap().direct_failures;
         let mut connect_timeout = 0;
@@ -1638,6 +1658,15 @@ impl Client {
             }
         }
         log::debug!("{} punch secure_connection ok", punch_type);
+        log::info!(
+            "P2P handshake result: response=PunchHoleResponse, peer={}, winner={}, signed_id_pk_present={}, server_signed_pk_verified={}, secure={}, direct={}",
+            peer_id,
+            typ,
+            has_signed_id_pk,
+            pk.is_some(),
+            conn.is_secured(),
+            direct
+        );
         Ok((conn, direct, pk, kcp, typ))
     }
 
@@ -1662,21 +1691,48 @@ impl Client {
         // binding is possible at all; WebRTC then proceeds like TCP's non-secure fallback —
         // DTLS-encrypted but reported unsecured. TCP/UDP/relay keep their existing behavior.
         let is_webrtc = conn.is_webrtc();
+        let has_signed_id_pk = !signed_id_pk.is_empty();
+        log::info!(
+            "P2P handshake verify: peer={}, webrtc={}, signed_id_pk_present={}, rs_pk_present={}",
+            peer_id,
+            is_webrtc,
+            has_signed_id_pk,
+            rs_pk.is_some()
+        );
         let mut sign_pk = None;
         let mut option_pk = None;
-        if !signed_id_pk.is_empty() {
+        let mut signed_id_result = if has_signed_id_pk {
+            "not_checked"
+        } else {
+            "absent"
+        };
+        if has_signed_id_pk {
             if let Some(rs_pk) = rs_pk {
                 if let Ok((id, pk)) = decode_id_pk(&signed_id_pk, &rs_pk) {
                     if id == peer_id {
                         sign_pk = Some(sign::PublicKey(pk));
                         option_pk = Some(pk.to_vec());
+                        signed_id_result = "verified";
+                    } else {
+                        signed_id_result = "id_mismatch";
                     }
+                } else {
+                    signed_id_result = "invalid";
                 }
+            } else {
+                signed_id_result = "rs_pk_unavailable";
             }
             if sign_pk.is_none() {
                 log::error!("Handshake failed: invalid public key from rendezvous server");
             }
         }
+        log::info!(
+            "P2P handshake verify: peer={}, signed_id_pk_present={}, result={}, server_signed_pk_verified={}",
+            peer_id,
+            has_signed_id_pk,
+            signed_id_result,
+            sign_pk.is_some()
+        );
         let sign_pk = match sign_pk {
             Some(v) => v,
             None => {
@@ -1685,6 +1741,11 @@ impl Client {
                 // non-secure path with is_secured() false: bailing would only move the session to
                 // a relay that fails the same check and then runs in plaintext.
                 // send an empty message out in case server is setting up secure and waiting for first message
+                log::info!(
+                    "P2P handshake verify result: peer={}, signed_id_pk={}, trusted_identity=false, secure=false",
+                    peer_id,
+                    has_signed_id_pk
+                );
                 conn.send(&Message::new()).await?;
                 return Ok(option_pk);
             }
@@ -1702,9 +1763,19 @@ impl Client {
                                 // rendezvous/relay MITM that swaps SDPs. Fail closed.
                                 if is_webrtc {
                                     let actual_fp = conn.dtls_fingerprint(false).await.ok_or_else(
-                                        || anyhow!("WebRTC DTLS fingerprint unavailable"),
+                                        || {
+                                            log::warn!(
+                                                "P2P handshake verify result: peer={}, signed_id=true, peer_id_match=true, dtls_bound=false, secure=false",
+                                                peer_id
+                                            );
+                                            anyhow!("WebRTC DTLS fingerprint unavailable")
+                                        },
                                     )?;
                                     if !dtls_fingerprint_bound(&signed_fp, &actual_fp) {
+                                        log::warn!(
+                                            "P2P handshake verify result: peer={}, signed_id=true, peer_id_match=true, dtls_bound=false, secure=false",
+                                            peer_id
+                                        );
                                         bail!("WebRTC DTLS fingerprint not bound to peer identity (possible MITM)");
                                     }
                                 }
@@ -1718,39 +1789,86 @@ impl Client {
                                 });
                                 timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
                                 conn.set_key(key);
+                                if is_webrtc {
+                                    log::info!(
+                                        "P2P handshake verify result: peer={}, signed_id=true, peer_id_match=true, dtls_bound=true, secure=true",
+                                        peer_id
+                                    );
+                                } else {
+                                    log::info!(
+                                        "P2P handshake verify result: peer={}, signed_id=true, peer_id_match=true, secure=true",
+                                        peer_id
+                                    );
+                                }
                             } else {
                                 if is_webrtc {
+                                    log::warn!(
+                                        "P2P handshake verify result: peer={}, signed_id=true, peer_id_match=false, secure=false",
+                                        peer_id
+                                    );
                                     bail!("WebRTC handshake id mismatch (possible MITM)");
                                 }
                                 log::error!("Handshake failed: sign failure");
+                                log::warn!(
+                                    "P2P handshake verify result: peer={}, signed_id=true, peer_id_match=false, secure=false",
+                                    peer_id
+                                );
                                 conn.send(&Message::new()).await?;
                             }
                         } else {
                             if is_webrtc {
+                                log::warn!(
+                                    "P2P handshake verify result: peer={}, signed_id=true, decode=false, secure=false",
+                                    peer_id
+                                );
                                 bail!("WebRTC peer identity could not be verified (refusing unbound channel)");
                             }
                             // fall back to non-secure connection in case pk mismatch
                             log::info!("pk mismatch, fall back to non-secure");
+                            log::warn!(
+                                "P2P handshake verify result: peer={}, signed_id=true, decode=false, secure=false",
+                                peer_id
+                            );
                             let mut msg_out = Message::new();
                             msg_out.set_public_key(PublicKey::new());
                             conn.send(&msg_out).await?;
                         }
                     } else {
                         if is_webrtc {
+                            log::warn!(
+                                "P2P handshake verify result: peer={}, message=unexpected, secure=false",
+                                peer_id
+                            );
                             bail!("WebRTC handshake received an unexpected message type");
                         }
                         log::error!("Handshake failed: invalid message type");
+                        log::warn!(
+                            "P2P handshake verify result: peer={}, message=unexpected, secure=false",
+                            peer_id
+                        );
                         conn.send(&Message::new()).await?;
                     }
                 } else {
                     if is_webrtc {
+                        log::warn!(
+                            "P2P handshake verify result: peer={}, message=malformed, secure=false",
+                            peer_id
+                        );
                         bail!("WebRTC handshake received a malformed message");
                     }
                     log::error!("Handshake failed: invalid message format");
+                    log::warn!(
+                        "P2P handshake verify result: peer={}, message=malformed, secure=false",
+                        peer_id
+                    );
                     conn.send(&Message::new()).await?;
                 }
             }
             None => {
+                log::warn!(
+                    "P2P handshake verify result: peer={}, result=reset_by_peer, secure=false",
+                    peer_id
+                );
                 bail!("Reset by the peer");
             }
         }
@@ -2885,6 +3003,7 @@ pub struct LoginConfigHandler {
     pub save_ab_password_to_recent: bool, // true: connected with ab password
     pub other_server: Option<(String, String, String)>,
     pub custom_fps: Arc<Mutex<Option<usize>>>,
+    session_quality_override: Option<SessionQualityOverride>,
     pub last_auto_fps: Option<usize>,
     pub adapter_luid: Option<i64>,
     pub mark_unsupported: Vec<CodecFormat>,
@@ -2895,6 +3014,13 @@ pub struct LoginConfigHandler {
     pub enable_trusted_devices: bool,
     pub record_state: bool,
     pub record_permission: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SessionQualityOverride {
+    image_quality: Option<String>,
+    custom_image_quality: Option<i32>,
+    custom_fps: Option<i32>,
 }
 
 impl Deref for LoginConfigHandler {
@@ -3090,6 +3216,16 @@ impl LoginConfigHandler {
     pub fn save_config(&mut self, config: PeerConfig) {
         config.store(&self.id);
         self.config = config;
+    }
+
+    pub fn save_transfer(&mut self, transfer: TransferSerde) -> bool {
+        let mut config = self.load_config();
+        if config.transfer == transfer {
+            return false;
+        }
+        config.transfer = transfer;
+        self.save_config(config);
+        true
     }
 
     /// Set an option for handler's [`PeerConfig`].
@@ -3407,30 +3543,34 @@ impl LoginConfigHandler {
                 return None;
             }
         }
-        let q = self.image_quality.clone();
-        if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
-            msg.image_quality = q.into();
-        } else if q == "custom" {
-            let config = self.load_config();
-            let allow_more = !crate::using_public_server() || self.direct == Some(true);
-            let quality = if config.custom_image_quality.is_empty() {
-                50
-            } else {
-                let mut quality = config.custom_image_quality[0];
-                if !allow_more && quality > 100 {
-                    quality = 50;
+        if self.session_quality_override.is_some() {
+            self.apply_session_quality_override(&mut msg);
+        } else {
+            let q = self.image_quality.clone();
+            if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
+                msg.image_quality = q.into();
+            } else if q == "custom" {
+                let config = self.load_config();
+                let allow_more = !crate::using_public_server() || self.direct == Some(true);
+                let quality = if config.custom_image_quality.is_empty() {
+                    50
+                } else {
+                    let mut quality = config.custom_image_quality[0];
+                    if !allow_more && quality > 100 {
+                        quality = 50;
+                    }
+                    quality
+                };
+                msg.custom_image_quality = quality << 8;
+                #[cfg(feature = "flutter")]
+                if let Some(custom_fps) = self.options.get("custom-fps") {
+                    let mut custom_fps = custom_fps.parse().unwrap_or(30);
+                    if !allow_more && custom_fps > 30 {
+                        custom_fps = 30;
+                    }
+                    msg.custom_fps = custom_fps;
+                    *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
                 }
-                quality
-            };
-            msg.custom_image_quality = quality << 8;
-            #[cfg(feature = "flutter")]
-            if let Some(custom_fps) = self.options.get("custom-fps") {
-                let mut custom_fps = custom_fps.parse().unwrap_or(30);
-                if !allow_more && custom_fps > 30 {
-                    custom_fps = 30;
-                }
-                msg.custom_fps = custom_fps;
-                *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
             }
         }
         let view_only = self.get_toggle_option("view-only");
@@ -3463,6 +3603,202 @@ impl LoginConfigHandler {
         }
         msg.supported_decoding = MessageField::some(self.get_supported_decoding());
         Some(msg)
+    }
+
+    fn build_quality_option_message(option: OptionMessage) -> Message {
+        let mut misc = Misc::new();
+        misc.set_option(option);
+        let mut msg_out = Message::new();
+        msg_out.set_misc(misc);
+        msg_out
+    }
+
+    fn supports_session_quality_override(&self) -> bool {
+        !self.conn_type.eq(&ConnType::PORT_FORWARD)
+            && !self.conn_type.eq(&ConnType::RDP)
+            && !self.conn_type.eq(&ConnType::FILE_TRANSFER)
+            && !self.conn_type.eq(&ConnType::TERMINAL)
+    }
+
+    fn apply_session_quality_override(&self, msg: &mut OptionMessage) {
+        let Some(override_) = &self.session_quality_override else {
+            return;
+        };
+        let config = self.load_config();
+        let allow_more = !crate::using_public_server() || self.direct == Some(true);
+        let q = override_
+            .image_quality
+            .as_deref()
+            .unwrap_or(&config.image_quality);
+        if q == "custom" {
+            let mut quality = override_.custom_image_quality.unwrap_or_else(|| {
+                if config.custom_image_quality.is_empty() {
+                    50
+                } else {
+                    config.custom_image_quality[0]
+                }
+            });
+            if !allow_more && quality > 100 {
+                quality = 50;
+            }
+            msg.custom_image_quality = quality << 8;
+        } else {
+            let q = self
+                .get_image_quality_enum(q, false)
+                .unwrap_or(ImageQuality::Balanced);
+            msg.image_quality = q.into();
+        }
+        let mut custom_fps = override_.custom_fps.unwrap_or_else(|| {
+            if q == "custom" {
+                config
+                    .options
+                    .get("custom-fps")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(30)
+            } else {
+                30
+            }
+        });
+        if !allow_more && custom_fps > 30 {
+            custom_fps = 30;
+        }
+        if custom_fps >= 5 && custom_fps <= 120 {
+            msg.custom_fps = custom_fps;
+            *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
+        }
+    }
+
+    pub fn get_session_quality_override_update(&self) -> Option<Message> {
+        if self.session_quality_override.is_none() || !self.supports_session_quality_override() {
+            return None;
+        }
+        let mut option = OptionMessage::new();
+        self.apply_session_quality_override(&mut option);
+        Some(Self::build_quality_option_message(option))
+    }
+
+    pub fn set_session_quality_override(
+        &mut self,
+        image_quality: Option<String>,
+        custom_image_quality: Option<i32>,
+        custom_fps: Option<i32>,
+    ) -> Option<Message> {
+        if !self.supports_session_quality_override() {
+            return None;
+        }
+        let mut override_ = SessionQualityOverride::default();
+        if let Some(q) = image_quality {
+            let q = q.trim();
+            if !matches!(q, "low" | "balanced" | "best" | "custom") {
+                log::warn!("Ignoring invalid session image quality override: {}", q);
+                return None;
+            }
+            override_.image_quality = Some(q.to_owned());
+        }
+        if let Some(q) = custom_image_quality {
+            if (10..=2000).contains(&q) {
+                override_.custom_image_quality = Some(q);
+            } else {
+                log::warn!(
+                    "Ignoring out-of-range session custom image quality override: {}",
+                    q
+                );
+            }
+        }
+        if let Some(fps) = custom_fps {
+            if (5..=120).contains(&fps) {
+                override_.custom_fps = Some(fps);
+            } else {
+                log::warn!("Ignoring out-of-range session custom fps override: {}", fps);
+            }
+        }
+        if override_.image_quality.is_none()
+            && override_.custom_image_quality.is_none()
+            && override_.custom_fps.is_none()
+        {
+            return None;
+        }
+        self.session_quality_override = Some(override_);
+        if let Some(fps) = self
+            .session_quality_override
+            .as_ref()
+            .and_then(|override_| override_.custom_fps)
+        {
+            *self.custom_fps.lock().unwrap() = Some(fps as _);
+        }
+        let mut option = OptionMessage::new();
+        self.apply_session_quality_override(&mut option);
+        Some(Self::build_quality_option_message(option))
+    }
+
+    pub fn clear_session_quality_override(&mut self) -> Option<Message> {
+        if self.session_quality_override.take().is_none() {
+            return None;
+        }
+        let mut option = OptionMessage::new();
+        self.apply_persisted_quality(&mut option);
+        Some(Self::build_quality_option_message(option))
+    }
+
+    fn apply_persisted_quality(&self, option: &mut OptionMessage) {
+        let config = self.load_config();
+        let allow_more = !crate::using_public_server() || self.direct == Some(true);
+        if config.image_quality == "custom" {
+            let mut quality = config.custom_image_quality.first().copied().unwrap_or(50);
+            if !allow_more && quality > 100 {
+                quality = 50;
+            }
+            option.custom_image_quality = quality << 8;
+        } else {
+            let q = self
+                .get_image_quality_enum(&config.image_quality, false)
+                .unwrap_or(ImageQuality::Balanced);
+            option.image_quality = q.into();
+        }
+        let mut fps = config
+            .options
+            .get("custom-fps")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(30);
+        if !allow_more && fps > 30 {
+            fps = 30;
+        }
+        if fps < 5 || fps > 120 {
+            fps = 30;
+        }
+        option.custom_fps = fps;
+        *self.custom_fps.lock().unwrap() = Some(fps as _);
+    }
+
+    /// Return the message that represents the effective quality while a session
+    /// override is active, so manual changes keep persisting to config without
+    /// overriding the throttled wire settings.
+    pub fn get_effective_quality_message(&self, fallback: Message) -> Message {
+        if self.session_quality_override.is_some() && self.supports_session_quality_override() {
+            let mut option = OptionMessage::new();
+            self.apply_session_quality_override(&mut option);
+            Self::build_quality_option_message(option)
+        } else {
+            fallback
+        }
+    }
+
+    pub fn has_session_quality_override(&self) -> bool {
+        self.session_quality_override.is_some() && self.supports_session_quality_override()
+    }
+
+    pub fn get_effective_custom_fps(&self) -> Option<usize> {
+        let fps = if let Some(fps) = self
+            .session_quality_override
+            .as_ref()
+            .and_then(|override_| override_.custom_fps)
+        {
+            Some(fps as usize)
+        } else {
+            *self.custom_fps.lock().unwrap()
+        };
+        let allow_more = !crate::using_public_server() || self.direct == Some(true);
+        fps.map(|fps| if !allow_more && fps > 30 { 30 } else { fps })
     }
 
     pub fn get_supported_decoding(&self) -> SupportedDecoding {
@@ -5051,6 +5387,7 @@ pub async fn confirm_insecure_connection(
     interface: &impl Interface,
     receiver: &mut UnboundedReceiver<Data>,
 ) -> bool {
+    let peer_id = interface.get_id();
     interface.msgbox(
         "insecure-connection-nocancel-hasclose",
         "Insecure Connection",
@@ -5059,12 +5396,34 @@ pub async fn confirm_insecure_connection(
     );
     while let Some(data) = receiver.recv().await {
         match data {
-            Data::ContinueInsecureConnection => return true,
-            Data::RejectInsecureConnection => return false,
-            Data::Close => return false,
+            Data::ContinueInsecureConnection => {
+                log::info!(
+                    "Insecure connection confirmation: peer={}, result=continue",
+                    peer_id
+                );
+                return true;
+            }
+            Data::RejectInsecureConnection => {
+                log::info!(
+                    "Insecure connection confirmation: peer={}, result=reject",
+                    peer_id
+                );
+                return false;
+            }
+            Data::Close => {
+                log::info!(
+                    "Insecure connection confirmation: peer={}, result=data_close",
+                    peer_id
+                );
+                return false;
+            }
             _ => {}
         }
     }
+    log::info!(
+        "Insecure connection confirmation: peer={}, result=receiver_closed",
+        peer_id
+    );
     false
 }
 

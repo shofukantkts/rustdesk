@@ -1,7 +1,7 @@
 use crate::{
     client::*,
     flutter_ffi::{EventToUI, SessionID},
-    ui_session_interface::{io_loop, InvokeUiSession, Session},
+    ui_session_interface::{InvokeUiSession, Session},
 };
 use flutter_rust_bridge::StreamSink;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -24,7 +24,7 @@ use std::{
     os::raw::{c_char, c_int, c_void},
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         Arc, RwLock,
     },
 };
@@ -227,6 +227,8 @@ pub struct FlutterHandler {
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
+    connection_round: Arc<AtomicU32>,
+    connection_type: Arc<RwLock<Option<(u32, bool, bool, String)>>>,
 }
 
 impl Default for FlutterHandler {
@@ -238,6 +240,8 @@ impl Default for FlutterHandler {
             use_texture_render: Arc::new(
                 AtomicBool::new(crate::ui_interface::use_texture_render()),
             ),
+            connection_round: Arc::new(AtomicU32::new(0)),
+            connection_type: Default::default(),
         }
     }
 }
@@ -247,7 +251,11 @@ struct RgbaData {
     // SAFETY: [rgba] is guarded by [rgba_valid], and it's safe to reach [rgba] with `rgba_valid == true`.
     // We must check the `rgba_valid` before reading [rgba].
     data: Vec<u8>,
+    // Stable copy handed to Dart, which reads it without holding the Rust lock.
+    copy: Vec<u8>,
+    in_flight: bool,
     valid: bool,
+    round: u32,
 }
 
 pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
@@ -599,6 +607,36 @@ impl FlutterHandler {
         }
     }
 
+    fn resend_connection_ready(&self, session_id: &SessionID) {
+        let current_round = self.connection_round.load(Ordering::SeqCst);
+        let (round, secure, direct, stream_type) =
+            match self.connection_type.read().unwrap().clone() {
+                Some((round, secure, direct, stream_type))
+                    if round != 0 && round == current_round =>
+                {
+                    (round, secure, direct, stream_type)
+                }
+                _ => return,
+            };
+        log::info!(
+            "Flutter resend connection_ready: round={}, secure={}, direct={}, stream_type={}",
+            round,
+            secure,
+            direct,
+            stream_type
+        );
+        self.push_event_to(
+            "connection_ready",
+            &[
+                ("secure", &secure.to_string()),
+                ("direct", &direct.to_string()),
+                ("stream_type", &stream_type),
+                ("round", &round.to_string()),
+            ],
+            &[session_id],
+        );
+    }
+
     fn make_displays_msg(displays: &Vec<DisplayInfo>) -> String {
         let mut msg_vec = Vec::new();
         for ref d in displays.iter() {
@@ -636,7 +674,9 @@ impl FlutterHandler {
     pub fn update_use_texture_render(&self) {
         self.use_texture_render
             .store(crate::ui_interface::use_texture_render(), Ordering::Relaxed);
-        self.display_rgbas.write().unwrap().clear();
+        for rgba_data in self.display_rgbas.write().unwrap().values_mut() {
+            rgba_data.valid = false;
+        }
     }
 }
 
@@ -717,15 +757,29 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str) {
+        let round = self.connection_round.load(Ordering::SeqCst);
+        *self.connection_type.write().unwrap() =
+            Some((round, is_secured, direct, stream_type.to_owned()));
+        log::info!(
+            "Flutter connection_ready: secure={}, direct={}, stream_type={}",
+            is_secured,
+            direct,
+            stream_type
+        );
         self.push_event(
             "connection_ready",
             &[
                 ("secure", &is_secured.to_string()),
                 ("direct", &direct.to_string()),
                 ("stream_type", &stream_type.to_string()),
+                ("round", &round.to_string()),
             ],
             &[],
         );
+    }
+
+    fn set_connection_round(&self, round: u32) {
+        self.connection_round.store(round, Ordering::SeqCst);
     }
 
     fn set_fingerprint(&self, fingerprint: String) {
@@ -767,11 +821,35 @@ impl InvokeUiSession for FlutterHandler {
         #[allow(unused_variables)] is_local: bool,
         only_count: bool,
     ) {
+        let round = self.connection_round.load(Ordering::SeqCst);
+        self.update_folder_files_with_round(
+            round,
+            id,
+            entries,
+            path,
+            is_local,
+            only_count,
+        );
+    }
+
+    fn update_folder_files_with_round(
+        &self,
+        round: u32,
+        id: i32,
+        entries: &Vec<FileEntry>,
+        path: String,
+        #[allow(unused_variables)] is_local: bool,
+        only_count: bool,
+    ) {
         // TODO opt
+        let round = round.to_string();
         if only_count {
             self.push_event(
                 "update_folder_files",
-                &[("info", &make_fd_flutter(id, entries, only_count))],
+                &[
+                    ("info", &make_fd_flutter(id, entries, only_count)),
+                    ("round", &round),
+                ],
                 &[],
             );
         } else {
@@ -780,6 +858,7 @@ impl InvokeUiSession for FlutterHandler {
                 &[
                     ("is_local", "false"),
                     ("value", &crate::common::make_fd_to_json(id, path, entries)),
+                    ("round", &round),
                 ],
                 &[],
             );
@@ -846,17 +925,41 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        let round = self.connection_round.load(Ordering::SeqCst);
+        self.on_rgba_with_round(display, rgba, round);
+    }
+
+    #[inline]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn on_rgba_with_round(
+        &self,
+        display: usize,
+        rgba: &mut scrap::ImageRgb,
+        round: u32,
+    ) {
         let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
         self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
         if !use_texture_render {
-            self.on_rgba_soft_render(display, rgba);
+            self.on_rgba_soft_render(display, rgba, round);
         }
     }
 
     #[inline]
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        self.on_rgba_soft_render(display, rgba);
+        let round = self.connection_round.load(Ordering::SeqCst);
+        self.on_rgba_soft_render(display, rgba, round);
+    }
+
+    #[inline]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn on_rgba_with_round(
+        &self,
+        display: usize,
+        rgba: &mut scrap::ImageRgb,
+        round: u32,
+    ) {
+        self.on_rgba_soft_render(display, rgba, round);
     }
 
     #[inline]
@@ -1070,18 +1173,23 @@ impl InvokeUiSession for FlutterHandler {
 
     #[inline]
     fn get_rgba(&self, _display: usize) -> *const u8 {
-        if let Some(rgba_data) = self.display_rgbas.read().unwrap().get(&_display) {
-            if rgba_data.valid {
-                return rgba_data.data.as_ptr();
+        let display_rgbas = self.display_rgbas.read().unwrap();
+        if let Some(rgba_data) = display_rgbas.get(&_display) {
+            if rgba_data.in_flight {
+                return rgba_data.copy.as_ptr();
             }
         }
-        std::ptr::null_mut()
+        std::ptr::null()
     }
 
     #[inline]
     fn next_rgba(&self, _display: usize) {
+        let round = self.connection_round.load(Ordering::SeqCst);
         if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&_display) {
-            rgba_data.valid = false;
+            rgba_data.in_flight = false;
+            if rgba_data.round == round {
+                rgba_data.valid = false;
+            }
         }
     }
 
@@ -1170,23 +1278,44 @@ impl InvokeUiSession for FlutterHandler {
 }
 
 impl FlutterHandler {
+    fn get_rgba_size(&self, display: usize) -> usize {
+        let round = self.connection_round.load(Ordering::SeqCst);
+        let mut display_rgbas = self.display_rgbas.write().unwrap();
+        if let Some(rgba_data) = display_rgbas.get_mut(&display) {
+            if rgba_data.in_flight {
+                return 0;
+            }
+            if rgba_data.valid && rgba_data.round == round {
+                rgba_data.copy.clear();
+                rgba_data.copy.extend_from_slice(&rgba_data.data);
+                rgba_data.in_flight = true;
+                return rgba_data.copy.len();
+            }
+        }
+        0
+    }
+
     #[inline]
-    fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+    fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb, round: u32) {
         // If the current rgba is not fetched by flutter, i.e., is valid.
         // We give up sending a new event to flutter.
         let mut rgba_write_lock = self.display_rgbas.write().unwrap();
+        if self.connection_round.load(Ordering::SeqCst) != round {
+            return;
+        }
         if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
-            if rgba_data.valid {
+            if rgba_data.valid && rgba_data.round == round {
                 return;
-            } else {
-                rgba_data.valid = true;
             }
+            rgba_data.valid = true;
+            rgba_data.round = round;
             // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
             std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
         } else {
             let mut rgba_data = RgbaData::default();
             std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
             rgba_data.valid = true;
+            rgba_data.round = round;
             rgba_write_lock.insert(display, rgba_data);
         }
         drop(rgba_write_lock);
@@ -1205,7 +1334,13 @@ impl FlutterHandler {
                 }
             }
             if let Some(stream) = &h.event_stream {
-                stream.add(EventToUI::Rgba(display));
+                let event = json!({
+                    "name": "rgba",
+                    "display": display,
+                    "round": round,
+                })
+                .to_string();
+                stream.add(EventToUI::Event(event));
                 is_sent = true;
             }
         }
@@ -1218,7 +1353,9 @@ impl FlutterHandler {
         // 2. "displays 0&1" will not send the event. Because it uses texutre render for now.
         if !is_sent {
             if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&display) {
-                rgba_data.valid = false;
+                if rgba_data.round == round {
+                    rgba_data.valid = false;
+                }
             }
         }
     }
@@ -1390,10 +1527,25 @@ pub fn session_start_(
                 session.use_texture_render.load(Ordering::Relaxed)
             );
             let session = (*session).clone();
-            std::thread::spawn(move || {
-                let round = session.connection_round_state.lock().unwrap().new_round();
-                io_loop(session, round);
-            });
+            let log_session_id = session_id.to_owned();
+            if let Some(round) = session.start_first_io_loop() {
+                log::info!(
+                    "Session {} start round {} (first={}, thread={})",
+                    log_session_id,
+                    round,
+                    round <= 1,
+                    session.thread.lock().unwrap().is_some()
+                );
+            } else {
+                log::info!("Session {} start ignored after close", log_session_id);
+            }
+        } else if session
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .is_connected()
+        {
+            session.ui_handler.resend_connection_ready(session_id);
         }
         Ok(())
     } else {
@@ -1683,12 +1835,7 @@ fn char_to_session_id(c: *const char) -> ResultType<SessionID> {
 
 pub fn session_get_rgba_size(session_id: SessionID, display: usize) -> usize {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        return session
-            .display_rgbas
-            .read()
-            .unwrap()
-            .get(&display)
-            .map_or(0, |rgba| rgba.data.len());
+        return session.ui_handler.get_rgba_size(display);
     }
     0
 }

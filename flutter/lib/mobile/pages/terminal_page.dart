@@ -70,12 +70,14 @@ class TerminalPage extends StatefulWidget {
     required this.isSharedPassword,
     this.forceRelay,
     this.connToken,
+    this.sessionToken,
   }) : super(key: key);
   final String id;
   final String? password;
   final bool? forceRelay;
   final bool? isSharedPassword;
   final String? connToken;
+  final IosMobileSessionToken? sessionToken;
   final terminalId = 0;
 
   @override
@@ -99,6 +101,10 @@ class _TerminalPageState extends State<TerminalPage>
 
   late FFI _ffi;
   late TerminalModel _terminalModel;
+  bool _sessionRegistered = false;
+  int _sessionGeneration = 0;
+  Future<void>? _sessionTeardownFuture;
+  Route<dynamic>? _ownerRoute;
   double? _cellHeight;
   double _sysKeyboardHeight = 0;
   Timer? _keyboardDebounce;
@@ -126,6 +132,7 @@ class _TerminalPageState extends State<TerminalPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.sessionToken?.attachPage();
 
     if (isWeb) {
       loadLocalTerminalFontIfNeeded();
@@ -142,6 +149,21 @@ class _TerminalPageState extends State<TerminalPage>
       forceRelay: widget.forceRelay,
       connToken: widget.connToken,
     );
+    _sessionGeneration = _ffi.sessionGeneration;
+    _sessionRegistered = !_ffi.closed;
+    if (!_sessionRegistered) {
+      widget.sessionToken?.settleFromPage();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        showToast(translate('Failed'));
+        closeOwnerConnection(
+          isOwnerValid: _ownsCurrentSession,
+          owner: _ffi,
+          id: widget.id,
+        );
+      });
+      return;
+    }
 
     // Create terminal model with specific terminal ID
     _terminalModel = TerminalModel(_ffi, widget.terminalId);
@@ -164,7 +186,11 @@ class _TerminalPageState extends State<TerminalPage>
     // Auto-close connection when shell exits
     _terminalModel.onClosed = () {
       if (mounted) {
-        closeConnection(id: widget.id);
+        closeOwnerConnection(
+          isOwnerValid: _ownsCurrentSession,
+          owner: _ffi,
+          id: widget.id,
+        );
       }
     };
 
@@ -187,7 +213,12 @@ class _TerminalPageState extends State<TerminalPage>
     // Initialize terminal connection
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _ffi.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+          .showLoading(translate('Connecting...'),
+              onCancel: () => closeOwnerConnection(
+                    isOwnerValid: _ownsCurrentSession,
+                    owner: _ffi,
+                    id: widget.id,
+                  ));
 
       if (_showTerminalExtraKeys) {
         _updateKeyboardHeight();
@@ -195,6 +226,9 @@ class _TerminalPageState extends State<TerminalPage>
     });
     _ffi.ffiModel.updateEventListener(_ffi.sessionId, widget.id);
   }
+
+  bool _ownsCurrentSession() =>
+      mounted && _ffi.sessionGeneration == _sessionGeneration;
 
   void _handleTerminalClipboardWriteBlocked(String clipboardText) {
     if (!mounted) return;
@@ -327,16 +361,48 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _ownerRoute = IosSessionRouteOwner.register(context, _ffi);
+  }
+
+  @override
   void dispose() {
-    // Unregister terminal model from FFI
-    _ffi.unregisterTerminalModel(widget.terminalId);
-    _terminalModel.dispose();
-    _keyboardDebounce?.cancel();
-    _terminalClipboardNotice.clear();
-    _terminalClipboardNoticeController?.close();
-    WidgetsBinding.instance.removeObserver(this);
-    super.dispose();
-    TerminalConnectionManager.releaseConnection(widget.id);
+    IosSessionRouteOwner.unregister(_ffi, route: _ownerRoute);
+    try {
+      if (_sessionRegistered) {
+        _ffi.unregisterTerminalModel(widget.terminalId);
+        _terminalModel.dispose();
+      }
+      _keyboardDebounce?.cancel();
+      _terminalClipboardNotice.clear();
+      _terminalClipboardNoticeController?.close();
+      WidgetsBinding.instance.removeObserver(this);
+    } finally {
+      try {
+        super.dispose();
+      } finally {
+        _startSessionTeardown();
+      }
+    }
+  }
+
+  void _startSessionTeardown() {
+    if (_sessionTeardownFuture != null) return;
+    final registered = _sessionRegistered;
+    final peerId = widget.id;
+    final sessionToken = widget.sessionToken;
+    _sessionTeardownFuture = () async {
+      try {
+        if (registered) {
+          await TerminalConnectionManager.releaseConnection(peerId);
+        }
+      } catch (error, stack) {
+        debugPrint('Terminal teardown failed: $error\n$stack');
+      } finally {
+        sessionToken?.settleFromPage();
+      }
+    }();
   }
 
   @override
@@ -407,6 +473,9 @@ class _TerminalPageState extends State<TerminalPage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    if (!_sessionRegistered) {
+      return const Scaffold(body: SizedBox.shrink());
+    }
     return WillPopScope(
       onWillPop: () async {
         clientClose(sessionId, _ffi);

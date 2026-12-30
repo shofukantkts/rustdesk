@@ -33,7 +33,7 @@ use std::{
     ops::{Deref, DerefMut},
     str::FromStr,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
     },
     time::SystemTime,
@@ -60,6 +60,7 @@ pub struct Session<T: InvokeUiSession> {
     pub lc: Arc<RwLock<LoginConfigHandler>>,
     pub sender: Arc<RwLock<Option<mpsc::UnboundedSender<Data>>>>,
     pub thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    pub hid_modifier_modes: Arc<Mutex<HashMap<i32, String>>>,
     pub ui_handler: T,
     pub server_keyboard_enabled: Arc<RwLock<bool>>,
     pub server_file_transfer_enabled: Arc<RwLock<bool>>,
@@ -70,6 +71,7 @@ pub struct Session<T: InvokeUiSession> {
     // Indicate whether the session is reconnected.
     // Used to auto start file transfer after reconnection.
     pub reconnect_count: Arc<AtomicUsize>,
+    pub last_transfer_snapshot_round: Arc<AtomicU32>,
     pub last_audit_note: Arc<Mutex<String>>,
     pub audit_guid: Arc<Mutex<String>>,
 }
@@ -98,6 +100,8 @@ enum ConnectionState {
 /// ConnectionRoundState is used to control the reconnecting logic.
 pub struct ConnectionRoundState {
     round: u32,
+    cancelled_round: u32,
+    closed: bool,
     state: ConnectionState,
 }
 
@@ -108,20 +112,43 @@ impl ConnectionRoundState {
         self.round
     }
 
-    pub fn set_connected(&mut self) {
+    pub(crate) fn current_round(&self) -> u32 {
+        self.round
+    }
+
+    pub fn set_connected(&mut self, round: u32) -> bool {
+        if self.is_round_gt(round) {
+            return false;
+        }
         self.state = ConnectionState::Connected;
+        true
     }
 
     pub fn is_round_gt(&self, round: u32) -> bool {
-        if round == u32::MAX && self.round == 0 {
+        if self.closed {
+            true
+        } else if round == u32::MAX && self.round == 0 {
             true
         } else {
-            round < self.round
+            round < self.round || round <= self.cancelled_round
         }
     }
 
+    pub fn cancel_current(&mut self) {
+        self.cancelled_round = self.round;
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.cancel_current();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     pub fn set_disconnected(&mut self, round: u32) -> bool {
-        if self.is_round_gt(round) {
+        if round != self.round {
             false
         } else {
             self.state = ConnectionState::Disconnected;
@@ -138,6 +165,8 @@ impl Default for ConnectionRoundState {
     fn default() -> Self {
         Self {
             round: 0,
+            cancelled_round: 0,
+            closed: false,
             state: ConnectionState::Connecting,
         }
     }
@@ -475,25 +504,27 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn save_custom_image_quality(&self, custom_image_quality: i32) {
-        let msg = self
-            .lc
-            .write()
-            .unwrap()
-            .save_custom_image_quality(custom_image_quality);
+        let mut lc = self.lc.write().unwrap();
+        let msg = lc.save_custom_image_quality(custom_image_quality);
+        let msg = lc.get_effective_quality_message(msg);
         self.send(Data::Message(msg));
     }
 
     pub fn save_image_quality(&self, value: String) {
-        let msg = self.lc.write().unwrap().save_image_quality(value.clone());
-        if let Some(msg) = msg {
+        let mut lc = self.lc.write().unwrap();
+        let override_active = lc.has_session_quality_override();
+        if let Some(msg) = lc.save_image_quality(value.clone()) {
+            let msg = lc.get_effective_quality_message(msg);
             self.send(Data::Message(msg));
         }
         if value != "custom" {
-            let last_auto_fps = self.lc.read().unwrap().last_auto_fps;
+            let last_auto_fps = lc.last_auto_fps;
             if last_auto_fps.unwrap_or(usize::MAX) >= 30 {
                 // non custom quality use 30 fps
-                let msg = self.lc.write().unwrap().set_custom_fps(30, false);
-                self.send(Data::Message(msg));
+                let msg = lc.set_custom_fps(30, false);
+                if !override_active {
+                    self.send(Data::Message(msg));
+                }
             }
         }
     }
@@ -503,8 +534,35 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_custom_fps(&self, custom_fps: i32) {
-        let msg = self.lc.write().unwrap().set_custom_fps(custom_fps, true);
+        let mut lc = self.lc.write().unwrap();
+        let msg = lc.set_custom_fps(custom_fps, true);
+        let msg = lc.get_effective_quality_message(msg);
         self.send(Data::Message(msg));
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn set_ios_session_quality_override(
+        &self,
+        image_quality: Option<String>,
+        custom_image_quality: Option<i32>,
+        custom_fps: Option<i32>,
+    ) {
+        let mut lc = self.lc.write().unwrap();
+        if let Some(msg) = lc.set_session_quality_override(
+            image_quality,
+            custom_image_quality,
+            custom_fps,
+        ) {
+            self.send(Data::Message(msg));
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn clear_ios_session_quality_override(&self) {
+        let mut lc = self.lc.write().unwrap();
+        if let Some(msg) = lc.clear_session_quality_override() {
+            self.send(Data::Message(msg));
+        }
     }
 
     pub fn get_remember(&self) -> bool {
@@ -762,14 +820,14 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
-    pub fn send_key_event(&self, evt: &KeyEvent) {
+    pub fn send_key_event(&self, evt: &KeyEvent) -> bool {
         // mode: legacy(0), map(1), translate(2), auto(3)
 
         let mut msg = evt.clone();
         self.swap_modifier_key(&mut msg);
         let mut msg_out = Message::new();
         msg_out.set_key_event(msg);
-        self.send(Data::Message(msg_out));
+        self.try_send(Data::Message(msg_out))
     }
 
     pub fn send_chat(&self, text: String) {
@@ -1004,9 +1062,9 @@ impl<T: InvokeUiSession> Session<T> {
         usb_hid: i32,
         lock_modes: i32,
         down_or_up: bool,
-    ) {
+    ) -> bool {
         if character == "flutter_key" {
-            self._handle_key_flutter_simulation(keyboard_mode, usb_hid, down_or_up);
+            self._handle_key_flutter_simulation(keyboard_mode, usb_hid, down_or_up)
         } else {
             self._handle_key_non_flutter_simulation(
                 keyboard_mode,
@@ -1014,7 +1072,38 @@ impl<T: InvokeUiSession> Session<T> {
                 usb_hid,
                 lock_modes,
                 down_or_up,
-            );
+            )
+        }
+    }
+
+    pub fn handle_flutter_key_event_with_locked_mode(
+        &self,
+        character: &str,
+        usb_hid: i32,
+        lock_modes: i32,
+        down_or_up: bool,
+    ) {
+        let mut modes = self.hid_modifier_modes.lock().unwrap();
+        let keyboard_mode = self.get_keyboard_mode();
+        let is_modifier = (0xE0..=0xE7).contains(&usb_hid);
+        let keyboard_mode = if is_modifier {
+            modes.get(&usb_hid).cloned().unwrap_or(keyboard_mode)
+        } else {
+            keyboard_mode
+        };
+        let sent = self.handle_flutter_key_event(
+            &keyboard_mode,
+            character,
+            usb_hid,
+            lock_modes,
+            down_or_up,
+        );
+        if is_modifier && sent {
+            if down_or_up {
+                modes.entry(usb_hid).or_insert(keyboard_mode);
+            } else {
+                modes.remove(&usb_hid);
+            }
         }
     }
 
@@ -1023,7 +1112,7 @@ impl<T: InvokeUiSession> Session<T> {
         _keyboard_mode: &str,
         platform_code: i32,
         down_or_up: bool,
-    ) {
+    ) -> bool {
         // https://github.com/flutter/flutter/blob/master/packages/flutter/lib/src/services/keyboard_key.g.dart#L4356
         let ctrl_key = match platform_code {
             0x007f => Some(ControlKey::VolumeMute),
@@ -1032,14 +1121,16 @@ impl<T: InvokeUiSession> Session<T> {
             0x0066 => Some(ControlKey::Power),
             _ => None,
         };
-        let Some(ctrl_key) = ctrl_key else { return };
+        let Some(ctrl_key) = ctrl_key else {
+            return false;
+        };
         let mut key_event = KeyEvent {
             mode: KeyboardMode::Translate.into(),
             down: down_or_up,
             ..Default::default()
         };
         key_event.set_control_key(ctrl_key);
-        self.send_key_event(&key_event);
+        self.send_key_event(&key_event)
     }
 
     fn _handle_key_non_flutter_simulation(
@@ -1049,7 +1140,7 @@ impl<T: InvokeUiSession> Session<T> {
         usb_hid: i32,
         lock_modes: i32,
         down_or_up: bool,
-    ) {
+    ) -> bool {
         let key = rdev::usb_hid_key_from_code(usb_hid as _);
 
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1105,7 +1196,21 @@ impl<T: InvokeUiSession> Session<T> {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             extra_data: 0,
         };
-        keyboard::client::process_event_with_session(keyboard_mode, &event, Some(lock_modes), self);
+        let keyboard_mode = keyboard::client::get_keyboard_mode_enum(keyboard_mode);
+        if keyboard::client::is_long_press(&event) {
+            return false;
+        }
+        let peer = self.peer_platform().to_lowercase();
+        let mut sent = false;
+        for key_event in keyboard::client::event_to_key_events(
+            peer.as_str(),
+            &event,
+            keyboard_mode,
+            Some(lock_modes),
+        ) {
+            sent |= self.send_key_event(&key_event);
+        }
+        sent
     }
 
     // flutter only TODO new input
@@ -1292,12 +1397,96 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::ResetAudio);
     }
 
+    pub fn try_send(&self, data: Data) -> bool {
+        if let Some(sender) = self.sender.read().unwrap().as_ref() {
+            sender.send(data).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub fn is_round_current(&self, round: u32) -> bool {
+        !self.connection_round_state.lock().unwrap().is_round_gt(round)
+    }
+
+    pub fn set_sender(
+        &self,
+        round: u32,
+        sender: Option<mpsc::UnboundedSender<Data>>,
+    ) -> bool {
+        let connection_round_state_lock = self.connection_round_state.lock().unwrap();
+        if connection_round_state_lock.is_round_gt(round) {
+            return false;
+        }
+        *self.sender.write().unwrap() = sender;
+        true
+    }
+
+    pub fn send_file_action_for_round(&self, expected_round: u32, data: Data) -> bool {
+        let connection_round_state = self.connection_round_state.lock().unwrap();
+        if connection_round_state.is_closed()
+            || connection_round_state.round != expected_round
+            || connection_round_state.is_round_gt(expected_round)
+            || !connection_round_state.is_connected()
+        {
+            return false;
+        }
+        let lc = self.lc.read().unwrap();
+        let server_file_transfer_enabled = self.server_file_transfer_enabled.read().unwrap();
+        if !*server_file_transfer_enabled || lc.view_only.v {
+            return false;
+        }
+        let Some(sender) = self.sender.read().unwrap().as_ref().cloned() else {
+            return false;
+        };
+        sender.send(data).is_ok()
+    }
+
+    fn spawn_io_loop_thread(&self, round: u32) {
+        let cloned = self.clone();
+        let mut lock = self.thread.lock().unwrap();
+        // No need to join the previous thread, because it will exit automatically.
+        // And the previous thread will not change important states.
+        *lock = Some(std::thread::spawn(move || {
+            io_loop(cloned, round);
+        }));
+    }
+
+    pub fn start_first_io_loop(&self) -> Option<u32> {
+        let mut connection_round_state_lock = self.connection_round_state.lock().unwrap();
+        if connection_round_state_lock.is_closed() {
+            return None;
+        }
+        let round = connection_round_state_lock.new_round();
+        self.spawn_io_loop_thread(round);
+        Some(round)
+    }
+
     pub fn reconnect(&self, force_relay: bool) {
         // 1. If current session is connecting, do not reconnect.
         // 2. If the connection is established, send `Data::Close`.
         // 3. If the connection is disconnected, do nothing.
+        let session_id = self.lc.read().unwrap().session_id;
         let mut connection_round_state_lock = self.connection_round_state.lock().unwrap();
-        if self.thread.lock().unwrap().is_some() {
+        if connection_round_state_lock.is_closed() {
+            log::info!("Session {} reconnect ignored after close", session_id);
+            return;
+        }
+        let current_round = connection_round_state_lock.round;
+        let thread_is_some = self.thread.lock().unwrap().is_some();
+        log::info!(
+            "Session {} reconnect entry: round {} ({}), thread={}, force_relay={}",
+            session_id,
+            current_round,
+            if current_round <= 1 {
+                "first"
+            } else {
+                "reconnect"
+            },
+            thread_is_some,
+            force_relay
+        );
+        if thread_is_some {
             match connection_round_state_lock.state {
                 ConnectionState::Connecting => return,
                 ConnectionState::Connected => self.send(Data::Close),
@@ -1305,9 +1494,12 @@ impl<T: InvokeUiSession> Session<T> {
             }
         }
         let round = connection_round_state_lock.new_round();
-        drop(connection_round_state_lock);
-
-        let cloned = self.clone();
+        log::info!(
+            "Session {} reconnect new round {} ({})",
+            session_id,
+            round,
+            if round <= 1 { "first" } else { "reconnect" }
+        );
 
         // override only if true
         if true == force_relay {
@@ -1321,12 +1513,10 @@ impl<T: InvokeUiSession> Session<T> {
         }
         self.lc.write().unwrap().peer_info = None;
         self.reconnect_count.fetch_add(1, Ordering::SeqCst);
-        let mut lock = self.thread.lock().unwrap();
-        // No need to join the previous thread, because it will exit automatically.
-        // And the previous thread will not change important states.
-        *lock = Some(std::thread::spawn(move || {
-            io_loop(cloned, round);
-        }));
+        // Keep the round lock until the handle is stored so that a concurrent
+        // reconnect or first start cannot overwrite a newer round's handle.
+        self.spawn_io_loop_thread(round);
+        drop(connection_round_state_lock);
     }
 
     #[cfg(not(feature = "flutter"))]
@@ -1418,10 +1608,33 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn close(&self) {
+        let session_id = self.lc.read().unwrap().session_id;
+        let mut connection_round_state = self.connection_round_state.lock().unwrap();
+        let round = connection_round_state.round;
+        let thread_is_some = self.thread.lock().unwrap().is_some();
+        log::info!(
+            "Session {} close entry: round {} ({}), thread={}",
+            session_id,
+            round,
+            if round <= 1 { "first" } else { "reconnect" },
+            thread_is_some
+        );
+        connection_round_state.close();
+        drop(connection_round_state);
         self.send(Data::Close);
     }
 
     pub fn continue_insecure_connection(&self, continue_insecure: bool) {
+        let session_id = self.lc.read().unwrap().session_id;
+        log::info!(
+            "Session {} insecure connection decision: {}",
+            session_id,
+            if continue_insecure {
+                "continue"
+            } else {
+                "reject"
+            }
+        );
         let data = if continue_insecure {
             Data::ContinueInsecureConnection
         } else {
@@ -1708,6 +1921,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn close_success(&self);
     fn update_quality_status(&self, qs: QualityStatus);
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str);
+    fn set_connection_round(&self, _round: u32) {}
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);
     fn job_done(&self, id: i32, file_num: i32);
@@ -1723,6 +1937,17 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
         is_local: bool,
         only_count: bool,
     );
+    fn update_folder_files_with_round(
+        &self,
+        _round: u32,
+        id: i32,
+        entries: &Vec<FileEntry>,
+        path: String,
+        is_local: bool,
+        only_count: bool,
+    ) {
+        self.update_folder_files(id, entries, path, is_local, only_count);
+    }
     fn confirm_delete_files(&self, id: i32, i: i32, name: String);
     fn override_file_confirm(
         &self,
@@ -1736,6 +1961,14 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
     fn adapt_size(&self);
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
+    fn on_rgba_with_round(
+        &self,
+        display: usize,
+        rgba: &mut scrap::ImageRgb,
+        _round: u32,
+    ) {
+        self.on_rgba(display, rgba);
+    }
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn clipboard(&self, content: String);
@@ -1784,9 +2017,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     fn send(&self, data: Data) {
-        if let Some(sender) = self.sender.read().unwrap().as_ref() {
-            sender.send(data).ok();
-        }
+        self.try_send(data);
     }
 
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str) {
@@ -1859,6 +2090,12 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         // remote resolution now that the peer info (display size) is known.
         if let Some(msg) = self.lc.read().unwrap().get_bitrate_mode_update(&pi) {
             self.send(Data::Message(msg));
+        }
+        {
+            let lc = self.lc.read().unwrap();
+            if let Some(msg) = lc.get_session_quality_override_update() {
+                self.send(Data::Message(msg));
+            }
         }
         if self.is_file_transfer() {
             self.close_success();
@@ -1963,13 +2200,51 @@ impl<T: InvokeUiSession> Session<T> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
+    let session_id = handler.lc.read().unwrap().session_id;
+    log::info!(
+        "Session {} io_loop start round {} ({})",
+        session_id,
+        round,
+        if round <= 1 { "first" } else { "reconnect" }
+    );
+    if !handler.is_round_current(round) {
+        log::info!(
+            "Session {} skip stale io_loop round {}",
+            session_id,
+            round
+        );
+        return;
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (sender, receiver) = mpsc::unbounded_channel::<Data>();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
-    *handler.sender.write().unwrap() = Some(sender.clone());
+    if !handler.set_sender(round, Some(sender.clone())) {
+        log::info!(
+            "Session {} skip stale sender install for round {}",
+            session_id,
+            round
+        );
+        return;
+    }
+    if !handler.is_round_current(round) {
+        log::info!(
+            "Session {} skip cancelled round {} before key lookup",
+            session_id,
+            round
+        );
+        return;
+    }
     let token = LocalConfig::get_option("access_token");
     let key = crate::get_key(false).await;
+    if !handler.is_round_current(round) {
+        log::info!(
+            "Session {} skip cancelled round {} before dial",
+            session_id,
+            round
+        );
+        return;
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {
         handler.lc.write().unwrap().port_forward_mux = crate::port_forward::mux_enabled();
@@ -2057,9 +2332,16 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
         }
         return;
     }
-    let mut remote = Remote::new(handler, receiver, sender);
+    if !handler.is_round_current(round) {
+        log::info!(
+            "Session {} skip cancelled round {} before remote start",
+            session_id,
+            round
+        );
+        return;
+    }
+    let mut remote = Remote::new(handler, receiver, sender, round);
     remote.io_loop(&key, &token, round).await;
-    let _ = remote.sync_jobs_status_to_local().await;
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

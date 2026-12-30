@@ -42,13 +42,15 @@ class ViewCameraPage extends StatefulWidget {
       required this.id,
       this.password,
       this.isSharedPassword,
-      this.forceRelay})
+      this.forceRelay,
+      this.sessionToken})
       : super(key: key);
 
   final String id;
   final String? password;
   final bool? isSharedPassword;
   final bool? forceRelay;
+  final IosMobileSessionToken? sessionToken;
 
   @override
   State<ViewCameraPage> createState() => _ViewCameraPageState(id);
@@ -65,6 +67,10 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   Timer? _timerDidChangeMetrics;
 
   final _blockableOverlayState = BlockableOverlayState();
+  bool _sessionRegistered = false;
+  int _sessionGeneration = 0;
+  Future<void>? _sessionTeardownFuture;
+  Route<dynamic>? _ownerRoute;
 
   final keyboardVisibilityController = KeyboardVisibilityController();
   final FocusNode _mobileFocusNode = FocusNode();
@@ -86,18 +92,38 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   @override
   void initState() {
     super.initState();
+    widget.sessionToken?.attachPage();
     gFFI.ffiModel.updateEventListener(sessionId, widget.id);
-    gFFI.start(
+    _sessionRegistered = gFFI.start(
       widget.id,
       isViewCamera: true,
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
     );
+    _sessionGeneration = gFFI.sessionGeneration;
+    if (!_sessionRegistered) {
+      widget.sessionToken?.settleFromPage();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        showToast(translate('Failed'));
+        closeOwnerConnection(
+          isOwnerValid: _ownsCurrentSession,
+          owner: gFFI,
+          id: widget.id,
+        );
+      });
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       gFFI.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+          .showLoading(translate('Connecting...'),
+              onCancel: () => closeOwnerConnection(
+                    isOwnerValid: _ownsCurrentSession,
+                    owner: gFFI,
+                    id: widget.id,
+                  ));
     });
     WakelockManager.enable(_uniqueKey);
     _physicalFocusNode.requestFocus();
@@ -119,29 +145,83 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   }
 
   @override
-  Future<void> dispose() async {
-    WidgetsBinding.instance.removeObserver(this);
-    // https://github.com/flutter/flutter/issues/64935
-    super.dispose();
-    gFFI.dialogManager.hideMobileActionsOverlay(store: false);
-    gFFI.inputModel.listenToMouse(false);
-    gFFI.imageModel.disposeImage();
-    gFFI.cursorModel.disposeImages();
-    await gFFI.invokeMethod("enable_soft_keyboard", true);
-    _mobileFocusNode.dispose();
-    _physicalFocusNode.dispose();
-    await gFFI.close();
-    _timer?.cancel();
-    _timerDidChangeMetrics?.cancel();
-    gFFI.dialogManager.dismissAll();
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-        overlays: SystemUiOverlay.values);
-    WakelockManager.disable(_uniqueKey);
-    removeSharedStates(widget.id);
-    // `on_voice_call_closed` should be called when the connection is ended.
-    // The inner logic of `on_voice_call_closed` will check if the voice call is active.
-    // Only one client is considered here for now.
-    gFFI.chatModel.onVoiceCallClosed("End connection");
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _ownerRoute = IosSessionRouteOwner.register(context, gFFI);
+  }
+
+  @override
+  void dispose() {
+    IosSessionRouteOwner.unregister(gFFI, route: _ownerRoute);
+    try {
+      WidgetsBinding.instance.removeObserver(this);
+      _timer?.cancel();
+      _timerDidChangeMetrics?.cancel();
+      _mobileFocusNode.dispose();
+      _physicalFocusNode.dispose();
+      gFFI.dialogManager.hideMobileActionsOverlay(store: false);
+      gFFI.inputModel.listenToMouse(false);
+      gFFI.imageModel.disposeImage();
+      gFFI.cursorModel.disposeImages();
+    } finally {
+      try {
+        super.dispose();
+      } finally {
+        _startSessionTeardown();
+      }
+    }
+  }
+
+  bool _ownsCurrentSession() => gFFI.sessionGeneration == _sessionGeneration;
+
+  void _startSessionTeardown() {
+    if (_sessionTeardownFuture != null) return;
+    final closingGeneration = _sessionGeneration;
+    final registered = _sessionRegistered;
+    final uniqueKey = _uniqueKey;
+    final peerId = widget.id;
+    final sessionToken = widget.sessionToken;
+    bool ownsSession() => closingGeneration == gFFI.sessionGeneration;
+    _sessionTeardownFuture = () async {
+      try {
+        if (registered && ownsSession()) {
+          try {
+            await bind.sessionClose(sessionId: sessionId);
+          } catch (error, stack) {
+            debugPrint('View camera session close failed: $error\n$stack');
+          }
+        }
+        if (registered && ownsSession()) {
+          try {
+            await gFFI.close(
+              closeSession: false,
+              generation: closingGeneration,
+            );
+            gFFI.dialogManager.dismissAll();
+            removeSharedStates(peerId);
+            // `on_voice_call_closed` should be called when the connection is
+            // ended. The inner logic checks whether the voice call is active.
+            gFFI.chatModel.onVoiceCallClosed("End connection");
+          } catch (error, stack) {
+            debugPrint('View camera model teardown failed: $error\n$stack');
+          }
+        }
+      } finally {
+        sessionToken?.settleFromPage();
+      }
+      try {
+        if (ownsSession()) {
+          await gFFI.invokeMethod("enable_soft_keyboard", true);
+        }
+        if (ownsSession()) {
+          await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+              overlays: SystemUiOverlay.values);
+        }
+        WakelockManager.disable(uniqueKey);
+      } catch (error, stack) {
+        debugPrint('View camera UI teardown failed: $error\n$stack');
+      }
+    }();
   }
 
   @override

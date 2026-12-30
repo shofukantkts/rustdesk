@@ -45,7 +45,7 @@ use crossbeam_queue::ArrayQueue;
 use hbb_common::tokio::sync::mpsc::error::TryRecvError;
 use hbb_common::{
     allow_err,
-    config::{self, LocalConfig, PeerConfig, TransferSerde},
+    config::{self, LocalConfig, TransferSerde},
     get_time, log,
     protobuf::Message as _,
     rendezvous_proto::ConnType,
@@ -73,6 +73,7 @@ use std::{
 
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
+    round: u32,
     audio_sender: MediaSender,
     receiver: mpsc::UnboundedReceiver<Data>,
     sender: mpsc::UnboundedSender<Data>,
@@ -85,6 +86,7 @@ pub struct Remote<T: InvokeUiSession> {
     timer: crate::RustDeskInterval,
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
     is_connected: bool,
+    established: bool,
     first_frame: bool,
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     client_conn_id: i32, // used for file clipboard
@@ -120,9 +122,14 @@ impl<T: InvokeUiSession> Remote<T> {
         handler: Session<T>,
         receiver: mpsc::UnboundedReceiver<Data>,
         sender: mpsc::UnboundedSender<Data>,
+        round: u32,
     ) -> Self {
+        handler.ui_handler.set_connection_round(round);
+        *handler.server_file_transfer_enabled.write().unwrap() = true;
+        handler.ui_handler.set_permission("file", true);
         Self {
             handler,
+            round,
             audio_sender: crate::client::start_audio_thread(),
             receiver,
             sender,
@@ -132,6 +139,7 @@ impl<T: InvokeUiSession> Remote<T> {
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             last_update_jobs_status: (Instant::now(), Default::default()),
             is_connected: false,
+            established: false,
             first_frame: false,
             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
             client_conn_id: 0,
@@ -146,6 +154,10 @@ impl<T: InvokeUiSession> Remote<T> {
             last_record_state: false,
             sent_close_reason: false,
         }
+    }
+
+    pub(crate) fn is_round_current(&self) -> bool {
+        self.handler.is_round_current(self.round)
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
@@ -182,6 +194,14 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
+        if !self.is_round_current() {
+            log::info!(
+                "Session {} skip cancelled round {} before dialing",
+                self.handler.get_id(),
+                round
+            );
+            return;
+        }
         match Client::start(
             &self.handler.get_id(),
             key,
@@ -192,11 +212,6 @@ impl<T: InvokeUiSession> Remote<T> {
         .await
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
-                self.handler
-                    .connection_round_state
-                    .lock()
-                    .unwrap()
-                    .set_connected();
                 let is_secured = peer.is_secured();
                 // Only WebRTC needs refining: its label names the transport that won the race,
                 // not the family ICE ended up nominating, and it is the one path where the two
@@ -206,8 +221,37 @@ impl<T: InvokeUiSession> Remote<T> {
                 } else {
                     stream_type
                 };
+                if !self.is_round_current() {
+                    log::info!(
+                        "Session {} drop stale round {} connection",
+                        self.handler.lc.read().unwrap().session_id,
+                        round
+                    );
+                    self.handle_disconnected(round);
+                    return;
+                }
+                self.established = true;
+                if !self
+                    .handler
+                    .connection_round_state
+                    .lock()
+                    .unwrap()
+                    .set_connected(round)
+                {
+                    self.handle_disconnected(round);
+                    return;
+                }
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
+                log::info!(
+                    "P2P connection established: peer={}, round={}, stream_type={}, direct={}, secure={}, server_signed_pk_verified={}",
+                    self.handler.get_id(),
+                    round,
+                    stream_type,
+                    direct,
+                    is_secured,
+                    pk.is_some()
+                );
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
@@ -222,6 +266,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     if kcp.is_some() {
                         tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
                     }
+                    self.handle_disconnected(round);
+                    return;
+                }
+                if !self.is_round_current() {
                     self.handle_disconnected(round);
                     return;
                 }
@@ -268,8 +316,14 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut peer_gone = false;
 
                 loop {
+                    if !self.is_round_current() {
+                        break;
+                    }
                     tokio::select! {
                         res = peer.next() => {
+                            if !self.is_round_current() {
+                                break;
+                            }
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
@@ -301,16 +355,22 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
-                                if !self.handle_msg_from_ui(d, &mut peer).await {
+                                if !self.handle_msg_from_ui(d, &mut peer, round).await {
                                     break;
                                 }
                             }
                         }
                         _msg = rx_clip_client.recv() => {
+                            if !self.is_round_current() {
+                                break;
+                            }
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
                         }
                         _ = self.timer.tick() => {
+                            if !self.is_round_current() {
+                                break;
+                            }
                             if last_recv_time.elapsed() >= SEC30 {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
@@ -326,6 +386,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            if !self.is_round_current() {
+                                break;
+                            }
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -421,6 +484,15 @@ impl<T: InvokeUiSession> Remote<T> {
                 if let Some(s) = self.stop_voice_call_sender.take() {
                     s.send(()).ok();
                 }
+                if !self.sent_close_reason {
+                    let send_ui_close = {
+                        let state = self.handler.connection_round_state.lock().unwrap();
+                        self.established && state.is_round_gt(round)
+                    };
+                    if send_ui_close {
+                        self.send_close_reason(&mut peer, "ui_data_close").await;
+                    }
+                }
                 if kcp.is_some() {
                     // Attempted rather than skipped even here: if the loss was one-way the peer
                     // does get it, and drops its side instead of waiting out its own timeout.
@@ -435,9 +507,12 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Err(err) => {
-                self.handler.on_establish_connection_error(err.to_string());
+                if self.is_round_current() {
+                    self.handler.on_establish_connection_error(err.to_string());
+                }
             }
         }
+        let _ = self.sync_jobs_status_to_local().await;
         self.handle_disconnected(round);
     }
 
@@ -645,10 +720,28 @@ impl<T: InvokeUiSession> Remote<T> {
         self.sent_close_reason = true;
     }
 
-    async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
+    async fn handle_msg_from_ui(
+        &mut self,
+        data: Data,
+        peer: &mut Stream,
+        round: u32,
+    ) -> bool {
+        if !matches!(data, Data::Close) && !self.is_round_current() {
+            return false;
+        }
         match data {
             Data::Close => {
-                log::info!("Closing connection {}: Data::Close from UI", self.handler.get_id());
+                let session_id = self.handler.lc.read().unwrap().session_id;
+                let round_kind = if round <= 1 { "first" } else { "reconnect" };
+                let thread_is_some = self.handler.thread.lock().unwrap().is_some();
+                log::info!(
+                    "Session {} round {} ({}) Data::Close from UI: peer={}, thread={}",
+                    session_id,
+                    round,
+                    round_kind,
+                    self.handler.get_id(),
+                    thread_is_some
+                );
                 self.send_close_reason(peer, "ui_data_close").await;
                 return false;
             }
@@ -727,7 +820,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 to,
                                 job.files().len()
                             );
-                            self.handler.update_folder_files(
+                            self.handler.update_folder_files_with_round(
+                                self.round,
                                 job.id(),
                                 job.files(),
                                 path,
@@ -797,7 +891,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 to,
                                 job.files().len()
                             );
-                            self.handler.update_folder_files(
+                            self.handler.update_folder_files_with_round(
+                                self.round,
                                 job.id(),
                                 job.files(),
                                 path,
@@ -939,7 +1034,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 } else {
                     match fs::get_recursive_files(&path, include_hidden) {
                         Ok(entries) => {
-                            self.handler.update_folder_files(
+                            self.handler.update_folder_files_with_round(
+                                self.round,
                                 id,
                                 &entries,
                                 path.clone(),
@@ -1175,7 +1271,6 @@ impl<T: InvokeUiSession> Remote<T> {
         if !self.is_connected {
             return false;
         }
-        let mut config: PeerConfig = self.handler.load_config();
         let mut transfer_metas = TransferSerde::default();
         for job in self.read_jobs.iter() {
             let json_str = serde_json::to_string(&job.gen_meta()).unwrap_or_default();
@@ -1186,11 +1281,21 @@ impl<T: InvokeUiSession> Remote<T> {
             transfer_metas.write_jobs.push(json_str);
         }
         log::info!("meta: {:?}", transfer_metas);
-        if config.transfer != transfer_metas {
-            config.transfer = transfer_metas;
-            self.handler.save_config(config);
+        let _connection_round_state = self.handler.connection_round_state.lock().unwrap();
+        if self
+            .handler
+            .last_transfer_snapshot_round
+            .load(Ordering::SeqCst)
+            > self.round
+        {
+            return false;
         }
-        true
+        let mut lc = self.handler.lc.write().unwrap();
+        let saved = lc.save_transfer(transfer_metas);
+        self.handler
+            .last_transfer_snapshot_round
+            .store(self.round, Ordering::SeqCst);
+        saved
     }
 
     async fn send_toggle_virtual_display_msg(&self, peer: &mut Stream) {
@@ -1266,12 +1371,12 @@ impl<T: InvokeUiSession> Remote<T> {
                 v.fps_control.inactive_counter = 0;
             }
         });
-        let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
-        let custom_fps = custom_fps.lock().unwrap().clone();
+        let custom_fps = self.handler.lc.read().unwrap().get_effective_custom_fps();
         let mut custom_fps = custom_fps.unwrap_or(30);
         if custom_fps < 5 || custom_fps > 120 {
             custom_fps = 30;
         }
+        let candidate_limit = custom_fps;
         let inactive_threshold = 15;
         let max_queue_len = self
             .video_threads
@@ -1335,17 +1440,52 @@ impl<T: InvokeUiSession> Remote<T> {
             if auto_fps < 1 {
                 auto_fps = 1;
             }
-            if Some(auto_fps) != last_auto_fps {
-                let mut misc = Misc::new();
-                misc.set_option(OptionMessage {
-                    custom_fps: auto_fps as _,
-                    ..Default::default()
-                });
-                let mut msg = Message::new();
-                msg.set_misc(misc);
-                self.sender.send(Data::Message(msg)).ok();
-                log::info!("Set fps to {}", auto_fps);
-                self.handler.lc.write().unwrap().last_auto_fps = Some(auto_fps);
+            // Re-check the effective upper limit and enqueue under the same lc
+            // lock used by manual quality/FPS updates so stale values cannot
+            // overtake newer ones.
+            let connection_round_state = self.handler.connection_round_state.lock().unwrap();
+            if connection_round_state.is_round_gt(self.round) {
+                log::info!(
+                    "Drop stale auto fps candidate {}: round {} is no longer current",
+                    auto_fps,
+                    self.round
+                );
+            } else {
+                let mut lc = self.handler.lc.write().unwrap();
+                let effective_limit = lc.get_effective_custom_fps().unwrap_or(30);
+                let effective_limit = if (5..=120).contains(&effective_limit) {
+                    effective_limit
+                } else {
+                    30
+                };
+                if effective_limit != candidate_limit {
+                    log::info!(
+                        "Drop stale auto fps candidate {}: limit changed from {} to {}",
+                        auto_fps,
+                        candidate_limit,
+                        effective_limit
+                    );
+                } else {
+                    if auto_fps > effective_limit {
+                        auto_fps = effective_limit;
+                    }
+                    if auto_fps < 1 {
+                        auto_fps = 1;
+                    }
+                    if Some(auto_fps) != lc.last_auto_fps {
+                        let mut misc = Misc::new();
+                        misc.set_option(OptionMessage {
+                            custom_fps: auto_fps as _,
+                            ..Default::default()
+                        });
+                        let mut msg = Message::new();
+                        msg.set_misc(misc);
+                        if self.sender.send(Data::Message(msg)).is_ok() {
+                            log::info!("Set fps to {}", auto_fps);
+                            lc.last_auto_fps = Some(auto_fps);
+                        }
+                    }
+                }
             }
         }
         // send refresh
@@ -1405,6 +1545,9 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
+        if !self.is_round_current() {
+            return false;
+        }
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
@@ -1446,6 +1589,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         .handler
                         .handle_hash(&self.handler.password.clone(), hash, peer)
                         .await
+                        || !self.is_round_current()
                     {
                         return false;
                     }
@@ -1631,6 +1775,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.update_empty_dirs(res);
                         }
                         Some(file_response::Union::Dir(fd)) => {
+                            if !self.is_round_current() {
+                                return false;
+                            }
                             #[cfg(windows)]
                             let entries = fd.entries.to_vec();
                             #[cfg(not(windows))]
@@ -1651,7 +1798,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                     set_files_err = Some(err.to_string());
                                 } else {
                                     job.set_finished_size_on_resume();
-                                    self.handler.update_folder_files(
+                                    self.handler.update_folder_files_with_round(
+                                        self.round,
                                         fd.id,
                                         job.files(),
                                         fd.path,
@@ -1664,11 +1812,23 @@ impl<T: InvokeUiSession> Remote<T> {
                                 // - remote remove flow executes deletions on peer side;
                                 // - local remove flow is populated from local get_recursive_files().
                                 job.files = entries;
-                                self.handler
-                                    .update_folder_files(fd.id, &job.files, fd.path, false, false);
+                                self.handler.update_folder_files_with_round(
+                                    self.round,
+                                    fd.id,
+                                    &job.files,
+                                    fd.path,
+                                    false,
+                                    false,
+                                );
                             } else {
-                                self.handler
-                                    .update_folder_files(fd.id, &entries, fd.path, false, false);
+                                self.handler.update_folder_files_with_round(
+                                    self.round,
+                                    fd.id,
+                                    &entries,
+                                    fd.path,
+                                    false,
+                                    false,
+                                );
                             }
                             if let Some(err) = set_files_err {
                                 log::warn!(
@@ -2519,6 +2679,7 @@ impl<T: InvokeUiSession> Remote<T> {
             discard_queue: discard_queue.clone(),
         };
         let handler = self.handler.ui_handler.clone();
+        let round = self.round;
         crate::client::start_video_thread(
             self.handler.clone(),
             display,
@@ -2533,7 +2694,7 @@ impl<T: InvokeUiSession> Remote<T> {
                   pixelbuffer: bool| {
                 *frame_count.write().unwrap() += 1;
                 if pixelbuffer {
-                    handler.on_rgba(display, data);
+                    handler.on_rgba_with_round(display, data, round);
                 } else {
                     #[cfg(all(feature = "vram", feature = "flutter"))]
                     handler.on_texture(display, _texture);

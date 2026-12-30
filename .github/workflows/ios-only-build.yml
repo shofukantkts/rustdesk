@@ -88,6 +88,7 @@ jobs:
 
           echo "vcpkg_asset=${VCPKG_ASSET}" >> "$GITHUB_OUTPUT"
           echo "rustlib_asset=${RUSTLIB_ASSET}" >> "$GITHUB_OUTPUT"
+          echo "rustlib_hash=${RUSTLIB_HASH}" >> "$GITHUB_OUTPUT"
           echo "Computed VCPKG_ASSET=${VCPKG_ASSET}"
           echo "Computed RUSTLIB_ASSET=${RUSTLIB_ASSET}"
 
@@ -100,13 +101,45 @@ jobs:
         run: |
           set -euo pipefail
           ASSET="${{ steps.cache-keys.outputs.rustlib_asset }}"
-          if gh release download "$CACHE_RELEASE_TAG" --pattern "$ASSET" --dir "$RUNNER_TEMP" --clobber 2>/dev/null; then
+          MANIFEST_ASSET="${ASSET%.tar.gz}.json"
+          RUSTLIB_HASH="${{ steps.cache-keys.outputs.rustlib_hash }}"
+          if gh release download "$CACHE_RELEASE_TAG" --pattern "$ASSET" --pattern "$MANIFEST_ASSET" --dir "$RUNNER_TEMP" --clobber 2>/dev/null; then
             mkdir -p target/aarch64-apple-ios/release
             tar -xzf "$RUNNER_TEMP/$ASSET" -C target/aarch64-apple-ios/release
             rm -f "$RUNNER_TEMP/$ASSET"
-            ls -lh target/aarch64-apple-ios/release/liblibrustdesk.a
-            echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "Restored prebuilt liblibrustdesk.a from Release asset: $ASSET"
+            MANIFEST="$RUNNER_TEMP/$MANIFEST_ASSET"
+            LIB_PATH="target/aarch64-apple-ios/release/liblibrustdesk.a"
+            if [ -s "$LIB_PATH" ] && [ -s "$MANIFEST" ]; then
+              manifest_values="$(python3 - "$MANIFEST" 2>/dev/null <<'PY' || true
+          import json, sys
+          try:
+              data = json.load(open(sys.argv[1]))
+          except Exception:
+              data = {}
+          if not isinstance(data, dict):
+              data = {}
+          print(data.get("rust_hash", ""))
+          print(data.get("lib_sha256", ""))
+          PY
+          )"
+              manifest_hash="$(printf '%s\n' "$manifest_values" | sed -n '1p')"
+              manifest_sha="$(printf '%s\n' "$manifest_values" | sed -n '2p')"
+              actual_sha="$(shasum -a 256 "$LIB_PATH" | awk '{print $1}')"
+            else
+              manifest_hash=""
+              manifest_sha=""
+              actual_sha=""
+            fi
+            rm -f "$MANIFEST"
+            if [ "$manifest_hash" = "$RUSTLIB_HASH" ] && [ -n "$manifest_sha" ] && [ "$manifest_sha" = "$actual_sha" ]; then
+              ls -lh "$LIB_PATH"
+              echo "hit=true" >> "$GITHUB_OUTPUT"
+              echo "Restored prebuilt liblibrustdesk.a from Release asset: $ASSET (sha256 verified)"
+            else
+              echo "Prebuilt liblibrustdesk.a failed manifest verification; rebuilding"
+              rm -f "$LIB_PATH"
+              echo "hit=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "hit=false" >> "$GITHUB_OUTPUT"
             echo "No prebuilt liblibrustdesk.a found for: $ASSET"
@@ -235,9 +268,19 @@ jobs:
           }
           ensure_cache_release
           tar -czf "$RUNNER_TEMP/$ASSET" -C target/aarch64-apple-ios/release liblibrustdesk.a
+          LIB_SHA256="$(shasum -a 256 target/aarch64-apple-ios/release/liblibrustdesk.a | awk '{print $1}')"
+          MANIFEST="$RUNNER_TEMP/${ASSET%.tar.gz}.json"
+          python3 - "$MANIFEST" "${{ steps.cache-keys.outputs.rustlib_hash }}" "$LIB_SHA256" <<'PY'
+          import json
+          import sys
+
+          manifest_path, rust_hash, lib_sha = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(manifest_path, "w") as f:
+              json.dump({"rust_hash": rust_hash, "lib_sha256": lib_sha}, f)
+          PY
           ls -lh "$RUNNER_TEMP/$ASSET"
-          gh release upload "$CACHE_RELEASE_TAG" "$RUNNER_TEMP/$ASSET" --clobber
-          rm -f "$RUNNER_TEMP/$ASSET"
+          gh release upload "$CACHE_RELEASE_TAG" "$RUNNER_TEMP/$ASSET" "$MANIFEST" --clobber
+          rm -f "$RUNNER_TEMP/$ASSET" "$MANIFEST"
 
       - name: Install flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2

@@ -86,11 +86,23 @@ class IosWallpaperCache {
     required File sourceFile,
   }) async {
     if (!sourceFile.existsSync()) return;
+    final bytes = await sourceFile.readAsBytes();
+    await saveCustomBytes(
+      keys: keys,
+      bytes: bytes,
+      name: sourceFile.path,
+    );
+  }
+
+  Future<void> saveCustomBytes({
+    required Iterable<String> keys,
+    required List<int> bytes,
+    String name = '',
+  }) async {
     final dir = await _ensureDir();
     if (dir == null) return;
-    final bytes = await sourceFile.readAsBytes();
     if (bytes.isEmpty) return;
-    final ext = sourceFile.path.toLowerCase().endsWith('.png') ? 'png' : 'jpg';
+    final ext = name.toLowerCase().endsWith('.png') ? 'png' : 'jpg';
     for (final raw in keys) {
       if (raw.trim().isEmpty) continue;
       final key = _sanitizeKey(raw);

@@ -229,6 +229,38 @@ class _PeersViewState extends State<_PeersView>
   String _cardId(String id) => widget.peers.name + id;
   String _peerId(String cardId) => cardId.replaceAll(widget.peers.name, '');
 
+  /// Resolve credentials by the original channel id from the address book at
+  /// connection time, then dial the normalized endpoint. Only the address book
+  /// tab may use address book credentials; recent/favorite/LAN entries with the
+  /// same id must not inherit the shared password.
+  void _connectResolvedPeer(BuildContext context, String originalId,
+      {BaseAb? sourceAb}) {
+    final dialId = hostChannelConnectId(originalId);
+    if (widget.peerTabIndex != PeerTabIndex.ab) {
+      connect(context, dialId);
+      return;
+    }
+    final book = sourceAb ?? gFFI.abModel.current;
+    Peer? peer;
+    for (final entry in book.peers) {
+      if (entry.id == originalId) {
+        peer = entry;
+        break;
+      }
+    }
+    if (peer == null) {
+      connect(context, dialId);
+      return;
+    }
+    connectInPeerTab(
+      context,
+      peer,
+      PeerTabIndex.ab,
+      connectId: dialId,
+      sourceAb: book,
+    );
+  }
+
   Widget _buildPeersView(Peers peers) {
     final updateEvent = peers.event;
     final body = ObxValue<RxList>((filters) {
@@ -264,7 +296,7 @@ class _PeersViewState extends State<_PeersView>
                         isMultiSelectionMode: () =>
                             gFFI.peerTabModel.multiSelectionMode,
                         onSelect: () => gFFI.peerTabModel.select(peer),
-                        onConnect: (selectedPeerId) async {
+                        onConnect: (selectedPeerId, sourceAb) async {
                           final selectedPeer = selectedPeerId == peer.id
                               ? peer
                               : Peer.fromJson({
@@ -275,6 +307,7 @@ class _PeersViewState extends State<_PeersView>
                             context,
                             selectedPeer,
                             widget.peerTabIndex,
+                            sourceAb: sourceAb,
                           );
                         },
                         child: peerCard,
@@ -357,7 +390,9 @@ class _PeersViewState extends State<_PeersView>
     final visible = <Peer>[];
     for (final peer in peers) {
       final group = store.groupForPeer(peer.id);
-      if (group == null || group.channels.length < 2) {
+      if (group == null ||
+          group.channels.length < 2 ||
+          !group.channelBindingConfirmed) {
         visible.add(peer);
         continue;
       }
@@ -388,18 +423,8 @@ class _PeersViewState extends State<_PeersView>
           platform: peer.platform,
           isMultiSelectionMode: () => gFFI.peerTabModel.multiSelectionMode,
           onSelect: () => gFFI.peerTabModel.select(peer),
-          onConnect: (selectedPeerId) async {
-            final selectedPeer = selectedPeerId == peer.id
-                ? peer
-                : Peer.fromJson({
-                    ...peer.toJson(),
-                    'id': selectedPeerId,
-                  });
-            connectInPeerTab(
-              context,
-              selectedPeer,
-              widget.peerTabIndex,
-            );
+          onConnect: (selectedPeerId, sourceAb) async {
+            _connectResolvedPeer(context, selectedPeerId, sourceAb: sourceAb);
           },
           child: peerCard,
         ),

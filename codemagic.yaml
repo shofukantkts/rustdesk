@@ -12,10 +12,10 @@ workflows:
         MAC_RUST_VERSION: "1.81"
         VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
         REPO_SLUG: "shofukantkts/rustdesk"
-        FALLBACK_RUSTLIB_ASSET: "liblibrustdesk-arm64-ios-c96f799663fea45a.tar.gz"
     cache:
       cache_paths:
         - $CM_BUILD_DIR/target/aarch64-apple-ios/release/liblibrustdesk.a
+        - $CM_BUILD_DIR/target/aarch64-apple-ios/release/liblibrustdesk.a.rustlib-hash
         - $CM_BUILD_DIR/flutter/ios/Pods
         - $HOME/.pub-cache
     triggering:
@@ -32,27 +32,81 @@ workflows:
               shasum -a 256 src/bridge_generated.rs src/bridge_generated.io.rs
             } | shasum -a 256 | cut -c1-16
           )"
+          RUSTLIB_DIR="target/aarch64-apple-ios/release"
+          RUSTLIB="$RUSTLIB_DIR/liblibrustdesk.a"
+          MARKER="$RUSTLIB_DIR/liblibrustdesk.a.rustlib-hash"
           ASSET="liblibrustdesk-arm64-ios-${RUSTLIB_HASH}.tar.gz"
+          MANIFEST_ASSET="liblibrustdesk-arm64-ios-${RUSTLIB_HASH}.json"
           URL="https://github.com/${REPO_SLUG}/releases/download/${CACHE_RELEASE_TAG}/${ASSET}"
-          FALLBACK_URL="https://github.com/${REPO_SLUG}/releases/download/${CACHE_RELEASE_TAG}/${FALLBACK_RUSTLIB_ASSET}"
+          MANIFEST_URL="https://github.com/${REPO_SLUG}/releases/download/${CACHE_RELEASE_TAG}/${MANIFEST_ASSET}"
+          MANIFEST_FILE="/tmp/rustlib_manifest.json"
 
-          mkdir -p target/aarch64-apple-ios/release
-          if [ -s target/aarch64-apple-ios/release/liblibrustdesk.a ]; then
-            echo "Using Codemagic cached liblibrustdesk.a"
-            ls -lh target/aarch64-apple-ios/release/liblibrustdesk.a
-            exit 0
-          fi
+          echo "Checkout SHA: $(git rev-parse HEAD)"
+          echo "Rust hash: $RUSTLIB_HASH"
+          echo "Bridge source: $(shasum -a 256 src/bridge_generated.rs src/bridge_generated.io.rs | tr '\n' ' ')"
+          echo "Bridge source commit: $(git log -1 --format=%H -- src/bridge_generated.rs src/bridge_generated.io.rs)"
 
-          echo "Trying exact asset: $URL"
-          if curl -fSL --retry 3 -o /tmp/rustlib.tar.gz "$URL"; then
-            echo "Downloaded exact asset: $ASSET"
+          download_manifest() {
+            rm -f "$MANIFEST_FILE"
+            if ! curl -fSL --retry 3 -o "$MANIFEST_FILE" "$MANIFEST_URL"; then
+              echo "ERROR: Rust static library manifest not found: $MANIFEST_URL" >&2
+              exit 1
+            fi
+          }
+
+          verify_with_manifest() {
+            local lib_path="$1"
+            if [ ! -s "$MANIFEST_FILE" ]; then
+              echo "ERROR: manifest is missing or empty: $MANIFEST_FILE" >&2
+              exit 1
+            fi
+            local manifest_rust_hash manifest_sha actual_sha
+            manifest_rust_hash="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rust_hash",""))' "$MANIFEST_FILE")"
+            manifest_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("lib_sha256",""))' "$MANIFEST_FILE")"
+            if [ "$manifest_rust_hash" != "$RUSTLIB_HASH" ]; then
+              echo "ERROR: manifest rust_hash mismatch: expected $RUSTLIB_HASH, got '$manifest_rust_hash'" >&2
+              exit 1
+            fi
+            if [ -z "$manifest_sha" ]; then
+              echo "ERROR: manifest has no lib_sha256" >&2
+              exit 1
+            fi
+            actual_sha="$(shasum -a 256 "$lib_path" | awk '{print $1}')"
+            if [ "$actual_sha" != "$manifest_sha" ]; then
+              echo "ERROR: static lib SHA-256 mismatch: manifest=$manifest_sha actual=$actual_sha" >&2
+              exit 1
+            fi
+            echo "Verified static lib SHA-256: $actual_sha (rust_hash=$manifest_rust_hash)"
+          }
+
+          mkdir -p "$RUSTLIB_DIR"
+          if [ -s "$RUSTLIB" ] && [ -f "$MARKER" ] && [ "$(cat "$MARKER")" = "$RUSTLIB_HASH" ]; then
+            echo "Codemagic cache hit; verifying liblibrustdesk.a against manifest"
+            download_manifest
+            verify_with_manifest "$RUSTLIB"
+            echo "Using Codemagic cached liblibrustdesk.a (manifest verified)"
           else
-            echo "Exact hash not found, falling back to latest cached lib: $FALLBACK_RUSTLIB_ASSET"
-            curl -fSL --retry 3 -o /tmp/rustlib.tar.gz "$FALLBACK_URL"
+            echo "Cache miss or hash marker mismatch; removing stale library and downloading exact asset: $URL"
+            rm -f "$RUSTLIB" "$MARKER" /tmp/rustlib.tar.gz
+            download_manifest
+            if ! curl -fSL --retry 3 -o /tmp/rustlib.tar.gz "$URL"; then
+              echo "ERROR: exact Rust static library asset not found: $URL" >&2
+              echo "Build the matching library with the GitHub iOS workflow first." >&2
+              exit 1
+            fi
+            tar -xzf /tmp/rustlib.tar.gz -C "$RUSTLIB_DIR"
+            rm -f /tmp/rustlib.tar.gz
+            if [ ! -s "$RUSTLIB" ]; then
+              echo "ERROR: downloaded asset did not contain $RUSTLIB" >&2
+              exit 1
+            fi
+            verify_with_manifest "$RUSTLIB"
+            printf '%s\n' "$RUSTLIB_HASH" > "$MARKER"
+            echo "Downloaded exact asset: $ASSET"
           fi
-          tar -xzf /tmp/rustlib.tar.gz -C target/aarch64-apple-ios/release
-          rm -f /tmp/rustlib.tar.gz
-          ls -lh target/aarch64-apple-ios/release/liblibrustdesk.a
+
+          echo "Static lib SHA-256: $(shasum -a 256 "$RUSTLIB")"
+          ls -lh "$RUSTLIB"
 
       - name: Patch Flutter 3.24.5 dropdown menu patch
         script: |

@@ -90,10 +90,25 @@ class FileModel {
   }
 
   Future<void> onReady() async {
-    fileFetcher.beginRemoteSession();
+    fileFetcher.beginRemoteSession(resetRound: true);
     await evtLoop.onReady();
     if (!isWeb) await localController.onReady();
     await remoteController.onReady();
+  }
+
+  /// Invalidate remote directory requests when a remote-control session
+  /// starts or its connection round changes.
+  void beginRemoteSession({bool resetRound = false}) {
+    fileFetcher.beginRemoteSession(resetRound: resetRound);
+    evtLoop.clear();
+  }
+
+  /// Invalidate remote directory requests and stop the overwrite-confirm loop
+  /// when the owning remote-control session ends.
+  Future<void> endRemoteSession() async {
+    fileFetcher.beginRemoteSession(resetRound: true);
+    evtLoop.clear();
+    await evtLoop.close();
   }
 
   Future<void> close() async {
@@ -109,11 +124,14 @@ class FileModel {
   }
 
   void receiveFileDir(Map<String, dynamic> evt) {
+    final round = int.tryParse(evt['round']?.toString() ?? '');
+    if (fileFetcher.isStaleResponse(round)) return;
     if (evt['is_local'] == "false") {
       // init remote home, the remote connection will send one dir event when established. TODO opt
       remoteController.initDirAndHome(evt);
     }
-    fileFetcher.tryCompleteTask(evt['value'], evt['is_local']);
+    fileFetcher.tryCompleteTask(evt['value'], evt['is_local'],
+        connectionRound: round);
   }
 
   void receiveEmptyDirs(Map<String, dynamic> evt) {
@@ -154,60 +172,110 @@ class FileModel {
 
   Future<void> postOverrideFileConfirm(Map<String, dynamic> evt) async {
     final id = int.tryParse(evt['id']?.toString() ?? '');
-    if (id == null || !jobController.hasTransferConflictJob(id)) {
+    final target = parent.target;
+    if (id == null ||
+        target == null ||
+        !jobController.hasTransferConflictJob(id)) {
       debugPrint("Ignore stale override confirm event: $evt");
       return;
     }
-    evtLoop.pushEvent(
-        _FileDialogEvent(WeakReference(this), FileDialogType.overwrite, evt));
+    evtLoop.pushEvent(_FileDialogEvent(
+      WeakReference(this),
+      FileDialogType.overwrite,
+      evt,
+      sessionGeneration: target.sessionGeneration,
+      epoch: target.ffiModel.iosReconnectEpoch,
+    ));
   }
 
   Future<void> overrideFileConfirm(Map<String, dynamic> evt,
-      {bool? overrideConfirm, bool skip = false}) async {
+      {bool? overrideConfirm,
+      bool skip = false,
+      int? sessionGeneration,
+      int? epoch}) async {
     final id = int.tryParse(evt['id']?.toString() ?? '') ?? 0;
-    if (id == 0 || !jobController.hasTransferConflictJob(id)) {
+    final target = parent.target;
+    if (id == 0 ||
+        target == null ||
+        !jobController.hasTransferConflictJob(id)) {
       debugPrint("Ignore override confirm for inactive job: $evt");
       return;
     }
+    final expectedGeneration = sessionGeneration ?? target.sessionGeneration;
+    final expectedEpoch = epoch ?? target.ffiModel.iosReconnectEpoch;
+    bool isCurrent() =>
+        !target.closed &&
+        target.sessionGeneration == expectedGeneration &&
+        target.ffiModel.iosReconnectEpoch == expectedEpoch &&
+        target.ffiModel.permissions['file'] == true;
+    if (!isCurrent()) {
+      jobController.updateJobStatus(id, error: 'session_changed');
+      return;
+    }
+    final fileNum = int.tryParse(evt['file_num']?.toString() ?? '') ?? 0;
+    final isUpload = evt['is_upload'] == "true";
     // If `skip == true`, it means to skip this file without showing dialog.
     // Because `resp` may be null after the user operation or the last remembered operation,
     // and we should distinguish them.
-    final resp = overrideConfirm ??
-        (!skip
-            ? await showFileConfirmDialog(translate("Overwrite"),
-                "${evt['read_path']}", true, evt['is_identical'] == "true")
-            : null);
-    if (!jobController.hasTransferConflictJob(id)) {
-      debugPrint("Ignore override confirm result for inactive job: $evt");
-      return;
-    }
-    if (false == resp) {
-      await jobController.cancelTransferConflictBatch(id);
-    } else {
-      var need_override = false;
-      if (resp == null) {
-        // skip
-        need_override = false;
+    try {
+      final resp = overrideConfirm ??
+          (!skip
+              ? await showFileConfirmDialog(translate("Overwrite"),
+                  "${evt['read_path']}", true, evt['is_identical'] == "true")
+              : null);
+      if (!jobController.hasTransferConflictJob(id)) {
+        debugPrint("Ignore override confirm result for inactive job: $evt");
+        return;
+      }
+      if (!isCurrent()) {
+        jobController.updateJobStatus(id, error: 'session_changed');
+        return;
+      }
+      if (false == resp) {
+        await jobController.cancelTransferConflictBatch(id);
       } else {
-        // overwrite
-        need_override = true;
+        var need_override = false;
+        if (resp == null) {
+          // skip
+          need_override = false;
+        } else {
+          // overwrite
+          need_override = true;
+        }
+        // Update the loop config.
+        if (fileConfirmCheckboxRemember) {
+          jobController.rememberTransferConflictBatch(id, resp);
+          evtLoop.setSkip(!need_override);
+        }
+        await bind.sessionSetConfirmOverrideFile(
+            sessionId: sessionId,
+            actId: id,
+            fileNum: fileNum,
+            needOverride: need_override,
+            remember: fileConfirmCheckboxRemember,
+            isUpload: isUpload);
       }
       // Update the loop config.
       if (fileConfirmCheckboxRemember) {
-        jobController.rememberTransferConflictBatch(id, resp);
-        evtLoop.setSkip(!need_override);
+        evtLoop.setOverrideConfirm(resp);
       }
-      await bind.sessionSetConfirmOverrideFile(
-          sessionId: sessionId,
-          actId: id,
-          fileNum: int.parse(evt['file_num']),
-          needOverride: need_override,
-          remember: fileConfirmCheckboxRemember,
-          isUpload: evt['is_upload'] == "true");
-    }
-    // Update the loop config.
-    if (fileConfirmCheckboxRemember) {
-      evtLoop.setOverrideConfirm(resp);
+    } catch (error, stack) {
+      debugPrint('override confirm failed: $error\n$stack');
+      jobController.updateJobStatus(id, error: 'confirm_failed');
+      if (!isCurrent()) {
+        return;
+      }
+      try {
+        await bind.sessionSetConfirmOverrideFile(
+            sessionId: sessionId,
+            actId: id,
+            fileNum: fileNum,
+            needOverride: false,
+            remember: false,
+            isUpload: isUpload);
+      } catch (_) {
+        // The session may already be gone.
+      }
     }
   }
 
@@ -1407,11 +1475,25 @@ class JobResultListener<T> {
 
 class _RemoteReadTask {
   final bool includeHidden;
+  final int round;
+  final int connectionRound;
   final Completer<FileDirectory> completer = Completer<FileDirectory>();
   final Completer<void> released = Completer<void>();
   late final Timer timer;
 
-  _RemoteReadTask(this.includeHidden);
+  _RemoteReadTask(this.includeHidden, this.round, this.connectionRound);
+}
+
+class RemoteHomeRead {
+  const RemoteHomeRead({
+    required this.home,
+    required this.current,
+    this.downloadsPath = '',
+  });
+
+  final FileDirectory home;
+  final FileDirectory current;
+  final String downloadsPath;
 }
 
 class FileFetcher {
@@ -1420,6 +1502,7 @@ class FileFetcher {
   Map<String, Completer<List<FileDirectory>>> remoteEmptyDirsTasks = {};
   Map<int, Completer<FileDirectory>> readRecursiveTasks = {};
   int _remoteSessionGeneration = 0;
+  int _connectionRound = 0;
 
   final GetSessionID getSessionID;
   final ReadRemoteDirectory _readRemoteDirectory;
@@ -1440,8 +1523,11 @@ class FileFetcher {
           hasPendingRemoteRead("") &&
           !hasPendingRemoteRead(path));
 
-  void beginRemoteSession() {
+  void beginRemoteSession({bool resetRound = false}) {
     _remoteSessionGeneration++;
+    if (resetRound) {
+      _connectionRound = 0;
+    }
     final pendingTasks = _remoteReadTasks.entries.toList(growable: false);
     for (final entry in pendingTasks) {
       final task = entry.value;
@@ -1450,11 +1536,19 @@ class FileFetcher {
     }
   }
 
+  void setConnectionRound(int round) {
+    _connectionRound = round;
+  }
+
+  bool isStaleResponse(int? round) =>
+      round != null && _connectionRound > 0 && round != _connectionRound;
+
   _RemoteReadTask _registerRemoteReadTask(String path, bool includeHidden) {
     if (hasPendingRemoteRead(path)) {
       throw "Failed to registerReadTask, already have same read job";
     }
-    final task = _RemoteReadTask(includeHidden);
+    final task = _RemoteReadTask(
+        includeHidden, _remoteSessionGeneration, _connectionRound);
     _remoteReadTasks[path] = task;
     task.timer = Timer(_kRemoteReadDirTimeout, () {
       if (!_removeRemoteReadTask(path, task)) return;
@@ -1471,9 +1565,17 @@ class FileFetcher {
     return true;
   }
 
-  bool _completeRemoteReadTask(String path, FileDirectory directory) {
+  bool _completeRemoteReadTask(
+      String path, FileDirectory directory, int? connectionRound) {
     final task = _remoteReadTasks[path];
-    if (task == null || !_removeRemoteReadTask(path, task)) return false;
+    if (task == null ||
+        task.round != _remoteSessionGeneration ||
+        (connectionRound != null &&
+            task.connectionRound > 0 &&
+            task.connectionRound != connectionRound) ||
+        !_removeRemoteReadTask(path, task)) {
+      return false;
+    }
     task.completer.complete(directory);
     return true;
   }
@@ -1531,7 +1633,7 @@ class FileFetcher {
     }
   }
 
-  tryCompleteTask(String? msg, String? isLocalStr) {
+  tryCompleteTask(String? msg, String? isLocalStr, {int? connectionRound}) {
     if (msg == null || isLocalStr == null) return;
     try {
       final fd = FileDirectory.fromJson(jsonDecode(msg));
@@ -1542,12 +1644,12 @@ class FileFetcher {
         return;
       }
       if (isLocalStr == "false" && fd.path.isNotEmpty) {
-        if (_completeRemoteReadTask(fd.path, fd)) {
+        if (_completeRemoteReadTask(fd.path, fd, connectionRound)) {
           return;
         }
         // A Home request uses an empty path but returns its resolved path.
         if (isLikelyRemoteHomeResponse(fd.path)) {
-          _completeRemoteReadTask("", fd);
+          _completeRemoteReadTask("", fd, connectionRound);
         }
       }
     } catch (e) {
@@ -1627,6 +1729,46 @@ class FileFetcher {
       }
     } catch (e) {
       return Future.error(e);
+    }
+  }
+
+  /// Read the remote home directory, preferring its Downloads folder when the
+  /// home entry lists one and it can be read. The Downloads attempt belongs to
+  /// this request, so a caller that still owns the latest request applies the
+  /// returned directory directly instead of falling back to a stale Home.
+  Future<RemoteHomeRead> fetchRemoteHome({
+    bool showHidden = false,
+    bool isWindows = false,
+  }) async {
+    final remoteSessionGeneration = _remoteSessionGeneration;
+    final home = await fetchDirectory('', false, showHidden);
+    if (remoteSessionGeneration != _remoteSessionGeneration) {
+      throw StateError(_kRemoteSessionChangedError);
+    }
+    final hasDownloads = home.entries
+        .any((entry) => entry.isDirectory && entry.name == 'Downloads');
+    if (!hasDownloads || home.path.isEmpty) {
+      return RemoteHomeRead(home: home, current: home);
+    }
+    final downloadsPath = PathUtil.join(home.path, 'Downloads', isWindows);
+    try {
+      final downloads =
+          await fetchDirectory(downloadsPath, false, showHidden);
+      if (remoteSessionGeneration != _remoteSessionGeneration) {
+        throw StateError(_kRemoteSessionChangedError);
+      }
+      if (downloads.path.isEmpty) {
+        return RemoteHomeRead(
+            home: home, current: home, downloadsPath: downloadsPath);
+      }
+      return RemoteHomeRead(
+          home: home, current: downloads, downloadsPath: downloadsPath);
+    } catch (_) {
+      if (remoteSessionGeneration != _remoteSessionGeneration) {
+        throw StateError(_kRemoteSessionChangedError);
+      }
+      return RemoteHomeRead(
+          home: home, current: home, downloadsPath: downloadsPath);
     }
   }
 
@@ -2068,10 +2210,13 @@ enum FileDialogType { overwrite, unknown }
 
 class _FileDialogEvent extends BaseEvent<FileDialogType, Map<String, dynamic>> {
   WeakReference<FileModel> fileModel;
+  final int sessionGeneration;
+  final int epoch;
   bool? _overrideConfirm;
   bool _skip = false;
 
-  _FileDialogEvent(this.fileModel, super.type, super.data);
+  _FileDialogEvent(this.fileModel, super.type, super.data,
+      {required this.sessionGeneration, required this.epoch});
 
   void setOverrideConfirm(bool? confirm) {
     _overrideConfirm = confirm;
@@ -2091,7 +2236,10 @@ class _FileDialogEvent extends BaseEvent<FileDialogType, Map<String, dynamic>> {
       case FileDialogType.overwrite:
         return (data) async {
           return await model.overrideFileConfirm(data,
-              overrideConfirm: _overrideConfirm, skip: _skip);
+              overrideConfirm: _overrideConfirm,
+              skip: _skip,
+              sessionGeneration: sessionGeneration,
+              epoch: epoch);
         };
       default:
         debugPrint("Unknown event type: $type with $data");
@@ -2143,6 +2291,19 @@ class FileDialogEventLoop
     _overrideConfirm = null;
     _skip = false;
     return super.onEventsClear();
+  }
+
+  @override
+  Future<void> onEventError(
+      BaseEvent<FileDialogType, Map<String, dynamic>> evt,
+      Object error,
+      StackTrace stackTrace) async {
+    final event = evt as _FileDialogEvent;
+    final model = event.fileModel.target;
+    final jobId = int.tryParse(evt.data['id']?.toString() ?? '');
+    if (model != null && jobId != null) {
+      model.jobController.updateJobStatus(jobId, error: 'confirm_failed');
+    }
   }
 
   void setOverrideConfirm(bool? confirm) {

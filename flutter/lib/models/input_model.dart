@@ -408,6 +408,44 @@ class InputModel {
   final WeakReference<FFI> parent;
   String keyboardMode = '';
 
+  static const Set<int> _modifierUsbHids = <int>{
+    0x00E0,
+    0x00E1,
+    0x00E2,
+    0x00E3,
+    0x00E4,
+    0x00E5,
+    0x00E6,
+    0x00E7,
+  };
+  final Set<int> _sentHidModifierDowns = <int>{};
+  final List<VoidCallback> _keyboardModeListeners = <VoidCallback>[];
+
+  /// Whether key presses must go through `inputKey` (which carries modifier
+  /// flags) instead of raw HID key events. The effective mode is unknown until
+  /// `sessionGetKeyboardMode` resolves, and the Rust mobile Legacy branch emits
+  /// no events for raw HID key events, so both cases use the flag-carrying path.
+  /// Map/Translate keep the HID path.
+  bool get usesLegacyInputKey =>
+      keyboardMode != kKeyMapMode && keyboardMode != kKeyTranslateMode;
+
+  void addKeyboardModeListener(VoidCallback listener) {
+    if (!_keyboardModeListeners.contains(listener)) {
+      _keyboardModeListeners.add(listener);
+    }
+  }
+
+  void removeKeyboardModeListener(VoidCallback listener) {
+    _keyboardModeListeners.remove(listener);
+  }
+
+  /// Clear the effective keyboard mode when a new session starts so hardware
+  /// keys use the flag-carrying path until the peer mode is known.
+  void resetKeyboardModeForNewSession() {
+    keyboardMode = '';
+    _sentHidModifierDowns.clear();
+  }
+
   // keyboard
   var shift = false;
   var ctrl = false;
@@ -473,6 +511,7 @@ class InputModel {
   List<RemoteWindowCoords> _remoteWindowCoords = [];
 
   late final SessionID sessionId;
+  Future<void> _hidKeyQueue = Future.value();
 
   // Local gate for clipboard-assisted input flows on mobile Wayland dialogs.
   // It should not block physical keyboard events.
@@ -589,11 +628,28 @@ class InputModel {
   // This function must be called after the peer info is received.
   // Because `sessionGetKeyboardMode` relies on the peer version.
   updateKeyboardMode() async {
-    // * Currently mobile does not enable map mode
-    if (isDesktop || isWebDesktop) {
-      keyboardMode = await bind.sessionGetKeyboardMode(sessionId: sessionId) ??
-          kKeyLegacyMode;
+    if (!(isDesktop || isWebDesktop || isIOS)) return;
+    final target = parent.target;
+    if (target == null) return;
+    final generation = target.sessionGeneration;
+    final round = target.ffiModel.connectionRound;
+    final mode =
+        await bind.sessionGetKeyboardMode(sessionId: sessionId) ??
+            kKeyLegacyMode;
+    if (target.closed ||
+        target.sessionGeneration != generation ||
+        target.ffiModel.connectionRound != round) {
+      return;
     }
+    if (mode == keyboardMode) return;
+    // Release modifiers actually sent down through the previous path before
+    // committing the new mode, so their key-up never follows the new mode.
+    releaseHidModifiers();
+    for (final listener
+        in List<VoidCallback>.of(_keyboardModeListeners)) {
+      listener();
+    }
+    keyboardMode = mode;
   }
 
   /// Updates the trackpad speed based on the session value.
@@ -861,6 +917,13 @@ class InputModel {
       handleKeyDownEventModifiers(e);
     }
 
+    // Release a modifier through the HID path that actually sent its key-down,
+    // even if the session keyboard mode has since switched to Legacy.
+    if (e is KeyUpEvent &&
+        releaseHidModifier(e.physicalKey.usbHidUsage & 0xFFFF)) {
+      return KeyEventResult.handled;
+    }
+
     bool isMobileAndMapMode = false;
     if (isMobile) {
       // Do not use map mode if mobile -> Android. Android does not support map mode for now.
@@ -909,7 +972,11 @@ class InputModel {
 
     final isDesktopAndMapMode =
         isDesktop || (isWebDesktop && keyboardMode == kKeyMapMode);
-    if (isMobileAndMapMode || isDesktopAndMapMode) {
+    // The Rust mobile Legacy branch returns no events for HID key events, so
+    // an iOS session in Legacy or unknown mode needs the flag-carrying
+    // `inputKey` path.
+    final useIosInputKeyPath = isIOS && usesLegacyInputKey;
+    if ((isMobileAndMapMode && !useIosInputKeyPath) || isDesktopAndMapMode) {
       // FIXME: e.character is wrong for dead keys, eg: ^ in de
       newKeyboardMode(
           e.character ?? '',
@@ -927,13 +994,46 @@ class InputModel {
   /// Send Key Event
   void newKeyboardMode(
       String character, int usbHid, bool down, bool iosCapsLock) {
+    if (_modifierUsbHids.contains(usbHid)) {
+      if (down) {
+        _sentHidModifierDowns.add(usbHid);
+      } else {
+        _sentHidModifierDowns.remove(usbHid);
+      }
+    }
     final lockModes = _buildLockModes(iosCapsLock);
-    bind.sessionHandleFlutterKeyEvent(
-        sessionId: sessionId,
-        character: character,
-        usbHid: usbHid,
-        lockModes: lockModes,
-        downOrUp: down);
+    final sessionId = this.sessionId;
+    _hidKeyQueue = _hidKeyQueue.then((_) async {
+      try {
+        await bind.sessionHandleFlutterKeyEvent(
+            sessionId: sessionId,
+            character: character,
+            usbHid: usbHid,
+            lockModes: lockModes,
+            downOrUp: down);
+      } catch (error, stack) {
+        debugPrint('sessionHandleFlutterKeyEvent failed: $error\n$stack');
+      }
+    });
+  }
+
+  /// Release modifier keys that were sent down through the HID path, using
+  /// that same path even if the session keyboard mode has changed since.
+  void releaseHidModifiers() {
+    if (_sentHidModifierDowns.isEmpty) return;
+    final downs = _sentHidModifierDowns.toList(growable: false);
+    _sentHidModifierDowns.clear();
+    for (final usbHid in downs) {
+      newKeyboardMode('', usbHid, false, false);
+    }
+  }
+
+  /// Release one recorded HID modifier down. Returns true when it had been
+  /// sent through the HID path and has now been released.
+  bool releaseHidModifier(int usbHid) {
+    if (!_sentHidModifierDowns.remove(usbHid)) return false;
+    newKeyboardMode('', usbHid, false, false);
+    return true;
   }
 
   void mapKeyboardModeRaw(RawKeyEvent e, bool iosCapsLock) {
@@ -1108,6 +1208,7 @@ class InputModel {
   /// Reset key modifiers to false, including [shift], [ctrl], [alt] and [command].
   void resetModifiers() {
     shift = ctrl = alt = command = false;
+    releaseHidModifiers();
   }
 
   /// Modify the given modifier map [evt] based on current modifier key status.

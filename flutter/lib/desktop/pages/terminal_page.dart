@@ -139,7 +139,10 @@ class _TerminalPageState extends State<TerminalPage>
     _terminalModel.dispose();
     _terminalFocusNode.dispose();
     // Release connection reference instead of closing directly
-    TerminalConnectionManager.releaseConnection(widget.id);
+    if (identical(
+        TerminalConnectionManager.getExistingConnection(widget.id), _ffi)) {
+      TerminalConnectionManager.releaseConnection(widget.id);
+    }
     super.dispose();
   }
 

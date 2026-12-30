@@ -12,8 +12,8 @@ import '../../models/file_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 
-class _PendingExport {
-  _PendingExport({
+class IosPendingExport {
+  IosPendingExport({
     required this.jobId,
     required this.fileName,
     required this.localPath,
@@ -23,9 +23,21 @@ class _PendingExport {
   final String fileName;
   final String localPath;
   bool exported = false;
-  bool autoExportAttempted = false;
-  bool failed = false;
-  String error = '';
+}
+
+/// File transfer state owned by one remote-control page. It outlives the
+/// bottom sheet so pending downloads and job ids survive closing and
+/// reopening the panel.
+class IosFilesTransferState {
+  final Map<int, IosPendingExport> pendingExports = <int, IosPendingExport>{};
+  final List<int> trackedJobIds = <int>[];
+  bool pickerBusy = false;
+
+  void dispose() {
+    pendingExports.clear();
+    trackedJobIds.clear();
+    pickerBusy = false;
+  }
 }
 
 class IosFilesTransferSheet extends StatefulWidget {
@@ -33,10 +45,12 @@ class IosFilesTransferSheet extends StatefulWidget {
     super.key,
     required this.ffi,
     required this.filesChannel,
+    required this.state,
   });
 
   final FFI ffi;
   final MethodChannel filesChannel;
+  final IosFilesTransferState state;
 
   @override
   State<IosFilesTransferSheet> createState() => _IosFilesTransferSheetState();
@@ -49,115 +63,189 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
 
   bool _loadingDir = true;
   bool _sending = false;
-  bool _pickerBusy = false;
+  bool _uploadLocked = true;
   int _dirRequestGen = 0;
   String? _error;
-  String _homeDir = '';
   String _downloadsDir = '';
   String _currentDir = '';
   List<Entry> _entries = const [];
-  final Map<int, _PendingExport> _pendingExports = <int, _PendingExport>{};
-  final List<int> _trackedJobIds = <int>[];
-  Timer? _exportPollTimer;
+  int _lastEpoch = 0;
+  int _lastRustRound = 0;
+  int _reconnectRoundFloor = 0;
+  bool _awaitingReconnect = false;
 
   bool get _isWindows =>
       widget.ffi.ffiModel.pi.platform == kPeerPlatformWindows;
   FileModel get _fileModel => widget.ffi.fileModel;
   JobController get _jobController => _fileModel.jobController;
 
+  bool _isSessionCurrent(int sessionGeneration, int epoch) =>
+      mounted &&
+      !widget.ffi.closed &&
+      widget.ffi.sessionGeneration == sessionGeneration &&
+      widget.ffi.ffiModel.iosReconnectEpoch == epoch;
+
+  bool get _hasFilePermission =>
+      widget.ffi.ffiModel.permissions['file'] == true;
+
+  bool get _isCurrentRoundReady {
+    final ffiModel = widget.ffi.ffiModel;
+    return ffiModel.isPeerInfoReadyForCurrentRound &&
+        ffiModel.permissions.containsKey('file');
+  }
+
+  bool get _canSubmit =>
+      mounted &&
+      !widget.ffi.closed &&
+      _hasFilePermission &&
+      !_uploadLocked &&
+      _currentDir.isNotEmpty;
+
   @override
   void initState() {
     super.initState();
+    _lastEpoch = widget.ffi.ffiModel.iosReconnectEpoch;
+    _lastRustRound = widget.ffi.ffiModel.rustConnectionRound;
+    widget.ffi.ffiModel.addListener(_onSessionStateChanged);
     // Ensure the file dialog event loop is running for overwrite confirmations
     // inside normal remote-control sessions (ConnType.defaultConn).
     unawaited(_fileModel.evtLoop.onReady());
-    _loadInitialDirectory();
-    _exportPollTimer = Timer.periodic(
-      const Duration(milliseconds: 250),
-      (_) => _checkPendingExports(),
-    );
+    if (_isCurrentRoundReady) {
+      _loadInitialDirectory();
+    } else {
+      _awaitingReconnect = true;
+      _reconnectRoundFloor = 0;
+      _loadingDir = false;
+      _uploadLocked = true;
+      _error = '等待连接就绪…';
+    }
   }
 
   @override
   void dispose() {
-    _exportPollTimer?.cancel();
-    _exportPollTimer = null;
+    widget.ffi.ffiModel.removeListener(_onSessionStateChanged);
+    if (widget.state.pickerBusy) {
+      unawaited(widget.filesChannel
+          .invokeMethod('cancelPicker')
+          .catchError((_) {}));
+    }
     _fileModel.remoteController.options.value.clear();
     _fileModel.remoteController.directory.value.clear();
     super.dispose();
   }
 
-  Future<void> _loadInitialDirectory() async {
-    final reqGen = ++_dirRequestGen;
-    setState(() {
-      _loadingDir = true;
-      _error = null;
-    });
-    try {
-      final home = await _fileModel.fileFetcher
-          .fetchDirectory('', false, false)
-          .timeout(const Duration(seconds: 10));
-      if (!mounted || reqGen != _dirRequestGen) return;
-      if (home.path.isEmpty) {
-        setState(() {
-          _loadingDir = false;
-          _error = '无法读取被控端目录，请确认被控端已允许文件传输';
-        });
-        return;
-      }
-      _homeDir = home.path;
-      final hasDownloads =
-          home.entries.any((e) => e.isDirectory && e.name == 'Downloads');
-      if (hasDownloads) {
-        final dlPath = PathUtil.join(home.path, 'Downloads', _isWindows);
-        _downloadsDir = dlPath;
-        final loadedDl = await _loadDirectory(dlPath, fallbackDir: home);
-        // Note: _loadDirectory bumps _dirRequestGen internally, so compare
-        // against the current generation captured inside _loadDirectory.
-        if (!loadedDl && mounted) {
-          _applyDirectory(home);
-        }
-      } else {
-        _downloadsDir = '';
-        _applyDirectory(home);
-      }
-    } catch (e) {
-      if (!mounted || reqGen != _dirRequestGen) return;
+  void _onSessionStateChanged() {
+    if (!mounted) return;
+    final epoch = widget.ffi.ffiModel.iosReconnectEpoch;
+    final rustRound = widget.ffi.ffiModel.rustConnectionRound;
+    if (epoch != _lastEpoch) {
+      _lastEpoch = epoch;
+      _reconnectRoundFloor = rustRound;
+      _dirRequestGen++;
+      _awaitingReconnect = true;
       setState(() {
+        _currentDir = '';
+        _entries = const [];
+        _uploadLocked = true;
         _loadingDir = false;
-        _error = '目录读取超时（被控端可能未开放远控内文件传输）';
+        _error = '连接已重连，等待重新连接…';
       });
+    }
+    if (rustRound != _lastRustRound) {
+      _lastRustRound = rustRound;
+      _reconnectRoundFloor = rustRound - 1;
+      _dirRequestGen++;
+      _awaitingReconnect = true;
+      setState(() {
+        _currentDir = '';
+        _entries = const [];
+        _uploadLocked = true;
+        _loadingDir = false;
+        _error = '连接已重连，等待重新连接…';
+      });
+    }
+    if (_awaitingReconnect &&
+        rustRound > _reconnectRoundFloor &&
+        _isCurrentRoundReady) {
+      _awaitingReconnect = false;
+      _loadInitialDirectory();
     }
   }
 
-  Future<bool> _loadDirectory(String path, {FileDirectory? fallbackDir}) async {
+  Future<void> _loadInitialDirectory() async {
     final reqGen = ++_dirRequestGen;
+    final sessionGen = widget.ffi.sessionGeneration;
+    final epoch = widget.ffi.ffiModel.iosReconnectEpoch;
     setState(() {
       _loadingDir = true;
+      _uploadLocked = true;
       _error = null;
     });
     try {
-      final dir = await _fileModel.fileFetcher
-          .fetchDirectory(path, false, false)
-          .timeout(const Duration(seconds: 10));
+      final read = await _fileModel.fileFetcher
+          .fetchRemoteHome(isWindows: _isWindows);
+      if (!mounted || reqGen != _dirRequestGen) return;
+      if (!_isSessionCurrent(sessionGen, epoch)) {
+        _failDirectory('会话已变更，请重新打开文件面板');
+        return;
+      }
+      if (read.home.path.isEmpty) {
+        _failDirectory('无法读取被控端目录，请确认被控端已允许文件传输');
+        return;
+      }
+      _downloadsDir = read.downloadsPath;
+      _applyDirectory(read.current);
+    } catch (e) {
+      if (!mounted || reqGen != _dirRequestGen) return;
+      if (e.toString().contains('session changed')) {
+        _failDirectory('会话已变更，请重新打开文件面板');
+      } else if (e.toString().contains('timeout')) {
+        _failDirectory('目录读取超时（被控端可能未开放远控内文件传输）');
+      } else {
+        _failDirectory('目录读取失败：$e');
+      }
+    }
+  }
+
+  void _failDirectory(String message) {
+    if (!mounted) return;
+    setState(() {
+      _loadingDir = false;
+      _uploadLocked = true;
+      _error = message;
+    });
+  }
+
+  Future<bool> _loadDirectory(String path) async {
+    final reqGen = ++_dirRequestGen;
+    final sessionGen = widget.ffi.sessionGeneration;
+    final epoch = widget.ffi.ffiModel.iosReconnectEpoch;
+    setState(() {
+      _loadingDir = true;
+      _uploadLocked = true;
+      _error = null;
+    });
+    try {
+      final dir =
+          await _fileModel.fileFetcher.fetchDirectory(path, false, false);
       if (!mounted || reqGen != _dirRequestGen) return false;
+      if (!_isSessionCurrent(sessionGen, epoch)) {
+        _failDirectory('会话已变更，请重新打开文件面板');
+        return false;
+      }
       if (dir.path.isEmpty) {
-        if (fallbackDir != null) return false;
-        setState(() {
-          _loadingDir = false;
-          _error = '目录为空或无权限访问';
-        });
+        _failDirectory('目录为空或无权限访问');
         return false;
       }
       _applyDirectory(dir);
       return true;
     } catch (e) {
       if (!mounted || reqGen != _dirRequestGen) return false;
-      if (fallbackDir != null) return false;
-      setState(() {
-        _loadingDir = false;
-        _error = '读取目录失败：$e';
-      });
+      if (e.toString().contains('session changed')) {
+        _failDirectory('会话已变更，请重新打开文件面板');
+      } else {
+        _failDirectory('读取目录失败：$e');
+      }
       return false;
     }
   }
@@ -174,6 +262,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       _currentDir = dir.path;
       _entries = sorted;
       _loadingDir = false;
+      _uploadLocked = false;
       _error = null;
     });
   }
@@ -186,39 +275,62 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     await _loadDirectory(parent);
   }
 
+  String _filesChannelErrorText(PlatformException e, {required bool picking}) {
+    final action = picking ? '选择文件' : '保存到「文件」';
+    switch (e.code) {
+      case 'unavailable':
+        return '当前系统版本不支持文件选择器';
+      case 'busy':
+        return '文件选择器正在使用中，请稍后重试';
+      case 'file_missing':
+        return '文件不存在，无法保存';
+      case 'present_failed':
+      case 'unavailable_presenter':
+        return '$action失败：当前界面无法展示文件选择器';
+      default:
+        return '$action失败';
+    }
+  }
+
   Future<void> _pickAndSendFiles() async {
-    if (_sending || _pickerBusy) return;
+    if (_sending || widget.state.pickerBusy) return;
+    if (!_canSubmit) {
+      showToast(_uploadLocked ? '目录不可用，无法发送' : '无法确定目标目录');
+      return;
+    }
+    final sessionGen = widget.ffi.sessionGeneration;
+    final epoch = widget.ffi.ffiModel.iosReconnectEpoch;
+    final startRustRound = widget.ffi.ffiModel.rustConnectionRound;
+    final targetDir = _currentDir;
+    final isWindows = _isWindows;
     HapticFeedback.lightImpact();
-    _pickerBusy = true;
+    widget.state.pickerBusy = true;
     final ffiModel = widget.ffi.ffiModel;
     ffiModel.beginIosDocumentPicker();
     List<dynamic>? picked;
     try {
       picked = await widget.filesChannel
           .invokeMethod<List<dynamic>>('pickFilesToSend');
+    } on PlatformException catch (e) {
+      debugPrint('Failed to pick files: $e');
+      if (mounted) showToast(_filesChannelErrorText(e, picking: true));
+      return;
     } catch (e) {
       debugPrint('Failed to pick files: $e');
       if (mounted) showToast('选择文件失败');
       return;
     } finally {
-      _pickerBusy = false;
+      widget.state.pickerBusy = false;
       ffiModel.endIosDocumentPicker();
     }
-    if (!mounted || widget.ffi.closed) return;
+    if (!_isSessionCurrent(sessionGen, epoch)) return;
     if (picked == null || picked.isEmpty) return;
-
-    var targetDir = _currentDir;
-    if (targetDir.isEmpty) {
-      targetDir = _downloadsDir.isNotEmpty ? _downloadsDir : _homeDir;
-    }
-    if (targetDir.isEmpty) {
-      await _loadInitialDirectory();
-      targetDir = _currentDir.isNotEmpty ? _currentDir : _homeDir;
-    }
-    if (targetDir.isEmpty) {
-      if (mounted) showToast('无法确定目标目录');
+    if (widget.ffi.ffiModel.rustConnectionRound != startRustRound) {
+      if (mounted) showToast('连接已重连，请重新操作');
       return;
     }
+    if (!_hasFilePermission) return;
+    if (targetDir.isEmpty) return;
 
     setState(() => _sending = true);
     var started = 0;
@@ -242,7 +354,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
           ..size = size
           ..entryType = 4;
         final jobId = _jobController.addTransferJob(entry, false);
-        _trackedJobIds.insert(0, jobId);
+        widget.state.trackedJobIds.insert(0, jobId);
         batch.add((path: path, name: fileName, jobId: jobId));
       }
       if (batch.isNotEmpty) {
@@ -251,11 +363,19 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
         );
       }
       for (final item in batch) {
+        if (widget.ffi.ffiModel.rustConnectionRound != startRustRound) {
+          _jobController.updateJobStatus(item.jobId, error: '连接已重连，请重新操作');
+          continue;
+        }
+        if (!_isSessionCurrent(sessionGen, epoch) || !_hasFilePermission) {
+          _jobController.updateJobStatus(item.jobId, error: '会话已结束');
+          continue;
+        }
         await bind.sessionSendFiles(
           sessionId: widget.ffi.sessionId,
           actId: item.jobId,
           path: item.path,
-          to: PathUtil.join(targetDir, item.name, _isWindows),
+          to: PathUtil.join(targetDir, item.name, isWindows),
           fileNum: 0,
           includeHidden: false,
           isRemote: false,
@@ -264,7 +384,11 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
         started++;
       }
       if (mounted) {
-        showToast(started > 0 ? '已开始发送 $started 个文件到电脑' : '发送失败');
+        if (widget.ffi.ffiModel.rustConnectionRound != startRustRound) {
+          showToast('连接已重连，请重新操作');
+        } else {
+          showToast(started > 0 ? '已开始发送 $started 个文件到电脑' : '发送失败');
+        }
       }
     } catch (e) {
       debugPrint('Send files failed: $e');
@@ -276,16 +400,28 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
 
   Future<void> _downloadAndExportFile(Entry entry) async {
     if (!entry.isFile) return;
+    final sessionGen = widget.ffi.sessionGeneration;
+    final epoch = widget.ffi.ffiModel.iosReconnectEpoch;
+    final startRustRound = widget.ffi.ffiModel.rustConnectionRound;
+    final isWindows = _isWindows;
+    final remotePath = entry.path.isNotEmpty
+        ? entry.path
+        : PathUtil.join(_currentDir, entry.name, isWindows);
+    if (remotePath.isEmpty) return;
+    if (!_isSessionCurrent(sessionGen, epoch) || !_hasFilePermission) return;
     HapticFeedback.lightImpact();
     try {
       final tmpBase = await getTemporaryDirectory();
-      if (!mounted || widget.ffi.closed) return;
+      if (!_isSessionCurrent(sessionGen, epoch)) return;
+      if (widget.ffi.ffiModel.rustConnectionRound != startRustRound) {
+        if (mounted) showToast('连接已重连，请重新操作');
+        return;
+      }
+      if (!_hasFilePermission) return;
       final safeName = entry.name.replaceAll('/', '_').replaceAll('\\', '_');
       final remoteEntry = Entry()
         ..name = entry.name
-        ..path = entry.path.isNotEmpty
-            ? entry.path
-            : PathUtil.join(_currentDir, entry.name, _isWindows)
+        ..path = remotePath
         ..size = entry.size
         ..entryType = entry.entryType;
       final jobId = _jobController.addTransferJob(remoteEntry, true);
@@ -295,17 +431,26 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
         exportDir.createSync(recursive: true);
       }
       final localPath = '${exportDir.path}/$safeName';
-      _trackedJobIds.insert(0, jobId);
-      _pendingExports[jobId] = _PendingExport(
+      widget.state.trackedJobIds.insert(0, jobId);
+      widget.state.pendingExports[jobId] = IosPendingExport(
         jobId: jobId,
         fileName: safeName,
         localPath: localPath,
       );
       setState(() {});
+      if (!_isSessionCurrent(sessionGen, epoch) || !_hasFilePermission) {
+        _jobController.updateJobStatus(jobId, error: '会话已结束');
+        return;
+      }
+      if (widget.ffi.ffiModel.rustConnectionRound != startRustRound) {
+        _jobController.updateJobStatus(jobId, error: '连接已重连，请重新操作');
+        if (mounted) showToast('连接已重连，请重新操作');
+        return;
+      }
       await bind.sessionSendFiles(
         sessionId: widget.ffi.sessionId,
         actId: jobId,
-        path: remoteEntry.path,
+        path: remotePath,
         to: localPath,
         fileNum: 0,
         includeHidden: false,
@@ -319,38 +464,26 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     }
   }
 
-  bool _exportInFlight = false;
-
-  void _checkPendingExports() {
-    if (!mounted || _pendingExports.isEmpty || _exportInFlight || _pickerBusy) {
-      return;
-    }
-    for (final pending in _pendingExports.values.toList()) {
-      if (pending.exported || pending.failed || pending.autoExportAttempted) {
-        continue;
-      }
-      final idx = _jobController.getJob(pending.jobId);
-      if (idx == -1) continue;
-      final job = _jobController.jobTable[idx];
-      if (job.state == JobState.done) {
-        pending.autoExportAttempted = true;
-        _exportToFiles(pending);
-        break;
-      } else if (job.state == JobState.error) {
-        pending.failed = true;
-        pending.error = job.err;
-        if (mounted) {
-          setState(() {});
-          showToast('下载失败：${pending.fileName}');
-        }
-      }
-    }
+  /// A pending download can only be exported once the transfer finished,
+  /// was not cancelled/skipped, and the file is actually on local disk.
+  bool _isPendingExportOnDisk(IosPendingExport pending) {
+    final idx = _jobController.getJob(pending.jobId);
+    if (idx == -1) return false;
+    final job = _jobController.jobTable[idx];
+    if (!job.isRemoteToLocal || job.state != JobState.done) return false;
+    if (job.err == 'cancel' || job.err == 'skipped') return false;
+    return File(pending.localPath).existsSync();
   }
 
-  Future<void> _exportToFiles(_PendingExport pending) async {
-    if (!mounted || widget.ffi.closed || _exportInFlight || _pickerBusy) return;
-    _exportInFlight = true;
-    _pickerBusy = true;
+  Future<void> _exportToFiles(IosPendingExport pending) async {
+    if (!mounted || widget.ffi.closed || widget.state.pickerBusy) return;
+    if (!_hasFilePermission || !_isPendingExportOnDisk(pending)) {
+      if (mounted) showToast('文件尚未保存到本机');
+      return;
+    }
+    final sessionGen = widget.ffi.sessionGeneration;
+    final epoch = widget.ffi.ffiModel.iosReconnectEpoch;
+    widget.state.pickerBusy = true;
     final ffiModel = widget.ffi.ffiModel;
     ffiModel.beginIosDocumentPicker();
     try {
@@ -358,17 +491,19 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
         'exportFileToFiles',
         {'path': pending.localPath},
       );
-      if (!mounted) return;
+      if (!_isSessionCurrent(sessionGen, epoch)) return;
       if (ok == true) {
         pending.exported = true;
         showToast('已保存到「文件」：${pending.fileName}');
       }
+    } on PlatformException catch (e) {
+      debugPrint('exportFileToFiles failed: $e');
+      if (mounted) showToast(_filesChannelErrorText(e, picking: false));
     } catch (e) {
       debugPrint('exportFileToFiles failed: $e');
       if (mounted) showToast('导出到「文件」失败');
     } finally {
-      _exportInFlight = false;
-      _pickerBusy = false;
+      widget.state.pickerBusy = false;
       ffiModel.endIosDocumentPicker();
       if (mounted) setState(() {});
     }
@@ -384,13 +519,23 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 
+  String _jobStatusText(JobProgress job) {
+    if (job.state == JobState.error) return '失败';
+    if (job.state == JobState.done) {
+      if (job.err == 'cancel') return '已取消';
+      if (job.err == 'skipped') return '已跳过';
+      return '完成';
+    }
+    return '${(job.percent.clamp(0.0, 1.0) * 100).round()}%';
+  }
+
   Widget _buildJobsStrip() {
     return Obx(() {
       // Unconditionally read jobTable.length so GetX always registers an Rx
-      // dependency even when _trackedJobIds is empty on first open.
+      // dependency even when trackedJobIds is empty on first open.
       final _ = _jobController.jobTable.length;
       final jobs = <JobProgress>[];
-      for (final id in _trackedJobIds.take(4)) {
+      for (final id in widget.state.trackedJobIds) {
         final idx = _jobController.getJob(id);
         if (idx != -1) {
           jobs.add(_jobController.jobTable[idx]);
@@ -405,16 +550,19 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
           borderRadius: BorderRadius.circular(12),
           border: Border.all(color: _borderColor, width: 0.5),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: jobs.map((job) {
-            final pending = _pendingExports[job.id];
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 140),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: jobs.map((job) {
+            final pending = widget.state.pendingExports[job.id];
             final dirLabel = job.isRemoteToLocal ? '接收' : '发送';
-            final statusText = job.state == JobState.done
-                ? '完成'
-                : job.state == JobState.error
-                    ? '失败'
-                    : '${(job.percent.clamp(0.0, 1.0) * 100).round()}%';
+            final statusText = _jobStatusText(job);
+            final canSave = job.isRemoteToLocal &&
+                pending != null &&
+                !pending.exported &&
+                _isPendingExportOnDisk(pending);
             return Padding(
               padding: const EdgeInsets.symmetric(vertical: 3),
               child: Row(
@@ -466,9 +614,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                       fontSize: 11,
                     ),
                   ),
-                  if (job.isRemoteToLocal &&
-                      job.state == JobState.done &&
-                      pending != null) ...[
+                  if (canSave) ...[
                     const SizedBox(width: 6),
                     InkWell(
                       onTap: () => _exportToFiles(pending),
@@ -485,11 +631,24 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                         ),
                       ),
                     ),
+                  ] else if (job.isRemoteToLocal &&
+                      pending != null &&
+                      pending.exported) ...[
+                    const SizedBox(width: 6),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      child: Text(
+                        '已保存',
+                        style: TextStyle(color: Colors.white54, fontSize: 11),
+                      ),
+                    ),
                   ],
                 ],
               ),
             );
-          }).toList(),
+              }).toList(),
+            ),
+          ),
         ),
       );
     });
@@ -498,6 +657,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   @override
   Widget build(BuildContext context) {
     final maxHeight = MediaQuery.of(context).size.height * 0.72;
+    final uploadEnabled = !_sending && !_uploadLocked && _currentDir.isNotEmpty;
     return SafeArea(
       top: false,
       child: Container(
@@ -506,9 +666,10 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
           color: _bgColor,
           borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
             const SizedBox(height: 8),
             Container(
               width: 36,
@@ -561,10 +722,12 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                 children: [
                   Expanded(
                     child: ElevatedButton.icon(
-                      onPressed: _sending ? null : _pickAndSendFiles,
+                      onPressed: uploadEnabled ? _pickAndSendFiles : null,
                       icon: const Icon(Icons.upload_file_rounded, size: 18),
                       label: Text(
-                        _sending ? '正在发起发送...' : '发送文件到当前目录',
+                        _sending
+                            ? '正在发起发送...'
+                            : (_uploadLocked ? '目录不可用' : '发送文件到当前目录'),
                         overflow: TextOverflow.ellipsis,
                       ),
                       style: ElevatedButton.styleFrom(
@@ -632,8 +795,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                   ],
                 ),
               ),
-            Flexible(
-              child: _loadingDir
+            _loadingDir
                   ? const Center(
                       child: Padding(
                         padding: EdgeInsets.all(28),
@@ -677,6 +839,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                             )
                           : ListView.separated(
                               shrinkWrap: true,
+                              physics: const NeverScrollableScrollPhysics(),
                               padding:
                                   const EdgeInsets.fromLTRB(16, 4, 16, 16),
                               itemCount: _entries.length,
@@ -734,8 +897,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                                 );
                               },
                             ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

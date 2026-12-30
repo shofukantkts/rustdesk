@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:io'
     if (dart.library.html) 'ios_host_groups.dart'
     if (dart.library.js_interop) 'ios_host_groups.dart' as io;
@@ -8,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../common.dart';
+import '../../models/ab_model.dart';
 import '../../models/platform_model.dart';
 import 'ios_wallpaper_cache.dart';
 
@@ -26,6 +28,13 @@ class Socket {
       throw UnsupportedError('TCP probing requires dart:io');
 
   void destroy() {}
+
+  Stream<Uint8List> timeout(
+    Duration timeLimit, {
+    void Function(EventSink<Uint8List> sink)? onTimeout,
+  }) =>
+      Stream<Uint8List>.error(
+          UnsupportedError('TCP probing requires dart:io'));
 }
 
 class HostChannel {
@@ -105,12 +114,14 @@ class HostGroup {
     required this.displayName,
     required this.channels,
     this.lastSuccessfulPeerId,
+    this.channelBindingConfirmed = false,
   });
 
   final String id;
   final String displayName;
   final List<HostChannel> channels;
   final String? lastSuccessfulPeerId;
+  final bool channelBindingConfirmed;
 
   factory HostGroup.fromJson(Map<String, dynamic> json) {
     final rawChannels = json['channels'];
@@ -130,6 +141,7 @@ class HostGroup {
       displayName: (json['displayName'] ?? '').toString(),
       channels: channels,
       lastSuccessfulPeerId: last.isEmpty ? null : last,
+      channelBindingConfirmed: json['channelBindingConfirmed'] == true,
     );
   }
 
@@ -138,18 +150,22 @@ class HostGroup {
         'displayName': displayName,
         'channels': channels.map((channel) => channel.toJson()).toList(),
         'lastSuccessfulPeerId': lastSuccessfulPeerId,
+        'channelBindingConfirmed': channelBindingConfirmed,
       };
 
   HostGroup copyWith({
     String? displayName,
     List<HostChannel>? channels,
     String? lastSuccessfulPeerId,
+    bool? channelBindingConfirmed,
   }) =>
       HostGroup(
         id: id,
         displayName: displayName ?? this.displayName,
         channels: channels ?? this.channels,
         lastSuccessfulPeerId: lastSuccessfulPeerId ?? this.lastSuccessfulPeerId,
+        channelBindingConfirmed:
+            channelBindingConfirmed ?? this.channelBindingConfirmed,
       );
 }
 
@@ -203,6 +219,16 @@ bool _isIpv4(String value) {
   return true;
 }
 
+bool _isIpv6(String value) {
+  if (!value.contains(':')) return false;
+  try {
+    Uri.parseIPv6Address(value);
+    return true;
+  } on FormatException {
+    return false;
+  }
+}
+
 bool _looksLikeHostname(String value) {
   if (value.isEmpty || value.startsWith('.') || value.endsWith('.')) {
     return false;
@@ -218,13 +244,17 @@ _HostAddress? _parseDirectHostAddress(String peerId) {
     final closing = raw.indexOf(']');
     if (closing <= 1) return null;
     final host = raw.substring(1, closing);
-    if (host.isEmpty) return null;
+    if (!_isIpv6(host)) return null;
     final rest = raw.substring(closing + 1);
     if (rest.isEmpty) return _HostAddress(host, _defaultDirectPort);
     if (!rest.startsWith(':')) return null;
     final port = int.tryParse(rest.substring(1));
     if (port == null || port < 1 || port > 65535) return null;
     return _HostAddress(host, port);
+  }
+
+  if (_isIpv6(raw)) {
+    return _HostAddress(raw, _defaultDirectPort);
   }
 
   final colonCount = ':'.allMatches(raw).length;
@@ -242,12 +272,27 @@ _HostAddress? _parseDirectHostAddress(String peerId) {
     return null;
   }
 
-  if (_isIpv4(raw) ||
-      _looksLikeHostname(raw) &&
-          (raw.contains('.') || raw.toLowerCase() == 'localhost')) {
+  if (_isIpv4(raw)) {
     return _HostAddress(raw, _defaultDirectPort);
   }
   return null;
+}
+
+String hostChannelConnectId(String peerId) {
+  final address = _parseDirectHostAddress(peerId);
+  if (address == null) return peerId;
+  final host = address.host;
+  if (_isIpv6(host)) {
+    return address.port == _defaultDirectPort
+        ? host
+        : '[$host]:${address.port}';
+  }
+  if (_isIpv4(host)) {
+    return address.port == _defaultDirectPort
+        ? host
+        : '$host:${address.port}';
+  }
+  return '$host:${address.port}';
 }
 
 bool _isPrivateIpv4(String host) {
@@ -272,7 +317,7 @@ String inferHostChannelLabel(String peerId) {
   final host = address.host;
   if (_isPrivateIpv4(host)) return 'LAN';
   if (_isTailscaleHost(host)) return 'Tailnet';
-  return 'FRP';
+  return '直连地址';
 }
 
 String normalizeHostname(String hostname) {
@@ -416,6 +461,7 @@ class IosHostGroups extends ChangeNotifier {
           lastSuccessfulPeerId: group.lastSuccessfulPeerId == peerId
               ? null
               : group.lastSuccessfulPeerId,
+          channelBindingConfirmed: group.channelBindingConfirmed,
         );
       }
     }
@@ -433,29 +479,6 @@ class IosHostGroups extends ChangeNotifier {
     return candidate;
   }
 
-  HostGroup? _findGroupByHostname(
-    String normalized, {
-    String? excludingGroupId,
-  }) {
-    if (normalized.isEmpty) return null;
-    HostGroup? best;
-    for (final group in _groups) {
-      if (group.id == excludingGroupId) continue;
-      final displayName = normalizeHostname(group.displayName);
-      final matches = group.id == 'host:$normalized' ||
-          displayName == normalized ||
-          displayName.endsWith('@$normalized') ||
-          group.channels.any(
-            (channel) => _hostnames[channel.peerId] == normalized,
-          );
-      if (!matches) continue;
-      if (best == null || group.channels.length > best.channels.length) {
-        best = group;
-      }
-    }
-    return best;
-  }
-
   HostChannel _newChannel(String peerId, {String label = ''}) {
     final cleanPeerId = peerId.trim();
     final cleanLabel = label.trim();
@@ -470,48 +493,11 @@ class IosHostGroups extends ChangeNotifier {
   Future<HostGroup> ensureGroupForPeer(
     String peerId, {
     String hostname = '',
-    bool mergeByHostname = false,
   }) async {
     _ensureLoaded();
-    final normalized = normalizeHostname(hostname);
     final existing = groupForPeer(peerId);
+    if (existing != null) return existing;
     final channel = _newChannel(peerId);
-    if (existing != null && !mergeByHostname) return existing;
-    final matching = mergeByHostname
-        ? _findGroupByHostname(
-            normalized,
-            excludingGroupId: existing?.id,
-          )
-        : (normalized.isEmpty ? null : groupById('host:$normalized'));
-    if (existing != null) {
-      if (matching == null || existing.channels.length > 1) {
-        return existing;
-      }
-      _removePeerFromOtherGroups(peerId, matching.id);
-      final target = groupById(matching.id) ?? matching;
-      final channels = [...target.channels];
-      if (!channels.any((item) => item.peerId == peerId)) {
-        channels.add(channel);
-      }
-      final updated = target.copyWith(channels: channels);
-      _replaceGroup(updated);
-      notifyListeners();
-      await _persist();
-      return updated;
-    }
-
-    if (matching != null) {
-      final channels = [...matching.channels];
-      if (!channels.any((item) => item.peerId == peerId)) {
-        channels.add(channel);
-      }
-      final updated = matching.copyWith(channels: channels);
-      _replaceGroup(updated);
-      notifyListeners();
-      await _persist();
-      return updated;
-    }
-
     final group = HostGroup(
       id: _newGroupId(peerId, hostname),
       displayName: hostname.trim().isEmpty ? peerId : hostname.trim(),
@@ -542,14 +528,40 @@ class IosHostGroups extends ChangeNotifier {
         group.channels.indexWhere((channel) => channel.peerId == cleanPeerId);
     final channel = _newChannel(cleanPeerId, label: label);
     final channels = [...group.channels];
+    final addedNewChannel = existingIndex == -1;
     if (existingIndex == -1) {
       channels.add(channel);
     } else if (label.trim().isNotEmpty) {
       channels[existingIndex] = channel;
     }
-    _replaceGroup(group.copyWith(channels: channels));
+    _replaceGroup(group.copyWith(
+      channels: channels,
+      channelBindingConfirmed:
+          addedNewChannel && group.channels.isNotEmpty
+              ? false
+              : group.channelBindingConfirmed,
+    ));
     notifyListeners();
     await _persist();
+  }
+
+  Future<bool> confirmGroupBinding(String groupId,
+      {Set<String>? expectedPeerIds}) async {
+    final group = groupById(groupId);
+    if (group == null) return false;
+    if (expectedPeerIds != null) {
+      final currentPeerIds =
+          group.channels.map((channel) => channel.peerId).toSet();
+      if (currentPeerIds.length != expectedPeerIds.length ||
+          !currentPeerIds.containsAll(expectedPeerIds)) {
+        return false;
+      }
+    }
+    if (group.channelBindingConfirmed) return true;
+    _replaceGroup(group.copyWith(channelBindingConfirmed: true));
+    notifyListeners();
+    await _persist();
+    return true;
   }
 
   Future<void> updateChannelLabel(
@@ -589,6 +601,7 @@ class IosHostGroups extends ChangeNotifier {
         lastSuccessfulPeerId: group.lastSuccessfulPeerId == peerId
             ? null
             : group.lastSuccessfulPeerId,
+        channelBindingConfirmed: group.channelBindingConfirmed,
       ));
     }
     notifyListeners();
@@ -676,6 +689,9 @@ class IosHostGroups extends ChangeNotifier {
   }) async {
     final group = groupForPeer(peerId);
     if (group == null || group.channels.isEmpty) return null;
+    if (group.channels.length > 1 && !group.channelBindingConfirmed) {
+      return null;
+    }
     return quick ? _resolveQuick(group) : _resolveDefault(group);
   }
 
@@ -686,6 +702,7 @@ class IosHostGroups extends ChangeNotifier {
       case 'TAILNET':
         return 1;
       case 'FRP':
+      case '直连地址':
         return 2;
       case 'ID':
         return 3;
@@ -814,6 +831,12 @@ class IosHostGroups extends ChangeNotifier {
     HostChannel channel,
     Duration timeout,
   ) async {
+    if (isWeb) {
+      return HostChannelProbe(
+        channel: channel,
+        state: HostProbeState.unreachable,
+      );
+    }
     if (!channel.isDirectAddress) {
       return HostChannelProbe(
         channel: channel,
@@ -892,7 +915,7 @@ class IosHostGroupedPeerCard extends StatefulWidget {
   final String platform;
   final bool Function() isMultiSelectionMode;
   final VoidCallback onSelect;
-  final Future<void> Function(String peerId) onConnect;
+  final Future<void> Function(String peerId, BaseAb? sourceAb) onConnect;
 
   @override
   State<IosHostGroupedPeerCard> createState() => _IosHostGroupedPeerCardState();
@@ -904,6 +927,7 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
   Future<void> _connect({bool quick = false}) async {
     if (_resolving) return;
     _resolving = true;
+    final sourceAb = gFFI.abModel.current;
     try {
       final store = IosHostGroups.instance;
       if (quick) {
@@ -915,14 +939,14 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
       final choice = await store.resolvePeer(widget.peerId, quick: quick);
       if (!mounted) return;
       if (choice == null) {
-        await widget.onConnect(widget.peerId);
+        await widget.onConnect(widget.peerId, sourceAb);
         return;
       }
       showToast(
         choice.toastText,
         timeout: const Duration(seconds: 2),
       );
-      await widget.onConnect(choice.channel.peerId);
+      await widget.onConnect(choice.channel.peerId, sourceAb);
     } finally {
       _resolving = false;
     }
@@ -954,10 +978,10 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
 
   Future<void> _openManageSheet() async {
     final store = IosHostGroups.instance;
+    final sourceAb = gFFI.abModel.current;
     final group = await store.ensureGroupForPeer(
       widget.peerId,
       hostname: widget.hostname,
-      mergeByHostname: true,
     );
     if (!mounted) return;
     final choice = await showModalBottomSheet<HostChannelChoice>(
@@ -972,7 +996,7 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
     );
     if (!mounted || choice == null) return;
     showToast(choice.toastText, timeout: const Duration(seconds: 2));
-    await widget.onConnect(choice.channel.peerId);
+    await widget.onConnect(choice.channel.peerId, sourceAb);
   }
 
   Widget _buildGroupMenu(HostGroup? group, bool grouped) {
@@ -1619,7 +1643,9 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
       animation: IosHostGroups.instance,
       builder: (context, _) {
         final group = IosHostGroups.instance.groupForPeer(widget.peerId);
-        if (group != null && group.channels.length > 1) {
+        if (group != null &&
+            group.channels.length > 1 &&
+            group.channelBindingConfirmed) {
           return _buildCollapsedCard(group);
         }
         return Stack(
@@ -1823,12 +1849,54 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
   Future<void> _quickConnect() async {
     final group = IosHostGroups.instance.groupById(widget.groupId);
     if (group == null || group.channels.isEmpty) return;
+    if (group.channels.length > 1 && !group.channelBindingConfirmed) return;
     final choice = await IosHostGroups.instance.resolvePeer(
       group.channels.first.peerId,
       quick: true,
     );
     if (!mounted || choice == null) return;
     Navigator.pop(context, choice);
+  }
+
+  Future<void> _confirmGroupBinding() async {
+    final group = IosHostGroups.instance.groupById(widget.groupId);
+    if (group == null || group.channelBindingConfirmed) return;
+    final displayedPeerIds =
+        group.channels.map((channel) => channel.peerId).toSet();
+    final endpoints = group.channels
+        .map((channel) => '${channel.label} · ${channel.peerId}')
+        .join('\n');
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('确认这些端点属于同一主机？'),
+        content: SingleChildScrollView(
+          child: Text(
+            '确认后，以下 ${group.channels.length} 个端点会合并为同一主机，并启用折叠与自动选路：\n\n$endpoints',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('确认绑定'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final confirmedNow = await IosHostGroups.instance.confirmGroupBinding(
+      widget.groupId,
+      expectedPeerIds: displayedPeerIds,
+    );
+    if (!mounted) return;
+    if (!confirmedNow) {
+      showToast('成员已变化，请重新确认');
+    }
+    setState(_reload);
   }
 
   String _probeLabel(HostChannel channel) {
@@ -2041,7 +2109,10 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '${group.channels.length} 个渠道 · 默认并行测速选最快',
+                            group.channels.length > 1 &&
+                                    !group.channelBindingConfirmed
+                                ? '${group.channels.length} 个渠道 · 旧分组未确认端点，自动选路已暂停'
+                                : '${group.channels.length} 个渠道 · 按优先级选择可用渠道',
                             style: const TextStyle(
                               color: Colors.white54,
                               fontSize: 11,
@@ -2066,14 +2137,16 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                             imageQuality: 85,
                           );
                           if (picked == null) return;
-                          await IosWallpaperCache.instance.saveCustomFile(
+                          final bytes = await picked.readAsBytes();
+                          await IosWallpaperCache.instance.saveCustomBytes(
                             keys: [
                               group.id,
                               ...group.channels.map((c) => c.peerId),
                               widget.peerId,
                               widget.hostname,
                             ],
-                            sourceFile: io.File(picked.path),
+                            bytes: bytes,
+                            name: picked.path,
                           );
                           if (mounted) showToast('已更新主机壁纸');
                         } catch (e) {
@@ -2111,7 +2184,10 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                         ),
                         icon: const Icon(Icons.bolt, size: 18),
                         label: const Text('快速连接（上次成功且连通）'),
-                        onPressed: () => unawaited(_quickConnect()),
+                        onPressed: group.channels.length > 1 &&
+                                !group.channelBindingConfirmed
+                            ? null
+                            : () => unawaited(_quickConnect()),
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -2130,6 +2206,23 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                   ],
                 ),
               ),
+              if (group.channels.length > 1 && !group.channelBindingConfirmed)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Colors.white24),
+                      ),
+                      onPressed: () => unawaited(_confirmGroupBinding()),
+                      icon: const Icon(Icons.link, size: 18),
+                      label: Text(
+                          '确认 ${group.channels.length} 个端点属于同一主机'),
+                    ),
+                  ),
+                ),
               const Divider(height: 1, color: Colors.white12),
               Flexible(
                 child: SingleChildScrollView(

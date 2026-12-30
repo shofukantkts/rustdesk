@@ -21,14 +21,21 @@ import '../../models/platform_model.dart';
 import 'address_book.dart';
 
 void clientClose(SessionID sessionId, FFI ffi) async {
+  bool isOwnerValid() => !ffi.closed;
+  void closeOwner() => closeOwnerConnection(
+        isOwnerValid: isOwnerValid,
+        owner: ffi,
+        id: ffi.id,
+      );
   if (allowAskForNoteAtEndOfConnection(ffi, true)) {
     if (await showConnEndAuditDialogCloseCanceled(ffi: ffi)) {
       return;
     }
-    closeConnection();
+    closeOwner();
   } else {
     msgBox(sessionId, 'info', 'Close', 'Are you sure to close the connection?',
-        '', ffi.dialogManager);
+        '', ffi.dialogManager,
+        isOwnerValid: isOwnerValid, onCloseConnection: closeOwner);
   }
 }
 

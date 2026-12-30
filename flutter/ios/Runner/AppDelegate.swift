@@ -401,14 +401,70 @@ private final class IosPipController: NSObject,
 }
 
 @available(iOS 14.0, *)
+private final class DismissTrackingDocumentPicker:
+  UIDocumentPickerViewController
+{
+  var onViewDidDisappear: (() -> Void)?
+
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    if isBeingDismissed || isMovingFromParent ||
+      presentingViewController == nil || view.window == nil
+    {
+      if let coordinator = transitionCoordinator {
+        coordinator.animate(alongsideTransition: nil) { [weak self] context in
+          if !context.isCancelled {
+            self?.notifyDisappearedIfSettled()
+          }
+        }
+      } else {
+        notifyDisappearedIfSettled()
+      }
+    }
+  }
+
+  override func dismiss(animated flag: Bool, completion: (() -> Void)? = nil) {
+    super.dismiss(animated: flag) { [weak self] in
+      completion?()
+      self?.notifyDisappearedIfSettled()
+    }
+  }
+
+  private func notifyDisappearedIfSettled() {
+    DispatchQueue.main.async {
+      if self.view.window == nil || self.presentingViewController == nil {
+        self.onViewDidDisappear?()
+      }
+    }
+  }
+}
+
+@available(iOS 14.0, *)
 private final class IosDocumentPickerBridge: NSObject,
   UIDocumentPickerDelegate,
   UIAdaptivePresentationControllerDelegate
 {
+  private final class PendingPicker {
+    weak var picker: UIDocumentPickerViewController?
+    weak var presenter: UIViewController?
+    let isExporting: Bool
+    var result: FlutterResult?
+    var completed = false
+
+    init(
+      picker: UIDocumentPickerViewController,
+      isExporting: Bool,
+      result: @escaping FlutterResult
+    ) {
+      self.picker = picker
+      self.isExporting = isExporting
+      self.result = result
+    }
+  }
+
   private let channel: FlutterMethodChannel
   private weak var fallbackPresenter: UIViewController?
-  private var pendingResult: FlutterResult?
-  private var isExporting = false
+  private var pending: PendingPicker?
 
   init(viewController: FlutterViewController) {
     channel = FlutterMethodChannel(
@@ -427,7 +483,13 @@ private final class IosDocumentPickerBridge: NSObject,
   }
 
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    settleStalePendingIfNeeded()
     switch call.method {
+    case "isFilesAvailable":
+      result(true)
+    case "cancelPicker":
+      cancelPending()
+      result(true)
     case "pickFilesToSend":
       pickFilesToSend(result: result)
     case "exportFileToFiles":
@@ -435,7 +497,13 @@ private final class IosDocumentPickerBridge: NSObject,
         let path = arguments["path"] as? String,
         !path.isEmpty
       else {
-        result(false)
+        result(
+          FlutterError(
+            code: "invalid_arguments",
+            message: "Missing file path",
+            details: nil
+          )
+        )
         return
       }
       exportFileToFiles(path: path, result: result)
@@ -444,7 +512,52 @@ private final class IosDocumentPickerBridge: NSObject,
     }
   }
 
-  private func topMostViewController() -> UIViewController? {
+  /// Settle a pending request whose picker or host has gone away without a
+  /// delegate callback, so later requests never get stuck on `busy`.
+  private func settleStalePendingIfNeeded() {
+    guard let target = pending, !target.completed else { return }
+    guard let picker = target.picker else {
+      fail(
+        target,
+        code: "present_failed",
+        message: "Document picker was dismissed before completing"
+      )
+      return
+    }
+    if let presenter = target.presenter,
+      presenter.viewIfLoaded?.window == nil
+        || presenter.isBeingDismissed
+        || presenter.isMovingFromParent
+    {
+      picker.dismiss(animated: false)
+      fail(
+        target,
+        code: "unavailable_presenter",
+        message: "The presenting host is no longer available"
+      )
+      return
+    }
+    if fallbackPresenter == nil || fallbackPresenter?.viewIfLoaded?.window == nil {
+      picker.dismiss(animated: false)
+      fail(
+        target,
+        code: "unavailable_presenter",
+        message: "The presenting host is no longer available"
+      )
+      return
+    }
+    if picker.presentingViewController == nil && picker.viewIfLoaded?.window == nil {
+      fail(
+        target,
+        code: "present_failed",
+        message: "Document picker was dismissed before completing"
+      )
+    }
+  }
+
+  /// Returns a controller that is attached to a visible window and is not in
+  /// the middle of a presentation/dismissal transition.
+  private func presentableViewController() -> UIViewController? {
     let scenes = UIApplication.shared.connectedScenes.compactMap {
       $0 as? UIWindowScene
     }
@@ -453,83 +566,203 @@ private final class IosDocumentPickerBridge: NSObject,
       .windows.first { $0.isKeyWindow }
       ?? scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
       ?? scenes.first?.windows.first
-    var controller = window?.rootViewController ?? fallbackPresenter
+    guard let window = window,
+      window.windowScene != nil,
+      !window.isHidden,
+      window.rootViewController != nil
+    else {
+      return nil
+    }
+    var controller = window.rootViewController ?? fallbackPresenter
     while let presented = controller?.presentedViewController {
       controller = presented
     }
-    return controller
+    guard let presenter = controller,
+      presenter.isViewLoaded,
+      presenter.view.window != nil,
+      presenter.presentedViewController == nil,
+      !presenter.isBeingPresented,
+      !presenter.isBeingDismissed,
+      presenter.transitionCoordinator == nil
+    else {
+      return nil
+    }
+    return presenter
   }
 
-  private func complete(_ value: Any?) {
-    guard let result = pendingResult else { return }
-    pendingResult = nil
-    isExporting = false
-    result(value)
+  private func complete(_ target: PendingPicker, with value: Any?) {
+    guard pending === target, !target.completed else { return }
+    target.completed = true
+    pending = nil
+    let result = target.result
+    target.result = nil
+    result?(value)
+  }
+
+  private func fail(_ target: PendingPicker, code: String, message: String) {
+    guard pending === target, !target.completed else { return }
+    target.completed = true
+    pending = nil
+    let result = target.result
+    target.result = nil
+    result?(FlutterError(code: code, message: message, details: nil))
+  }
+
+  private func rejectBusy(_ result: @escaping FlutterResult) {
+    result(
+      FlutterError(
+        code: "busy",
+        message: "A document picker is already active",
+        details: nil
+      )
+    )
+  }
+
+  private func rejectNoPresenter(_ result: @escaping FlutterResult) {
+    result(
+      FlutterError(
+        code: "present_failed",
+        message: "No presentable view controller",
+        details: nil
+      )
+    )
+  }
+
+  /// Explicitly fail any in-flight request and dismiss its picker. Called from
+  /// Dart when the owning sheet/page is torn down, and also when the presenter
+  /// is no longer usable.
+  private func cancelPending() {
+    guard let target = pending, !target.completed else { return }
+    let picker = target.picker
+    fail(target, code: "cancelled", message: "Document picker was cancelled")
+    picker?.dismiss(animated: false)
+  }
+
+  private func present(
+    _ picker: UIDocumentPickerViewController,
+    on presenter: UIViewController,
+    target: PendingPicker
+  ) {
+    target.presenter = presenter
+    presenter.present(picker, animated: true) { [weak self, weak picker] in
+      guard let self = self, let picker = picker else { return }
+      picker.presentationController?.delegate = self
+    }
+    picker.presentationController?.delegate = self
+    if presenter.presentedViewController !== picker {
+      fail(
+        target,
+        code: "present_failed",
+        message: "Document picker could not be presented"
+      )
+    }
+  }
+
+  private func settleDisappearedPicker(
+    _ picker: UIDocumentPickerViewController
+  ) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      guard let target = self.pending, !target.completed,
+        target.picker === picker
+      else {
+        return
+      }
+      guard picker.view.window == nil || picker.presentingViewController == nil
+      else {
+        return
+      }
+      self.complete(target, with: target.isExporting ? false : [[String: Any]]())
+    }
   }
 
   private func pickFilesToSend(result: @escaping FlutterResult) {
-    if pendingResult != nil {
-      result([Any]())
+    if pending != nil {
+      rejectBusy(result)
       return
     }
-    guard let presenter = topMostViewController(),
-      presenter.presentedViewController == nil
-    else {
-      result([Any]())
+    guard let presenter = presentableViewController() else {
+      rejectNoPresenter(result)
       return
     }
-    let picker = UIDocumentPickerViewController(
+    let picker = DismissTrackingDocumentPicker(
       forOpeningContentTypes: [.item],
       asCopy: true
     )
+    picker.onViewDidDisappear = { [weak self, weak picker] in
+      guard let self = self, let picker = picker else { return }
+      self.settleDisappearedPicker(picker)
+    }
     picker.delegate = self
     picker.allowsMultipleSelection = true
     picker.modalPresentationStyle = .pageSheet
-    pendingResult = result
-    isExporting = false
-    presenter.present(picker, animated: true) { [weak self, weak picker] in
-      picker?.presentationController?.delegate = self
-    }
+    let target = PendingPicker(
+      picker: picker,
+      isExporting: false,
+      result: result
+    )
+    pending = target
+    present(picker, on: presenter, target: target)
   }
 
   private func exportFileToFiles(
     path: String,
     result: @escaping FlutterResult
   ) {
-    if pendingResult != nil {
-      result(false)
+    if pending != nil {
+      rejectBusy(result)
       return
     }
     let url = URL(fileURLWithPath: path)
     guard FileManager.default.fileExists(atPath: url.path) else {
-      result(false)
+      result(
+        FlutterError(
+          code: "file_missing",
+          message: "File does not exist",
+          details: nil
+        )
+      )
       return
     }
-    guard let presenter = topMostViewController(),
-      presenter.presentedViewController == nil
-    else {
-      result(false)
+    guard let presenter = presentableViewController() else {
+      rejectNoPresenter(result)
       return
     }
-    let picker = UIDocumentPickerViewController(
+    let picker = DismissTrackingDocumentPicker(
       forExporting: [url],
       asCopy: true
     )
+    picker.onViewDidDisappear = { [weak self, weak picker] in
+      guard let self = self, let picker = picker else { return }
+      self.settleDisappearedPicker(picker)
+    }
     picker.delegate = self
     picker.modalPresentationStyle = .pageSheet
-    pendingResult = result
-    isExporting = true
-    presenter.present(picker, animated: true) { [weak self, weak picker] in
-      picker?.presentationController?.delegate = self
-    }
+    let target = PendingPicker(
+      picker: picker,
+      isExporting: true,
+      result: result
+    )
+    pending = target
+    present(picker, on: presenter, target: target)
   }
 
   func documentPicker(
     _ controller: UIDocumentPickerViewController,
     didPickDocumentsAt urls: [URL]
   ) {
-    if isExporting {
-      complete(true)
+    guard let target = pending, !target.completed else { return }
+    guard let picker = target.picker else {
+      fail(
+        target,
+        code: "present_failed",
+        message: "Document picker was released before completing"
+      )
+      return
+    }
+    guard picker === controller else { return }
+    if target.isExporting {
+      complete(target, with: true)
       return
     }
     let fileManager = FileManager.default
@@ -551,27 +784,42 @@ private final class IosDocumentPickerBridge: NSObject,
         "size": size,
       ])
     }
-    complete(files)
+    complete(target, with: files)
   }
 
   func documentPickerWasCancelled(
     _ controller: UIDocumentPickerViewController
   ) {
-    if isExporting {
-      complete(false)
-    } else {
-      complete([[String: Any]]())
+    guard let target = pending, !target.completed else { return }
+    guard let picker = target.picker else {
+      fail(
+        target,
+        code: "present_failed",
+        message: "Document picker was released before completing"
+      )
+      return
     }
+    guard picker === controller else { return }
+    complete(target, with: target.isExporting ? false : [[String: Any]]())
   }
 
   func presentationControllerDidDismiss(
     _ presentationController: UIPresentationController
   ) {
-    if isExporting {
-      complete(false)
-    } else {
-      complete([[String: Any]]())
+    guard let target = pending, !target.completed else { return }
+    guard let picker = target.picker,
+      presentationController.presentedViewController === picker
+    else {
+      if target.picker == nil {
+        fail(
+          target,
+          code: "present_failed",
+          message: "Document picker was released before completing"
+        )
+      }
+      return
     }
+    complete(target, with: target.isExporting ? false : [[String: Any]]())
   }
 }
 
@@ -617,11 +865,35 @@ private final class IosDocumentPickerBridge: NSObject,
   }
 
   private func setupIosFilesBridge() {
-    if #available(iOS 14.0, *),
-      let controller = window?.rootViewController as? FlutterViewController
-    {
-      iosFilesBridge = IosDocumentPickerBridge(viewController: controller)
+    guard let controller = window?.rootViewController as? FlutterViewController
+    else {
+      return
     }
+    if #available(iOS 14.0, *) {
+      iosFilesBridge = IosDocumentPickerBridge(viewController: controller)
+      return
+    }
+    let channel = FlutterMethodChannel(
+      name: "rustdesk/ios_files",
+      binaryMessenger: controller.binaryMessenger
+    )
+    channel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "isFilesAvailable":
+        result(false)
+      case "pickFilesToSend", "exportFileToFiles":
+        result(
+          FlutterError(
+            code: "unavailable",
+            message: "Document picker requires iOS 14 or later",
+            details: nil
+          )
+        )
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    iosFilesBridgeStorage = channel
   }
 
   private func setupIosPip() {

@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' as io;
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -17,7 +17,6 @@ import 'package:flutter_hbb/mobile/widgets/ios_data_usage.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_files_transfer_sheet.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_host_groups.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_uu_overlays.dart';
-import 'package:flutter_hbb/mobile/widgets/ios_wallpaper_cache.dart';
 import 'package:flutter_hbb/mobile/widgets/remote_keyboard_panel.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_keyboard_visibility/flutter_keyboard_visibility.dart';
@@ -29,7 +28,6 @@ import '../../common.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/remote_input.dart';
-import '../../models/file_model.dart';
 import '../../models/input_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
@@ -70,13 +68,15 @@ class RemotePage extends StatefulWidget {
       required this.id,
       this.password,
       this.isSharedPassword,
-      this.forceRelay})
+      this.forceRelay,
+      this.sessionToken})
       : super(key: key);
 
   final String id;
   final String? password;
   final bool? isSharedPassword;
   final bool? forceRelay;
+  final IosMobileSessionToken? sessionToken;
 
   @override
   State<RemotePage> createState() => _RemotePageState(id);
@@ -97,7 +97,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final _blockableOverlayState = BlockableOverlayState();
 
   final keyboardVisibilityController = KeyboardVisibilityController();
-  late final StreamSubscription<bool> keyboardSubscription;
+  StreamSubscription<bool>? keyboardSubscription;
   final FocusNode _mobileFocusNode = FocusNode();
   final FocusNode _physicalFocusNode = FocusNode();
   var _showEdit = false; // use soft keyboard
@@ -112,9 +112,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _iosOnCellular = false;
   bool _iosCellularThrottleApplied = false;
   String _iosNetworkLabel = '';
-  String? _iosSavedImageQuality;
-  List<int>? _iosSavedCustomImageQuality;
-  int? _iosSavedCustomFps;
   String _iosCellularTargetQuality = 'low';
   int _iosCellularTargetFps = 30;
   String? _iosAppliedThrottleQuality;
@@ -130,8 +127,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   static const _iosFpsPresets = <int>[30, 45, 60];
   static const _iosCellularFpsPresets = <int>[15, 30, 45, 60];
   Future<void> _iosCellularThrottleQueue = Future.value();
-  bool _iosCellularRestoreStarted = false;
   bool _iosDisposed = false;
+  int _sessionGeneration = 0;
+  int _pageGeneration = 0;
+  bool _sessionRegistered = false;
+  Future<void>? _sessionTeardownFuture;
+  Route<dynamic>? _ownerRoute;
   int _iosNetworkStateEpoch = 0;
   int _galleryPasteEpoch = 0;
   double? _lastPortraitKeyboardHeight;
@@ -159,7 +160,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       'ios-cursor-sensitivity-';
   bool _iosPipSupported = false;
   bool _iosPipActive = false;
-  bool _iosWallpaperSyncTried = false;
+  bool _iosFilesAvailable = false;
+  int _iosLastFilesReconnectEpoch = 0;
+  final IosFilesTransferState _iosFilesState = IosFilesTransferState();
   Timer? _iosPipFrameTimer;
   Timer? _iosTelemetryTimer;
   bool _iosPipFrameBusy = false;
@@ -190,17 +193,38 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    widget.sessionToken?.attachPage();
     gFFI.ffiModel.updateEventListener(sessionId, widget.id);
-    gFFI.start(
+    _sessionRegistered = gFFI.start(
       widget.id,
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
     );
+    _sessionGeneration = gFFI.sessionGeneration;
+    if (!_sessionRegistered) {
+      widget.sessionToken?.settleFromPage();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        showToast(translate('Failed'));
+        closeOwnerConnection(
+          isOwnerValid: _ownsCurrentSession,
+          owner: gFFI,
+          id: widget.id,
+        );
+      });
+      return;
+    }
+    gFFI.fileModel.beginRemoteSession(resetRound: true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       gFFI.dialogManager.showLoading(translate('Connecting...'),
-          onCancel: closeConnection, tag: '$sessionId-connecting');
+          onCancel: () => closeOwnerConnection(
+                isOwnerValid: _ownsCurrentSession,
+                owner: gFFI,
+                id: widget.id,
+              ),
+          tag: '$sessionId-connecting');
     });
     WakelockManager.enable(_uniqueKey);
     _physicalFocusNode.requestFocus();
@@ -240,10 +264,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _loadIosCellularThrottleSettings();
       _loadIosInputSensitivitySettings();
       _iosLastReconnectEpoch = gFFI.ffiModel.iosReconnectEpoch;
+      _iosLastFilesReconnectEpoch = gFFI.ffiModel.iosReconnectEpoch;
       gFFI.ffiModel.addListener(_onIosFfiModelChanged);
       _initIosNetworkMonitor();
       _iosPipChannel.setMethodCallHandler(_handleIosPipCall);
       unawaited(_initIosPip());
+      unawaited(_initIosFilesCapability());
       IosDataUsageStore.instance.startSession();
       gFFI.qualityMonitorModel.onRxBytes = (bytes) {
         if (!mounted || _iosDisposed || gFFI.closed) return;
@@ -261,83 +287,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (delayMs != null && delayMs > 0) {
           unawaited(IosHostGroups.instance.recordRealDelay(widget.id, delayMs));
         }
-        _maybeSyncLinuxWallpaper();
       });
     }
-  }
-
-  void _maybeSyncLinuxWallpaper() {
-    if (_iosWallpaperSyncTried || !isIOS || gFFI.closed) return;
-    if (!gFFI.ffiModel.isPeerLinux) return;
-    final group = IosHostGroups.instance.groupForPeer(widget.id);
-    final keys = <String>[
-      if (group != null) group.id,
-      if (group != null) ...group.channels.map((c) => c.peerId),
-      widget.id,
-      gFFI.ffiModel.pi.hostname,
-    ];
-    if (IosWallpaperCache.instance.fileForKeys(keys) != null) {
-      _iosWallpaperSyncTried = true;
-      return;
-    }
-    _iosWallpaperSyncTried = true;
-    unawaited(() async {
-      final jobId = JobController.jobID.next();
-      final tmpDir = io.Directory(
-          '${io.Directory.systemTemp.path}/rustdesk_wp_$jobId');
-      final dest = '${tmpDir.path}/wallpaper_b.jpg';
-      try {
-        tmpDir.createSync(recursive: true);
-        final remoteEntry = Entry()
-          ..name = 'wallpaper_b.jpg'
-          ..path = '/usr/share/backgrounds/bing/wallpaper_b.jpg'
-          ..entryType = 4;
-        final trackedId =
-            gFFI.fileModel.jobController.addTransferJob(remoteEntry, true);
-        await bind.sessionSendFiles(
-          sessionId: sessionId,
-          actId: trackedId,
-          path: remoteEntry.path,
-          to: dest,
-          fileNum: 0,
-          includeHidden: false,
-          isRemote: true,
-          isDir: false,
-        );
-        // Poll the actual transfer job instead of guessing with a fixed sleep.
-        var done = false;
-        for (var i = 0; i < 60; i++) {
-          if (gFFI.closed || _iosDisposed) return;
-          await Future.delayed(const Duration(milliseconds: 500));
-          final idx = gFFI.fileModel.jobController.getJob(trackedId);
-          if (idx == -1) continue;
-          final state = gFFI.fileModel.jobController.jobTable[idx].state;
-          if (state == JobState.done) {
-            done = true;
-            break;
-          }
-          if (state == JobState.error) {
-            return;
-          }
-        }
-        if (!done || gFFI.closed || _iosDisposed) return;
-        // Do not overwrite if user selected a custom wallpaper meanwhile.
-        if (IosWallpaperCache.instance.fileForKeys(keys) != null) return;
-        final file = io.File(dest);
-        if (file.existsSync() && file.lengthSync() > 0) {
-          await IosWallpaperCache.instance.saveCustomFile(
-            keys: keys,
-            sourceFile: file,
-          );
-        }
-      } catch (e) {
-        debugPrint('Sync Linux wallpaper skipped: $e');
-      } finally {
-        try {
-          if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
-        } catch (_) {}
-      }
-    }());
   }
 
   void _loadIosCellularThrottleSettings() {
@@ -495,6 +446,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _initIosFilesCapability() async {
+    try {
+      final available =
+          await _iosFilesChannel.invokeMethod<bool>('isFilesAvailable') ??
+              false;
+      if (_iosDisposed || !mounted) return;
+      _iosFilesAvailable = available;
+      if (mounted) setState(() {});
+    } catch (e) {
+      debugPrint('Failed to query iOS file picker capability: $e');
+    }
+  }
+
   Future<void> _handleIosPipCall(MethodCall call) async {
     if (call.method != 'onPipStateChanged' || _iosDisposed) return;
     final arguments = call.arguments;
@@ -634,11 +598,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   void _resetIosKeyboardModifiers() {
     _iosKeyboardPanelKey.currentState?.resetModifiers();
+    inputModel.releaseHidModifiers();
   }
 
   void _onIosFfiModelChanged() {
     _maybeResetIosKeyboardOnReconnect();
+    _invalidateIosFileSessionOnRoundChange();
     _recordIosHostChannel();
+  }
+
+  void _invalidateIosFileSessionOnRoundChange() {
+    final epoch = gFFI.ffiModel.iosReconnectEpoch;
+    if (epoch == _iosLastFilesReconnectEpoch) return;
+    _iosLastFilesReconnectEpoch = epoch;
+    gFFI.fileModel.beginRemoteSession();
   }
 
   void _recordIosHostChannel() {
@@ -658,10 +631,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (epoch == _iosLastReconnectEpoch) return;
     _iosLastReconnectEpoch = epoch;
     if (defer) {
+      final pageGeneration = _pageGeneration;
+      final sessionGeneration = _sessionGeneration;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _resetIosKeyboardModifiers();
+        if (!mounted ||
+            _iosDisposed ||
+            _pageGeneration != pageGeneration ||
+            gFFI.sessionGeneration != sessionGeneration) {
+          return;
         }
+        _resetIosKeyboardModifiers();
       });
     } else {
       _resetIosKeyboardModifiers();
@@ -701,24 +680,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void _scheduleIosCellularThrottleUpdate() {
-    if (_iosDisposed || _iosCellularRestoreStarted) return;
+    if (_iosDisposed) return;
     _iosCellularThrottleQueue = _iosCellularThrottleQueue
         .then((_) => _applyIosCellularThrottleIfNeeded())
         .catchError((_) {});
-  }
-
-  Future<int> _getIosInitialCustomFps() async {
-    try {
-      final fpsOption =
-          await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
-      final fps = fpsOption == null ? null : int.tryParse(fpsOption);
-      if (fps == null || fps < kMinFps || fps > kMaxFps) {
-        return kDefaultFps.toInt();
-      }
-      return fps;
-    } catch (_) {
-      return kDefaultFps.toInt();
-    }
   }
 
   static const _iosResolutionPresets = <(int, int, int)>[
@@ -832,200 +797,190 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     } catch (_) {}
   }
 
-  Future<void> _restoreIosCellularThrottle(SessionID targetSessionId) async {
-    if (!isIOS || !_iosCellularThrottleApplied) return;
-    _iosAppliedThrottleQuality = null;
-    _iosAppliedThrottleFps = null;
-    final restoreQuality = _iosSavedImageQuality;
-    final restoreCustomQuality = _iosSavedCustomImageQuality;
-    final restoreFps = _iosSavedCustomFps;
-    if (restoreQuality == 'custom' &&
-        restoreCustomQuality != null &&
-        restoreCustomQuality.isNotEmpty) {
-      try {
-        await bind.sessionSetCustomImageQuality(
-            sessionId: targetSessionId, value: restoreCustomQuality[0]);
-        _iosSavedImageQuality = null;
-        _iosSavedCustomImageQuality = null;
-      } catch (_) {}
-    } else if (restoreQuality != null && restoreQuality.isNotEmpty) {
-      try {
-        await bind.sessionSetImageQuality(
-            sessionId: targetSessionId, value: restoreQuality);
-        _iosSavedImageQuality = null;
-        _iosSavedCustomImageQuality = null;
-      } catch (_) {}
-    } else {
-      _iosSavedImageQuality = null;
-      _iosSavedCustomImageQuality = null;
+  Future<void> _disconnect() async {
+    closeOwnerConnection(
+      isOwnerValid: _ownsCurrentSession,
+      owner: gFFI,
+      id: widget.id,
+    );
+  }
+
+  Future<void> _applyIosCellularThrottleIfNeeded() async {
+    if (_iosDisposed || !isIOS || !gFFI.ffiModel.pi.isSet.value) {
+      return;
     }
-    if (restoreFps != null) {
+    if (_iosCellularAutoLimit && _iosOnCellular) {
+      if (_iosCellularThrottleApplied &&
+          _iosAppliedThrottleQuality == _iosCellularTargetQuality &&
+          _iosAppliedThrottleFps == _iosCellularTargetFps) {
+        return;
+      }
+      final targetQuality = _iosCellularTargetQuality;
+      final targetFps = _iosCellularTargetFps;
+      final payload = <String, dynamic>{
+        'image_quality': targetQuality == 'low' ? 'low' : 'custom',
+        'custom_fps': targetFps,
+      };
+      if (targetQuality != 'low') {
+        final mbps = int.tryParse(targetQuality);
+        if (mbps == null) return;
+        final size = _iosRemoteDisplaySize();
+        final percent = _iosBitratePercentForMbps(mbps, size.$1, size.$2);
+        if (percent == null) return;
+        payload['custom_image_quality'] = percent;
+      }
       try {
-        await bind.sessionSetCustomFps(
-            sessionId: targetSessionId, fps: restoreFps);
-        _iosSavedCustomFps = null;
+        await bind.sessionSetCommon(
+          sessionId: sessionId,
+          key: 'ios-session-quality-override',
+          value: jsonEncode(payload),
+        );
+        if (_iosDisposed) return;
+        _iosCellularThrottleApplied = true;
+        _iosAppliedThrottleQuality = targetQuality;
+        _iosAppliedThrottleFps = targetFps;
       } catch (_) {}
-    }
-    if (_iosSavedImageQuality == null &&
-        _iosSavedCustomImageQuality == null &&
-        _iosSavedCustomFps == null) {
+    } else if (_iosCellularThrottleApplied) {
+      try {
+        await bind.sessionSetCommon(
+          sessionId: sessionId,
+          key: 'ios-session-quality-override-clear',
+          value: '',
+        );
+      } catch (_) {
+        return;
+      }
+      if (_iosDisposed) return;
       _iosCellularThrottleApplied = false;
       _iosAppliedThrottleQuality = null;
       _iosAppliedThrottleFps = null;
     }
   }
 
-  Future<void> _restoreIosCellularThrottleOnClose(
-      SessionID targetSessionId) {
-    if (_iosCellularRestoreStarted) return _iosCellularThrottleQueue;
-    _iosCellularRestoreStarted = true;
-    _iosCellularThrottleQueue = _iosCellularThrottleQueue.then((_) async {
-      if (_iosCellularThrottleApplied) {
-        await _restoreIosCellularThrottle(targetSessionId);
-      }
-    }).catchError((_) {});
-    return _iosCellularThrottleQueue;
-  }
-
-  Future<void> _disconnect() async {
-    final closingSessionId = sessionId;
-    try {
-      if (isIOS) {
-        await _stopIosPip();
-      }
-      await _restoreIosCellularThrottleOnClose(closingSessionId);
-    } finally {
-      closeConnection();
-    }
-  }
-
-  Future<void> _applyIosCellularThrottleIfNeeded() async {
-    if (_iosDisposed ||
-        _iosCellularRestoreStarted ||
-        !isIOS ||
-        !gFFI.ffiModel.pi.isSet.value) {
-      return;
-    }
-    if (_iosCellularAutoLimit && _iosOnCellular) {
-      if (!_iosCellularThrottleApplied) {
-        try {
-          _iosSavedImageQuality ??=
-              await bind.sessionGetImageQuality(sessionId: sessionId);
-          _iosSavedCustomImageQuality ??=
-              await bind.sessionGetCustomImageQuality(sessionId: sessionId);
-          _iosSavedCustomFps ??= await _getIosInitialCustomFps();
-        } catch (_) {}
-        if (_iosDisposed || _iosCellularRestoreStarted) {
-          return;
-        }
-        if (_iosSavedImageQuality == null) return;
-        _iosCellularThrottleApplied = true;
-      } else if (_iosAppliedThrottleQuality == _iosCellularTargetQuality &&
-          _iosAppliedThrottleFps == _iosCellularTargetFps) {
-        return;
-      }
-      final targetQuality = _iosCellularTargetQuality;
-      final targetFps = _iosCellularTargetFps;
-      try {
-        await _applyIosCellularThrottleTarget(
-            quality: targetQuality, fps: targetFps);
-        _iosAppliedThrottleQuality = targetQuality;
-        _iosAppliedThrottleFps = targetFps;
-      } catch (_) {
-        // Keep the applied flag so a later restore or dispose can undo
-        // partial changes.
-      }
-    } else if (_iosCellularThrottleApplied) {
-      await _restoreIosCellularThrottle(sessionId);
-    }
-  }
-
-  Future<void> _applyIosCellularThrottleTarget({
-    required String quality,
-    required int fps,
-  }) async {
-    if (quality == 'low') {
-      await bind.sessionSetImageQuality(sessionId: sessionId, value: 'low');
-    } else {
-      final mbps = int.tryParse(quality);
-      if (mbps != null) {
-        final size = _iosRemoteDisplaySize();
-        final percent = _iosBitratePercentForMbps(mbps, size.$1, size.$2);
-        if (percent != null) {
-          await bind.sessionSetCustomImageQuality(
-              sessionId: sessionId, value: percent);
-        }
-      }
-    }
-    if (_iosDisposed || _iosCellularRestoreStarted) return;
-    await bind.sessionSetCustomFps(sessionId: sessionId, fps: fps);
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _ownerRoute = IosSessionRouteOwner.register(context, gFFI);
   }
 
   @override
-  Future<void> dispose() async {
-    WidgetsBinding.instance.removeObserver(this);
-    _iosDisposed = true;
-    if (isIOS) {
-      _iosPipFrameTimer?.cancel();
-      _iosPipFrameTimer = null;
-      _iosTelemetryTimer?.cancel();
-      _iosTelemetryTimer = null;
-      gFFI.qualityMonitorModel.onRxBytes = null;
-      unawaited(IosDataUsageStore.instance.flush());
-      _iosPipActive = false;
-      gFFI.ffiModel.isIosPipActive = false;
-      unawaited(_sendIosPipStop());
-      gFFI.ffiModel.removeListener(_onIosFfiModelChanged);
+  void dispose() {
+    IosSessionRouteOwner.unregister(gFFI, route: _ownerRoute);
+    try {
+      WidgetsBinding.instance.removeObserver(this);
+      _iosDisposed = true;
+      _pageGeneration++;
+      _iosFilesState.dispose();
+      _galleryPasteEpoch++;
+      _keyboardMeasurement?.cancel();
+      _rotationTimer?.cancel();
+      _iosKeyboardWorkaroundTimer?.cancel();
+      _iosQuickBarAutoCollapseTimer?.cancel();
+      _timer?.cancel();
+      if (_sessionRegistered) {
+        if (isIOS) {
+          _iosPipFrameTimer?.cancel();
+          _iosPipFrameTimer = null;
+          _iosTelemetryTimer?.cancel();
+          _iosTelemetryTimer = null;
+          gFFI.qualityMonitorModel.onRxBytes = null;
+          unawaited(IosDataUsageStore.instance.flush());
+          _iosPipActive = false;
+          gFFI.ffiModel.isIosPipActive = false;
+          unawaited(_sendIosPipStop());
+          unawaited(
+              _iosFilesChannel.invokeMethod('cancelPicker').catchError((_) {}));
+          gFFI.ffiModel.removeListener(_onIosFfiModelChanged);
+          _iosNetworkChannel.setMethodCallHandler(null);
+          _iosPipChannel.setMethodCallHandler(null);
+        }
+        gFFI.ffiModel.cancelIosReconnectLoading(clearSuppress: true);
+        _waylandKeyboardGateWorker?.dispose();
+        _waylandKeyboardGateWorker = null;
+        unawaited(keyboardSubscription?.cancel());
+        gFFI.dialogManager.hideMobileActionsOverlay(store: false);
+        gFFI.inputModel.listenToMouse(false);
+        inputModel.resetModifiers();
+        inputModel.keyboardInputAllowed = true;
+      }
+      _mobileFocusNode.dispose();
+      _physicalFocusNode.dispose();
+    } finally {
+      try {
+        super.dispose();
+      } finally {
+        _startSessionTeardown();
+      }
     }
-    _galleryPasteEpoch++;
-    _keyboardMeasurement?.cancel();
-    _rotationTimer?.cancel();
-    _iosKeyboardWorkaroundTimer?.cancel();
-    _iosQuickBarAutoCollapseTimer?.cancel();
-    gFFI.ffiModel.cancelIosReconnectLoading(clearSuppress: true);
-    if (isIOS) {
-      _iosNetworkChannel.setMethodCallHandler(null);
-      _iosPipChannel.setMethodCallHandler(null);
-    }
-    // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
-    // after several awaits (canvas save, image update, the `enable_soft_keyboard`
-    // platform call), so if the app is backgrounded while this page is disposing,
-    // dispose can be suspended before reaching it and the connection is never torn
-    // down. The reconnect then re-attaches to the leaked session and is stuck on
-    // "Connecting...". Dispatching it here makes teardown happen synchronously on
-    // pop; the `sessionClose` in `gFFI.close()` becomes a no-op once removed.
-    // Queue a best-effort restore of the saved quality/FPS without delaying
-    // sessionClose, so a reused SessionID can never be closed by this page.
+  }
+
+  bool _ownsCurrentSession() =>
+      !_iosDisposed && gFFI.sessionGeneration == _sessionGeneration;
+
+  void _startSessionTeardown() {
+    if (_sessionTeardownFuture != null) return;
     final closingSessionId = sessionId;
-    if (isIOS && _iosCellularThrottleApplied) {
-      unawaited(_restoreIosCellularThrottleOnClose(closingSessionId));
-    }
-    unawaited(bind.sessionClose(sessionId: closingSessionId));
-    // https://github.com/flutter/flutter/issues/64935
-    super.dispose();
-    gFFI.dialogManager.hideMobileActionsOverlay(store: false);
-    gFFI.inputModel.listenToMouse(false);
-    gFFI.imageModel.disposeImage();
-    gFFI.cursorModel.disposeImages();
-    await gFFI.invokeMethod("enable_soft_keyboard", true);
-    _mobileFocusNode.dispose();
-    _physicalFocusNode.dispose();
-    clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
-    _waylandKeyboardGateWorker?.dispose();
-    inputModel.keyboardInputAllowed = true;
-    await gFFI.close(closeSession: false);
-    _timer?.cancel();
-    _iosKeyboardWorkaroundTimer?.cancel();
-    gFFI.dialogManager.dismissAll();
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-        overlays: SystemUiOverlay.values);
-    WakelockManager.disable(_uniqueKey);
-    await keyboardSubscription.cancel();
-    removeSharedStates(widget.id);
-    // `on_voice_call_closed` should be called when the connection is ended.
-    // The inner logic of `on_voice_call_closed` will check if the voice call is active.
-    // Only one client is considered here for now.
-    gFFI.chatModel.onVoiceCallClosed("End connection");
+    final closingGeneration = _sessionGeneration;
+    final uniqueKey = _uniqueKey;
+    final peerId = widget.id;
+    final registered = _sessionRegistered;
+    final sessionToken = widget.sessionToken;
+    bool ownsSession() => closingGeneration == gFFI.sessionGeneration;
+    _sessionTeardownFuture = () async {
+      try {
+        if (ownsSession()) {
+          try {
+            await gFFI.fileModel.endRemoteSession();
+          } catch (error, stack) {
+            debugPrint('Remote file session teardown failed: $error\n$stack');
+          }
+        }
+        if (registered && ownsSession()) {
+          try {
+            await bind.sessionClose(sessionId: closingSessionId);
+          } catch (error, stack) {
+            debugPrint('Session close failed: $error\n$stack');
+          }
+        }
+        if (registered && ownsSession()) {
+          try {
+            await gFFI.close(
+              closeSession: false,
+              generation: closingGeneration,
+            );
+          } catch (error, stack) {
+            debugPrint('Session model teardown failed: $error\n$stack');
+          }
+        }
+        if (registered && ownsSession()) {
+          try {
+            gFFI.dialogManager.dismissAll();
+            clearWaylandKeyboardPromptSuppressedForConnection(
+                closingSessionId.toString());
+            gFFI.chatModel.onVoiceCallClosed("End connection");
+            removeSharedStates(peerId);
+          } catch (error, stack) {
+            debugPrint('Session state teardown failed: $error\n$stack');
+          }
+        }
+      } finally {
+        // Settle the connect gate before non-critical platform work below so
+        // PiP, system UI, and wakelock can never block the next session.
+        sessionToken?.settleFromPage();
+      }
+      try {
+        if (ownsSession()) {
+          await gFFI.invokeMethod("enable_soft_keyboard", true);
+        }
+        if (ownsSession()) {
+          await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+              overlays: SystemUiOverlay.values);
+        }
+        WakelockManager.disable(uniqueKey);
+      } catch (error, stack) {
+        debugPrint('Session UI teardown failed: $error\n$stack');
+      }
+    }();
   }
 
   @override
@@ -1467,7 +1422,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   Future<void> _openIosFilesTransferSheet() async {
-    if (!isIOS || !mounted || gFFI.closed) return;
+    if (!isIOS || !mounted || gFFI.closed || !_iosFilesAvailable) return;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -1475,6 +1430,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       builder: (_) => IosFilesTransferSheet(
         ffi: gFFI,
         filesChannel: _iosFilesChannel,
+        state: _iosFilesState,
       ),
     );
   }
@@ -2189,7 +2145,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         ),
                       ),
                     ],
-                    if (ffiModel.permissions['file'] != false) ...[
+                    if (_iosFilesAvailable &&
+                        ffiModel.permissions['file'] != false) ...[
                       const SizedBox(height: 12),
                       Container(
                         decoration: BoxDecoration(
@@ -2399,6 +2356,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    if (!_sessionRegistered) {
+      return const Scaffold(body: SizedBox.shrink());
+    }
     _maybeResetIosKeyboardOnReconnect(defer: true);
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
@@ -2477,21 +2437,46 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   : availableOrientation;
                               if (_currentOrientation != orientation) {
                                 _currentOrientation = orientation;
-                                _rotationTimer?.cancel();
-                                _rotationTimer = Timer(const Duration(milliseconds: 200), () {
-                                  if (!mounted) return;
-                                  gFFI.dialogManager
-                                      .resetMobileActionsOverlay(ffi: gFFI);
-                                  final handled = isIOS &&
-                                      gFFI.canvasModel
-                                          .applyIosOrientation(orientation);
-                                  if (!handled) {
-                                    gFFI.canvasModel.updateViewStyle();
+                                final pageGeneration = _pageGeneration;
+                                final sessionGeneration = _sessionGeneration;
+                                final connectionRound =
+                                    gFFI.ffiModel.connectionRound;
+                                WidgetsBinding.instance.addPostFrameCallback((_) {
+                                  if (!mounted ||
+                                      _iosDisposed ||
+                                      _pageGeneration != pageGeneration ||
+                                      gFFI.sessionGeneration !=
+                                          sessionGeneration ||
+                                      gFFI.ffiModel.connectionRound !=
+                                          connectionRound) {
+                                    return;
                                   }
-                                  if (_showKeyboardPanel &&
-                                      _supportsRemoteKeyboardPanel) {
-                                    setState(() {});
-                                  }
+                                  _resetIosKeyboardModifiers();
+                                  _rotationTimer?.cancel();
+                                  _rotationTimer = Timer(
+                                      const Duration(milliseconds: 200), () {
+                                    if (!mounted ||
+                                        _iosDisposed ||
+                                        _pageGeneration != pageGeneration ||
+                                        gFFI.sessionGeneration !=
+                                            sessionGeneration ||
+                                        gFFI.ffiModel.connectionRound !=
+                                            connectionRound) {
+                                      return;
+                                    }
+                                    gFFI.dialogManager
+                                        .resetMobileActionsOverlay(ffi: gFFI);
+                                    final handled = isIOS &&
+                                        gFFI.canvasModel
+                                            .applyIosOrientation(orientation);
+                                    if (!handled) {
+                                      gFFI.canvasModel.updateViewStyle();
+                                    }
+                                    if (_showKeyboardPanel &&
+                                        _supportsRemoteKeyboardPanel) {
+                                      setState(() {});
+                                    }
+                                  });
                                 });
                               }
                               return Container(

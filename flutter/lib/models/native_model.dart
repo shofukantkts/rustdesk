@@ -114,7 +114,7 @@ class PlatformFFI {
         return null;
       }
       final data = buffer.asTypedList(bufSize);
-      return data;
+      return Uint8List.fromList(data);
     } finally {
       malloc.free(a);
     }

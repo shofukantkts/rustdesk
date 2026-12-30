@@ -28,10 +28,14 @@ abstract class BaseEvent<EventType, Data> {
 abstract class BaseEventLoop<EventType, Data> {
   final List<BaseEvent<EventType, Data>> _evts = [];
   Timer? _timer;
+  int _generation = 0;
+  bool _started = false;
 
   List<BaseEvent<EventType, Data>> get evts => _evts;
 
   Future<void> onReady() async {
+    if (_started) return;
+    _started = true;
     // Poll every 100ms.
     _timer = Timer.periodic(Duration(milliseconds: 100), _handleTimer);
   }
@@ -44,29 +48,59 @@ abstract class BaseEventLoop<EventType, Data> {
   Future<void> onEventsClear() async {}
   /// Events start to consume.
   Future<void> onEventsStartConsuming() async {}
+  /// An event failed to consume.
+  Future<void> onEventError(BaseEvent<EventType, Data> evt, Object error,
+      StackTrace stackTrace) async {}
 
   Future<void> _handleTimer(Timer timer) async {
-      if (_evts.isEmpty) {
-        return;
-      }
-      timer.cancel();
-      _timer = null;
-      // Handle the logic.
+    final generation = _generation;
+    if (!_started || generation != _generation) {
+      return;
+    }
+    if (_evts.isEmpty) {
+      return;
+    }
+    timer.cancel();
+    _timer = null;
+    try {
       await onEventsStartConsuming();
       while (_evts.isNotEmpty) {
+        if (!_started || generation != _generation) {
+          return;
+        }
         final evt = _evts.first;
         _evts.remove(evt);
         await onPreConsume(evt);
-        await evt.consume();
+        if (!_started || generation != _generation) {
+          return;
+        }
+        try {
+          await evt.consume();
+        } catch (error, stackTrace) {
+          debugPrint('Event consume failed: $error\n$stackTrace');
+          await onEventError(evt, error, stackTrace);
+        }
+        if (!_started || generation != _generation) {
+          return;
+        }
         await onPostConsume(evt);
       }
       await onEventsClear();
-      // Now events are all processed.
+    } catch (error, stackTrace) {
+      debugPrint('Event loop failed: $error\n$stackTrace');
+    } finally {
+      if (!_started || generation != _generation || _timer != null) {
+        return;
+      }
       _timer = Timer.periodic(Duration(milliseconds: 100), _handleTimer);
+    }
   }
 
   Future<void> close() async {
+    _started = false;
+    _generation++;
     _timer?.cancel();
+    _timer = null;
   }
 
   void pushEvent(BaseEvent<EventType, Data> evt) {

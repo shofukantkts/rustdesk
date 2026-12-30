@@ -29,7 +29,7 @@ class TerminalConnectionManager {
     // Create new FFI instance for first terminal
     debugPrint('[TerminalConnectionManager] Creating new terminal connection for peer $peerId');
     final ffi = FFI(null);
-    ffi.start(
+    final started = ffi.start(
       peerId,
       password: password,
       isSharedPassword: isSharedPassword,
@@ -37,7 +37,11 @@ class TerminalConnectionManager {
       connToken: connToken,
       isTerminal: true,
     );
-    
+    if (!started) {
+      debugPrint('[TerminalConnectionManager] Failed to start terminal connection for peer $peerId');
+      return ffi;
+    }
+
     _connections[peerId] = ffi;
     _connectionRefCount[peerId] = 1;
     
@@ -49,19 +53,19 @@ class TerminalConnectionManager {
   }
 
   /// Release a connection reference
-  static void releaseConnection(String peerId) {
+  static Future<void> releaseConnection(String peerId) async {
     final refCount = _connectionRefCount[peerId] ?? 0;
     debugPrint('[TerminalConnectionManager] Releasing connection for peer $peerId. Current ref count: $refCount');
     
     if (refCount <= 1) {
       // Last reference, close the connection
       final ffi = _connections[peerId];
+      _connections.remove(peerId);
+      _connectionRefCount.remove(peerId);
+      Get.delete<FFI>(tag: 'terminal_$peerId');
       if (ffi != null) {
         debugPrint('[TerminalConnectionManager] Closing connection for peer $peerId (last reference)');
-        ffi.close();
-        _connections.remove(peerId);
-        _connectionRefCount.remove(peerId);
-        Get.delete<FFI>(tag: 'terminal_$peerId');
+        await ffi.close();
       }
     } else {
       // Decrement reference count

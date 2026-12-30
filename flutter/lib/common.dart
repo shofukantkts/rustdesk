@@ -828,7 +828,8 @@ class OverlayDialogManager {
       bool backDismiss = false,
       String? tag,
       bool useAnimation = true,
-      bool forceGlobal = false}) {
+      bool forceGlobal = false,
+      VoidCallback? onShown}) {
     final overlayState =
         forceGlobal ? globalKey.currentState?.overlay : _overlayKeyState.state;
 
@@ -879,6 +880,7 @@ class OverlayDialogManager {
               })));
     });
     overlayState.insert(dialog.entry!);
+    onShown?.call();
     BackButtonInterceptor.add((stopDefaultButtonEvent, routeInfo) {
       if (backDismiss) {
         close();
@@ -1175,140 +1177,259 @@ Widget createDialogContent(String text) {
   );
 }
 
-void msgBox(SessionID sessionId, String type, String title, String text,
+class IosSessionRouteOwner {
+  IosSessionRouteOwner._(this.route, this.navigator);
+
+  final Route<dynamic> route;
+  final NavigatorState navigator;
+
+  static final Map<Object, IosSessionRouteOwner> _owners = {};
+
+  static Route<dynamic>? register(BuildContext context, Object owner) {
+    final route = ModalRoute.of(context);
+    if (route == null) return null;
+    final navigator = Navigator.of(context);
+    _owners.removeWhere((_, entry) => !entry.route.isActive);
+    _owners[owner] = IosSessionRouteOwner._(route, navigator);
+    return route;
+  }
+
+  static void unregister(Object owner, {Route<dynamic>? route}) {
+    final entry = _owners[owner];
+    if (entry == null || route == null) return;
+    if (!identical(entry.route, route)) return;
+    _owners.remove(owner);
+  }
+
+  static bool removeOwnerRoute(Object owner,
+      {bool Function()? isOwnerValid}) {
+    final entry = _owners[owner];
+    if (entry == null) return false;
+    if (isOwnerValid != null && !isOwnerValid()) return false;
+    if (!entry.route.isActive || entry.route.navigator != entry.navigator) {
+      _owners.remove(owner);
+      return false;
+    }
+    _owners.remove(owner);
+    entry.navigator.removeRoute(entry.route);
+    return true;
+  }
+}
+
+/// Close the session route that owns the current dialog. Unlike
+/// [closeConnection], this never pops routes pushed by a newer session or by
+/// another page (for example the iOS file panel).
+void closeOwnerConnection(
+    {bool Function()? isOwnerValid, Object? owner, String? id}) {
+  if (isOwnerValid != null && !isOwnerValid()) return;
+  if (isAndroid || isIOS) {
+    final removed = IosSessionRouteOwner.removeOwnerRoute(owner ?? gFFI,
+        isOwnerValid: isOwnerValid);
+    if (removed) {
+      gFFI.chatModel.hideChatOverlay();
+      final context = globalKey.currentContext;
+      if (context != null) {
+        final navigator = Navigator.of(context, rootNavigator: true);
+        stateGlobal.isInMainPage = !navigator.canPop();
+      }
+    }
+  } else {
+    closeConnection(id: id);
+  }
+}
+
+Future<void> msgBox(SessionID sessionId, String type, String title, String text,
     String link, OverlayDialogManager dialogManager,
     {bool? hasCancel,
     ReconnectHandle? reconnect,
     int? reconnectTimeout,
     VoidCallback? onSubmit,
-    int? submitTimeout}) {
-  dialogManager.dismissAll();
-  if (type.contains('insecure-connection')) {
-    Future<void> closeSession() async {
+    int? submitTimeout,
+    bool Function()? isOwnerValid,
+    VoidCallback? onCloseConnection,
+    VoidCallback? onShown}) async {
+  bool isStale() => isOwnerValid != null && !isOwnerValid();
+  final closeOwner = onCloseConnection ?? closeConnection;
+  final tag = '$sessionId-$type-$title-$text-$link';
+  bool deciding = false;
+
+  Future<void> rejectInsecure() async {
+    if (deciding || isStale()) return;
+    deciding = true;
+    try {
       await bind.sessionSetCommon(
         sessionId: sessionId,
         key: 'continue-insecure-connection',
         value: 'N',
       );
-      dialogManager.dismissAll();
-      closeConnection();
+    } catch (error, stack) {
+      debugPrint('Failed to reject insecure connection: $error\n$stack');
     }
+    if (isStale()) return;
+    try {
+      dialogManager.dismissAll();
+    } catch (_) {}
+    closeOwner();
+  }
 
-    void continueSession() {
-      unawaited(
-        bind.sessionSetCommon(
-          sessionId: sessionId,
-          key: 'continue-insecure-connection',
-          value: 'Y',
+  try {
+    dialogManager.dismissAll();
+    if (type.contains('insecure-connection')) {
+      Future<void> continueSession() async {
+        if (deciding || isStale()) return;
+        deciding = true;
+        try {
+          await bind.sessionSetCommon(
+            sessionId: sessionId,
+            key: 'continue-insecure-connection',
+            value: 'Y',
+          );
+        } catch (error, stack) {
+          debugPrint(
+              'Failed to continue insecure connection: $error\n$stack');
+          if (isStale()) return;
+          try {
+            await bind.sessionSetCommon(
+              sessionId: sessionId,
+              key: 'continue-insecure-connection',
+              value: 'N',
+            );
+          } catch (error, stack) {
+            debugPrint('Failed to reject insecure connection: $error\n$stack');
+          }
+          if (isStale()) return;
+          try {
+            dialogManager.dismissAll();
+          } catch (_) {}
+          closeOwner();
+          return;
+        }
+        if (isStale()) return;
+        dialogManager.dismissAll();
+      }
+
+      await dialogManager.show(
+        (setState, close, context) => CustomAlertDialog(
+          title: null,
+          content: SelectionArea(child: msgboxContent(type, title, text)),
+          actions: [
+            dialogButton(
+              'Continue',
+              onPressed: continueSession,
+              isOutline: true,
+            ),
+            dialogButton('Disconnect', onPressed: rejectInsecure),
+          ],
+          onSubmit: rejectInsecure,
+          onCancel: rejectInsecure,
         ),
+        tag: tag,
+        onShown: onShown,
       );
+      return;
+    }
+
+    List<Widget> buttons = [];
+    bool hasOk = false;
+    submit() {
+      if (isStale()) return;
+      dialogManager.dismissAll();
+      if (onSubmit != null) {
+        onSubmit.call();
+      } else {
+        // https://github.com/rustdesk/rustdesk/blob/5e9a31340b899822090a3731769ae79c6bf5f3e5/src/ui/common.tis#L263
+        if (!type.contains("custom") && desktopType != DesktopType.portForward) {
+          closeOwner();
+        }
+      }
+    }
+
+    cancel() {
+      if (isStale()) return;
       dialogManager.dismissAll();
     }
 
-    dialogManager.show(
+    jumplink() {
+      if (isStale()) return;
+      if (link.startsWith('http')) {
+        launchUrl(Uri.parse(link));
+      }
+    }
+
+    if (type != "connecting" && type != "success" && !type.contains("nook")) {
+      hasOk = true;
+      late final Widget btn;
+      if (submitTimeout != null) {
+        btn = _CountDownButton(
+          text: 'OK',
+          second: submitTimeout,
+          onPressed: submit,
+          submitOnTimeout: true,
+        );
+      } else {
+        btn = dialogButton('OK', onPressed: submit);
+      }
+      buttons.insert(0, btn);
+    }
+    hasCancel ??= !type.contains("error") &&
+        !type.contains("nocancel") &&
+        type != "restarting";
+    if (hasCancel) {
+      buttons.insert(
+          0, dialogButton('Cancel', onPressed: cancel, isOutline: true));
+    }
+    if (type.contains("hasclose")) {
+      buttons.insert(
+          0,
+          dialogButton('Close', onPressed: () {
+            if (isStale()) return;
+            dialogManager.dismissAll();
+          }));
+    }
+    if (reconnect != null &&
+        title == "Connection Error" &&
+        reconnectTimeout != null) {
+      // `enabled` is used to disable the dialog button once the button is clicked.
+      final enabled = true.obs;
+      final button = Obx(() => _CountDownButton(
+            text: 'Reconnect',
+            second: reconnectTimeout,
+            onPressed: enabled.isTrue
+                ? () {
+                    if (isStale()) return;
+                    // Disable the button
+                    enabled.value = false;
+                    reconnect(dialogManager, sessionId, false);
+                  }
+                : null,
+          ));
+      buttons.insert(0, button);
+    }
+    if (link.isNotEmpty) {
+      buttons.insert(0, dialogButton('JumpLink', onPressed: jumplink));
+    }
+    await dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
         title: null,
         content: SelectionArea(child: msgboxContent(type, title, text)),
-        actions: [
-          dialogButton(
-            'Continue',
-            onPressed: continueSession,
-            isOutline: true,
-          ),
-          dialogButton('Disconnect', onPressed: closeSession),
-        ],
-        onSubmit: closeSession,
-        onCancel: closeSession,
+        actions: buttons,
+        onSubmit: hasOk ? submit : null,
+        onCancel: hasCancel == true ? cancel : null,
       ),
-      tag: '$sessionId-$type-$title-$text-$link',
+      tag: tag,
+      onShown: onShown,
     );
-    return;
-  }
-
-  List<Widget> buttons = [];
-  bool hasOk = false;
-  submit() {
-    dialogManager.dismissAll();
-    if (onSubmit != null) {
-      onSubmit.call();
+  } catch (error) {
+    if (isStale()) return;
+    if (type.contains('insecure-connection')) {
+      await rejectInsecure();
     } else {
-      // https://github.com/rustdesk/rustdesk/blob/5e9a31340b899822090a3731769ae79c6bf5f3e5/src/ui/common.tis#L263
-      if (!type.contains("custom") && desktopType != DesktopType.portForward) {
-        closeConnection();
-      }
+      try {
+        dialogManager.dismissAll();
+      } catch (_) {}
     }
+    rethrow;
   }
-
-  cancel() {
-    dialogManager.dismissAll();
-  }
-
-  jumplink() {
-    if (link.startsWith('http')) {
-      launchUrl(Uri.parse(link));
-    }
-  }
-
-  if (type != "connecting" && type != "success" && !type.contains("nook")) {
-    hasOk = true;
-    late final Widget btn;
-    if (submitTimeout != null) {
-      btn = _CountDownButton(
-        text: 'OK',
-        second: submitTimeout,
-        onPressed: submit,
-        submitOnTimeout: true,
-      );
-    } else {
-      btn = dialogButton('OK', onPressed: submit);
-    }
-    buttons.insert(0, btn);
-  }
-  hasCancel ??= !type.contains("error") &&
-      !type.contains("nocancel") &&
-      type != "restarting";
-  if (hasCancel) {
-    buttons.insert(
-        0, dialogButton('Cancel', onPressed: cancel, isOutline: true));
-  }
-  if (type.contains("hasclose")) {
-    buttons.insert(
-        0,
-        dialogButton('Close', onPressed: () {
-          dialogManager.dismissAll();
-        }));
-  }
-  if (reconnect != null &&
-      title == "Connection Error" &&
-      reconnectTimeout != null) {
-    // `enabled` is used to disable the dialog button once the button is clicked.
-    final enabled = true.obs;
-    final button = Obx(() => _CountDownButton(
-          text: 'Reconnect',
-          second: reconnectTimeout,
-          onPressed: enabled.isTrue
-              ? () {
-                  // Disable the button
-                  enabled.value = false;
-                  reconnect(dialogManager, sessionId, false);
-                }
-              : null,
-        ));
-    buttons.insert(0, button);
-  }
-  if (link.isNotEmpty) {
-    buttons.insert(0, dialogButton('JumpLink', onPressed: jumplink));
-  }
-  dialogManager.show(
-    (setState, close, context) => CustomAlertDialog(
-      title: null,
-      content: SelectionArea(child: msgboxContent(type, title, text)),
-      actions: buttons,
-      onSubmit: hasOk ? submit : null,
-      onCancel: hasCancel == true ? cancel : null,
-    ),
-    tag: '$sessionId-$type-$title-$text-$link',
-  );
 }
 
 Color? _msgboxColor(String type) {
@@ -2564,6 +2685,106 @@ connectMainDesktop(String id,
   }
 }
 
+/// Ownership handle for a session page pushed by the iOS mobile connect gate.
+///
+/// The gate waits for [done] before starting the next session. The page settles
+/// it after its serial Rust close and shared-model cleanup, or immediately when
+/// it never registered a session. Routes that never build a page (failed push)
+/// settle it from the route side.
+class IosMobileSessionToken {
+  final Completer<void> _settled = Completer<void>();
+  bool _pageAttached = false;
+  bool _pageSettled = false;
+
+  Future<void> get done => _settled.future;
+  bool get isSettled => _settled.isCompleted;
+
+  void attachPage() {
+    _pageAttached = true;
+  }
+
+  /// Called once the page's critical teardown (Rust close and shared model
+  /// cleanup) has finished, or when the page never registered a session.
+  void settleFromPage() {
+    _pageSettled = true;
+    _settle();
+  }
+
+  /// Called when the route is popped/removed or failed to push. A page that
+  /// attached owns settlement until its teardown completes; otherwise settle
+  /// immediately so a failed route can never block later connections.
+  void settleFromRoute() {
+    _settle();
+  }
+
+  void _settle() {
+    if (_settled.isCompleted) return;
+    if (_pageSettled || !_pageAttached) {
+      _settled.complete();
+    }
+  }
+}
+
+class _IosMobileSessionRoute<T> extends MaterialPageRoute<T> {
+  _IosMobileSessionRoute({
+    required WidgetBuilder builder,
+    this.sessionToken,
+  }) : super(builder: builder);
+
+  final IosMobileSessionToken? sessionToken;
+
+  @override
+  void dispose() {
+    sessionToken?.settleFromRoute();
+    super.dispose();
+  }
+}
+
+IosMobileSessionToken? _iosMobilePendingToken;
+bool _iosMobileConnectPending = false;
+
+void _onIosMobileTokenSettled(IosMobileSessionToken token) {
+  if (identical(_iosMobilePendingToken, token)) {
+    _iosMobilePendingToken = null;
+  }
+}
+
+Future<void> _pushIosMobileRoute(
+  BuildContext context,
+  Widget Function(BuildContext context, IosMobileSessionToken? token) builder, {
+  bool sessionPage = false,
+}) async {
+  if (_iosMobileConnectPending) return;
+  _iosMobileConnectPending = true;
+  try {
+    final previous = _iosMobilePendingToken;
+    if (previous != null) {
+      await previous.done;
+    }
+    if (!context.mounted) return;
+    final token = sessionPage ? IosMobileSessionToken() : null;
+    if (token != null) {
+      _iosMobilePendingToken = token;
+      unawaited(token.done.then((_) => _onIosMobileTokenSettled(token)));
+    }
+    final route = _IosMobileSessionRoute<void>(
+      builder: (ctx) => builder(ctx, token),
+      sessionToken: token,
+    );
+    try {
+      final pushed = Navigator.of(context).push<void>(route);
+      unawaited(pushed.whenComplete(() {
+        token?.settleFromRoute();
+      }).catchError((_) {}));
+    } catch (error) {
+      token?.settleFromRoute();
+      rethrow;
+    }
+  } finally {
+    _iosMobileConnectPending = false;
+  }
+}
+
 /// Connect to a peer with [id].
 /// If [isFileTransfer], starts a session only for file transfer.
 /// If [isViewCamera], starts a session only for view camera.
@@ -2595,6 +2816,7 @@ connect(BuildContext context, String id,
   id = id.replaceAll(' ', '');
   final oldId = id;
   id = await bind.mainHandleRelayId(id: id);
+  if (!context.mounted) return;
   forceRelay = id != oldId || forceRelay;
   assert(!(isFileTransfer && isTcpTunneling && isRDP),
       "more than one connect type");
@@ -2639,6 +2861,17 @@ connect(BuildContext context, String id,
                     isSharedPassword: isSharedPassword),
           ),
         );
+      } else if (isIOS) {
+        await _pushIosMobileRoute(
+          context,
+          (_, token) => FileManagerPage(
+              id: id,
+              password: password,
+              isSharedPassword: isSharedPassword,
+              forceRelay: forceRelay,
+              sessionToken: token),
+          sessionPage: true,
+        );
       } else {
         Navigator.push(
           context,
@@ -2666,6 +2899,17 @@ connect(BuildContext context, String id,
             ),
           ),
         );
+      } else if (isIOS) {
+        await _pushIosMobileRoute(
+          context,
+          (_, token) => ViewCameraPage(
+              id: id,
+              password: password,
+              isSharedPassword: isSharedPassword,
+              forceRelay: forceRelay,
+              sessionToken: token),
+          sessionPage: true,
+        );
       } else {
         Navigator.push(
           context,
@@ -2679,17 +2923,31 @@ connect(BuildContext context, String id,
         );
       }
     } else if (isTerminal) {
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (BuildContext context) => TerminalPage(
+      if (isIOS) {
+        await _pushIosMobileRoute(
+          context,
+          (_, token) => TerminalPage(
             id: id,
             password: password,
             isSharedPassword: isSharedPassword,
             forceRelay: forceRelay,
+            sessionToken: token,
           ),
-        ),
-      );
+          sessionPage: true,
+        );
+      } else {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (BuildContext context) => TerminalPage(
+              id: id,
+              password: password,
+              isSharedPassword: isSharedPassword,
+              forceRelay: forceRelay,
+            ),
+          ),
+        );
+      }
     } else {
       if (isWeb) {
         Navigator.push(
@@ -2703,6 +2961,17 @@ connect(BuildContext context, String id,
               isSharedPassword: isSharedPassword,
             ),
           ),
+        );
+      } else if (isIOS) {
+        await _pushIosMobileRoute(
+          context,
+          (_, token) => RemotePage(
+              id: id,
+              password: password,
+              isSharedPassword: isSharedPassword,
+              forceRelay: forceRelay,
+              sessionToken: token),
+          sessionPage: true,
         );
       } else {
         Navigator.push(

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_breadcrumb/flutter_breadcrumb.dart';
 import 'package:flutter_hbb/models/file_model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 import 'package:toggle_switch/toggle_switch.dart';
 
@@ -17,12 +18,14 @@ class FileManagerPage extends StatefulWidget {
       required this.id,
       this.password,
       this.isSharedPassword,
-      this.forceRelay})
+      this.forceRelay,
+      this.sessionToken})
       : super(key: key);
   final String id;
   final String? password;
   final bool? isSharedPassword;
   final bool? forceRelay;
+  final IosMobileSessionToken? sessionToken;
 
   @override
   State<StatefulWidget> createState() => _FileManagerPageState();
@@ -68,6 +71,10 @@ class _FileManagerPageState extends State<FileManagerPage> {
   final selectMode = SelectMode.none.obs;
 
   var showLocal = true;
+  bool _sessionRegistered = false;
+  int _sessionGeneration = 0;
+  Future<void>? _sessionTeardownFuture;
+  Route<dynamic>? _ownerRoute;
 
   FileController get currentFileController =>
       showLocal ? model.localController : model.remoteController;
@@ -245,28 +252,98 @@ class _FileManagerPageState extends State<FileManagerPage> {
   @override
   void initState() {
     super.initState();
-    gFFI.start(widget.id,
+    widget.sessionToken?.attachPage();
+    _sessionRegistered = gFFI.start(widget.id,
         isFileTransfer: true,
         password: widget.password,
         isSharedPassword: widget.isSharedPassword,
         forceRelay: widget.forceRelay);
+    _sessionGeneration = gFFI.sessionGeneration;
+    if (!_sessionRegistered) {
+      widget.sessionToken?.settleFromPage();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        showToast(translate('Failed'));
+        closeOwnerConnection(
+          isOwnerValid: _ownsCurrentSession,
+          owner: gFFI,
+          id: widget.id,
+        );
+      });
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       gFFI.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+          .showLoading(translate('Connecting...'),
+              onCancel: () => closeOwnerConnection(
+                    isOwnerValid: _ownsCurrentSession,
+                    owner: gFFI,
+                    id: widget.id,
+                  ));
     });
     gFFI.ffiModel.updateEventListener(gFFI.sessionId, widget.id);
     WakelockManager.enable(_uniqueKey);
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _ownerRoute = IosSessionRouteOwner.register(context, gFFI);
+  }
+
+  @override
   void dispose() {
-    model.close().whenComplete(() {
-      gFFI.close();
-      gFFI.dialogManager.dismissAll();
-      WakelockManager.disable(_uniqueKey);
-    });
-    model.jobController.clear();
-    super.dispose();
+    IosSessionRouteOwner.unregister(gFFI, route: _ownerRoute);
+    try {
+      super.dispose();
+    } finally {
+      _startSessionTeardown();
+    }
+  }
+
+  bool _ownsCurrentSession() => gFFI.sessionGeneration == _sessionGeneration;
+
+  void _startSessionTeardown() {
+    if (_sessionTeardownFuture != null) return;
+    final closingSessionId = gFFI.sessionId;
+    final closingGeneration = _sessionGeneration;
+    final registered = _sessionRegistered;
+    final uniqueKey = _uniqueKey;
+    final sessionToken = widget.sessionToken;
+    bool ownsSession() => closingGeneration == gFFI.sessionGeneration;
+    _sessionTeardownFuture = () async {
+      try {
+        if (registered && ownsSession()) {
+          try {
+            await model.close();
+            model.jobController.clear();
+          } catch (error, stack) {
+            debugPrint('File model close failed: $error\n$stack');
+          }
+        }
+        if (registered && ownsSession()) {
+          try {
+            await bind.sessionClose(sessionId: closingSessionId);
+          } catch (error, stack) {
+            debugPrint('File session close failed: $error\n$stack');
+          }
+        }
+        if (registered && ownsSession()) {
+          try {
+            await gFFI.close(
+              closeSession: false,
+              generation: closingGeneration,
+            );
+            gFFI.dialogManager.dismissAll();
+          } catch (error, stack) {
+            debugPrint('File manager session close failed: $error\n$stack');
+          }
+        }
+      } finally {
+        sessionToken?.settleFromPage();
+        WakelockManager.disable(uniqueKey);
+      }
+    }();
   }
 
   @override

@@ -841,10 +841,14 @@ class AbModel {
   }
 
   String? getdefaultSharedPassword() {
-    if (current.isPersonal()) {
+    return getDefaultSharedPasswordFor(current);
+  }
+
+  String? getDefaultSharedPasswordFor(BaseAb ab) {
+    if (ab.isPersonal()) {
       return null;
     }
-    final profile = current.sharedProfile();
+    final profile = ab.sharedProfile();
     if (profile == null) {
       return null;
     }

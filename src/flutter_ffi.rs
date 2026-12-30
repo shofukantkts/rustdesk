@@ -3,7 +3,7 @@ use crate::keyboard::input_source::{change_input_source, get_cur_session_input_s
 #[cfg(target_os = "linux")]
 use crate::platform::linux::is_x11;
 use crate::{
-    client::file_trait::FileManager,
+    client::{file_trait::FileManager, Data},
     common::{make_fd_to_json, make_vec_fd_to_json},
     flutter::{
         self, session_add, session_add_existed, session_start_, sessions, try_sync_peer_option,
@@ -262,6 +262,8 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 }
 
 pub fn session_close(session_id: SessionID) {
+    let found = sessions::get_session_by_session_id(&session_id).is_some();
+    log::info!("Session {} session_close entry: found={}", session_id, found);
     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
         // `release_remote_keys` is not required for mobile platforms in common cases.
         // But we still call it to make the code more stable.
@@ -314,6 +316,13 @@ pub fn session_get_is_recording(session_id: SessionID) -> SyncReturn<bool> {
 }
 
 pub fn session_reconnect(session_id: SessionID, force_relay: bool) {
+    let found = sessions::get_session_by_session_id(&session_id).is_some();
+    log::info!(
+        "Session {} session_reconnect entry: found={}, force_relay={}",
+        session_id,
+        found,
+        force_relay
+    );
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.reconnect(force_relay);
     }
@@ -582,9 +591,7 @@ pub fn session_handle_flutter_key_event(
     down_or_up: bool,
 ) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        let keyboard_mode = session.get_keyboard_mode();
-        session.handle_flutter_key_event(
-            &keyboard_mode,
+        session.handle_flutter_key_event_with_locked_mode(
             &character,
             usb_hid,
             lock_modes,
@@ -746,7 +753,12 @@ pub fn session_send_files(
     _is_dir: bool,
 ) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.send_files(
+        let expected_round = session
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .current_round();
+        let data = Data::SendFiles((
             act_id,
             fs::JobType::Generic.into(),
             path,
@@ -754,7 +766,16 @@ pub fn session_send_files(
             file_num,
             include_hidden,
             is_remote,
-        );
+        ));
+        if !session.send_file_action_for_round(expected_round, data) {
+            log::warn!(
+                "Session {} drop send_files for stale or unauthorized round {}: act_id={}",
+                session_id,
+                expected_round,
+                act_id
+            );
+            return;
+        }
     }
 }
 
@@ -767,7 +788,27 @@ pub fn session_set_confirm_override_file(
     is_upload: bool,
 ) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.set_confirm_override_file(act_id, file_num, need_override, remember, is_upload);
+        let expected_round = session
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .current_round();
+        let data = Data::SetConfirmOverrideFile((
+            act_id,
+            file_num,
+            need_override,
+            remember,
+            is_upload,
+        ));
+        if !session.send_file_action_for_round(expected_round, data) {
+            log::warn!(
+                "Session {} drop confirm override for stale or unauthorized round {}: act_id={}",
+                session_id,
+                expected_round,
+                act_id
+            );
+            return;
+        }
     }
 }
 
@@ -2877,9 +2918,61 @@ pub fn main_set_common(_key: String, _value: String) {
 
 pub fn session_set_common(session_id: SessionID, key: String, value: String) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
-        if key == "continue-insecure-connection"
-        {
+        if key == "continue-insecure-connection" {
+            let decision = if value == "Y" { "continue" } else { "reject" };
+            log::info!(
+                "Session {} insecure connection user decision: {}",
+                session_id,
+                decision
+            );
             s.continue_insecure_connection(value == "Y");
+            return;
+        }
+        #[cfg(target_os = "ios")]
+        if key == "ios-session-quality-override" {
+            match serde_json::from_str::<serde_json::Value>(&value) {
+                Ok(v) => {
+                    let image_quality = v
+                        .get("image_quality")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_owned);
+                    let custom_image_quality = v
+                        .get("custom_image_quality")
+                        .and_then(|x| x.as_i64())
+                        .and_then(|x| i32::try_from(x).ok());
+                    let custom_fps = v
+                        .get("custom_fps")
+                        .and_then(|x| x.as_i64())
+                        .and_then(|x| i32::try_from(x).ok());
+                    log::info!(
+                        "Session {} iOS session quality override: image_quality={:?}, custom_image_quality={:?}, custom_fps={:?}",
+                        session_id,
+                        image_quality,
+                        custom_image_quality,
+                        custom_fps
+                    );
+                    s.set_ios_session_quality_override(
+                        image_quality,
+                        custom_image_quality,
+                        custom_fps,
+                    );
+                }
+                Err(_) => {
+                    log::warn!(
+                        "Session {} invalid iOS session quality override payload",
+                        session_id
+                    );
+                }
+            }
+            return;
+        }
+        #[cfg(target_os = "ios")]
+        if key == "ios-session-quality-override-clear" {
+            log::info!(
+                "Session {} clear iOS session quality override",
+                session_id
+            );
+            s.clear_ios_session_quality_override();
             return;
         }
     }

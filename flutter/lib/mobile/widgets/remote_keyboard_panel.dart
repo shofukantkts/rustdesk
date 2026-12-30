@@ -94,11 +94,16 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   void initState() {
     super.initState();
     _combinedKeyMode = _hasActiveModifiers;
+    widget.inputModel.addKeyboardModeListener(_onKeyboardModeChanged);
   }
 
   @override
   void didUpdateWidget(covariant RemoteKeyboardPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.inputModel != widget.inputModel) {
+      oldWidget.inputModel.removeKeyboardModeListener(_onKeyboardModeChanged);
+      widget.inputModel.addKeyboardModeListener(_onKeyboardModeChanged);
+    }
     if (oldWidget.tab != widget.tab) {
       _clearModifierState();
     }
@@ -107,9 +112,19 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   @override
   void dispose() {
     _keyRepeatTimer?.cancel();
+    widget.inputModel.removeKeyboardModeListener(_onKeyboardModeChanged);
     _clearModifierState();
     _pageController.dispose();
     super.dispose();
+  }
+
+  /// Called right before `InputModel` commits a new effective keyboard mode.
+  /// Release every modifier through the path that actually sent its key-down.
+  void _onKeyboardModeChanged() {
+    _clearModifierState();
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   void _clearModifierState({bool clearCombined = true}) {
@@ -148,10 +163,17 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   void _sendPhysicalKey(String keyCode, {required bool down}) {
     final usbHid = _usbHidByKey[keyCode];
     if (usbHid == null) return;
-    // In Legacy mode on iOS, Rust event_to_key_events returns empty events,
-    // so skip sending raw HID press/release and rely on combined modifier flags.
-    if (widget.inputModel.keyboardMode == kKeyLegacyMode) return;
-    widget.inputModel.newKeyboardMode('', usbHid & 0xFFFF, down, false);
+    final model = widget.inputModel;
+    if (down) {
+      // In Legacy/unknown mode on iOS, Rust event_to_key_events returns empty
+      // events, so modifiers travel as flags on `inputKey` instead.
+      if (model.usesLegacyInputKey) return;
+      model.newKeyboardMode('', usbHid & 0xFFFF, true, false);
+    } else {
+      // Release through the path that actually sent the key-down, even if the
+      // session keyboard mode changed in the meantime.
+      model.releaseHidModifier(usbHid & 0xFFFF);
+    }
   }
 
   void _pressModifierPointer(String keyCode, int pointer) {
@@ -878,6 +900,10 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
       return;
     }
     HapticFeedback.selectionClick();
+    if (model.usesLegacyInputKey) {
+      _sendLegacyCombinedKey(key, active, latched);
+      return;
+    }
     for (final modifier in active) {
       if (_physicallyDownModifiers.add(modifier)) {
         _sendPhysicalKey(modifier, down: true);
@@ -894,6 +920,32 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
       } else if (_physicallyDownModifiers.remove(modifier)) {
         _sendPhysicalKey(modifier, down: false);
       }
+    }
+    if (latched.isNotEmpty) {
+      setState(() {
+        _latchedModifiers.removeAll(latched);
+      });
+    }
+  }
+
+  /// Legacy/unknown effective mode: send the main key once through `inputKey`
+  /// with the active modifier flags attached. No separate HID modifier key
+  /// down/up is sent, so there is nothing left pressed after a mode switch.
+  void _sendLegacyCombinedKey(
+      String key, Set<String> active, List<String> latched) {
+    final model = widget.inputModel;
+    final saved = (model.ctrl, model.shift, model.alt, model.command);
+    model.ctrl = active.contains('VK_CONTROL');
+    model.shift = active.contains('VK_SHIFT');
+    model.alt = active.contains('VK_MENU');
+    model.command = active.contains('Meta');
+    try {
+      model.inputKey(key);
+    } finally {
+      model.ctrl = saved.$1;
+      model.shift = saved.$2;
+      model.alt = saved.$3;
+      model.command = saved.$4;
     }
     if (latched.isNotEmpty) {
       setState(() {

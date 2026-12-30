@@ -16,6 +16,7 @@ import '../../common/widgets/autocomplete.dart';
 import '../../consts.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import '../widgets/ios_host_groups.dart';
 import 'home_page.dart';
 
 /// Connection page for connecting to a remote peer.
@@ -40,6 +41,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
   /// Controller for the id input bar.
   final _idController = IDTextEditingController();
   final RxBool _idEmpty = true.obs;
+  bool _iosSheetSubmitting = false;
 
   final FocusNode _idFocusNode = FocusNode();
   final TextEditingController _idEditingController = TextEditingController();
@@ -113,7 +115,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        '并行测速 · 自动优选最快线路',
+                        '按优先级选择可用渠道',
                         style: TextStyle(
                           color: subtitleColor,
                           fontSize: 12,
@@ -174,11 +176,12 @@ class _ConnectionPageState extends State<ConnectionPage> {
   }
 
   Future<void> _showIosConnectSheet() async {
+    _iosSheetSubmitting = false;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final sheetBg = isDark ? const Color(0xFF17171D) : Colors.white;
     final titleColor = isDark ? Colors.white : const Color(0xFF0F172A);
     final closeColor = isDark ? Colors.white70 : const Color(0xFF64748B);
-    await showModalBottomSheet<void>(
+    final id = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
       backgroundColor: sheetBg,
@@ -216,7 +219,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
                 ],
               ),
               const SizedBox(height: 8),
-              _buildRemoteIDTextField(),
+              _buildRemoteIDTextField(
+                onSubmit: () => _submitIosConnectSheet(sheetCtx),
+              ),
               const SizedBox(height: 12),
               SizedBox(
                 width: double.infinity,
@@ -229,10 +234,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                       borderRadius: BorderRadius.circular(12),
                     ),
                   ),
-                  onPressed: () {
-                    Navigator.of(sheetCtx).pop();
-                    onConnect();
-                  },
+                  onPressed: () => _submitIosConnectSheet(sheetCtx),
                   child: const Text(
                     '立即连接',
                     style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
@@ -244,13 +246,31 @@ class _ConnectionPageState extends State<ConnectionPage> {
         );
       },
     );
+    _iosSheetSubmitting = false;
+    if (!mounted || id == null || id.isEmpty) return;
+    connect(context, id);
   }
 
   /// Callback for the connect button.
   /// Connects to the selected peer.
   void onConnect() {
-    var id = _idController.id;
+    final id = _validatedConnectId();
+    if (id == null || !mounted) return;
     connect(context, id);
+  }
+
+  String? _validatedConnectId() {
+    final id = _idController.id.trim();
+    if (id.isEmpty) return null;
+    return hostChannelConnectId(id);
+  }
+
+  void _submitIosConnectSheet(BuildContext sheetContext) {
+    if (_iosSheetSubmitting) return;
+    final id = _validatedConnectId();
+    if (id == null) return;
+    _iosSheetSubmitting = true;
+    Navigator.of(sheetContext).pop(id);
   }
 
   void onFocusChanged() {
@@ -297,7 +317,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
 
   /// UI for the remote ID TextField.
   /// Search for a peer and connect to it if the id exists.
-  Widget _buildRemoteIDTextField() {
+  Widget _buildRemoteIDTextField({VoidCallback? onSubmit}) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final w = SizedBox(
       height: isIOS ? 64 : 84,
@@ -419,9 +439,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                           ),
                         ),
                         inputFormatters: [IDTextInputFormatter()],
-                        onSubmitted: (_) {
-                          onConnect();
-                        },
+                        onSubmitted: (_) => (onSubmit ?? onConnect)(),
                       );
                     },
                     onSelected: (option) {
@@ -518,7 +536,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                           borderRadius: BorderRadius.circular(10),
                           child: InkWell(
                             borderRadius: BorderRadius.circular(10),
-                            onTap: onConnect,
+                            onTap: onSubmit ?? onConnect,
                             child: const Icon(
                               Icons.arrow_forward_rounded,
                               color: Colors.white,
@@ -534,7 +552,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                       child: IconButton(
                         icon: const Icon(Icons.arrow_forward,
                             color: MyTheme.darkGray, size: 45),
-                        onPressed: onConnect,
+                        onPressed: onSubmit ?? onConnect,
                       ),
                     ),
             ],
