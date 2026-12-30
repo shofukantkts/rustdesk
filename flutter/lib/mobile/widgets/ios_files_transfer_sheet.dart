@@ -23,6 +23,7 @@ class _PendingExport {
   final String fileName;
   final String localPath;
   bool exported = false;
+  bool autoExportAttempted = false;
   bool failed = false;
   String error = '';
 }
@@ -48,6 +49,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
 
   bool _loadingDir = true;
   bool _sending = false;
+  bool _pickerBusy = false;
+  int _dirRequestGen = 0;
   String? _error;
   String _homeDir = '';
   String _downloadsDir = '';
@@ -65,6 +68,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   @override
   void initState() {
     super.initState();
+    // Ensure the file dialog event loop is running for overwrite confirmations
+    // inside normal remote-control sessions (ConnType.defaultConn).
+    unawaited(_fileModel.evtLoop.onReady());
     _loadInitialDirectory();
     _exportPollTimer = Timer.periodic(
       const Duration(milliseconds: 250),
@@ -82,6 +88,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   }
 
   Future<void> _loadInitialDirectory() async {
+    final reqGen = ++_dirRequestGen;
     setState(() {
       _loadingDir = true;
       _error = null;
@@ -90,7 +97,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       final home = await _fileModel.fileFetcher
           .fetchDirectory('', false, false)
           .timeout(const Duration(seconds: 10));
-      if (!mounted) return;
+      if (!mounted || reqGen != _dirRequestGen) return;
       if (home.path.isEmpty) {
         setState(() {
           _loadingDir = false;
@@ -104,13 +111,16 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       if (hasDownloads) {
         final dlPath = PathUtil.join(home.path, 'Downloads', _isWindows);
         _downloadsDir = dlPath;
-        await _loadDirectory(dlPath);
+        final loadedDl = await _loadDirectory(dlPath, fallbackDir: home);
+        if (!loadedDl && mounted && reqGen == _dirRequestGen) {
+          _applyDirectory(home);
+        }
       } else {
         _downloadsDir = '';
         _applyDirectory(home);
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || reqGen != _dirRequestGen) return;
       setState(() {
         _loadingDir = false;
         _error = '目录读取超时（被控端可能未开放远控内文件传输）';
@@ -118,7 +128,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     }
   }
 
-  Future<void> _loadDirectory(String path) async {
+  Future<bool> _loadDirectory(String path, {FileDirectory? fallbackDir}) async {
+    final reqGen = ++_dirRequestGen;
     setState(() {
       _loadingDir = true;
       _error = null;
@@ -127,21 +138,25 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       final dir = await _fileModel.fileFetcher
           .fetchDirectory(path, false, false)
           .timeout(const Duration(seconds: 10));
-      if (!mounted) return;
+      if (!mounted || reqGen != _dirRequestGen) return false;
       if (dir.path.isEmpty) {
+        if (fallbackDir != null) return false;
         setState(() {
           _loadingDir = false;
           _error = '目录为空或无权限访问';
         });
-        return;
+        return false;
       }
       _applyDirectory(dir);
+      return true;
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || reqGen != _dirRequestGen) return false;
+      if (fallbackDir != null) return false;
       setState(() {
         _loadingDir = false;
         _error = '读取目录失败：$e';
       });
+      return false;
     }
   }
 
@@ -170,8 +185,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   }
 
   Future<void> _pickAndSendFiles() async {
-    if (_sending) return;
+    if (_sending || _pickerBusy) return;
     HapticFeedback.lightImpact();
+    _pickerBusy = true;
     final ffiModel = widget.ffi.ffiModel;
     ffiModel.beginIosDocumentPicker();
     List<dynamic>? picked;
@@ -183,6 +199,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       if (mounted) showToast('选择文件失败');
       return;
     } finally {
+      _pickerBusy = false;
       ffiModel.endIosDocumentPicker();
     }
     if (!mounted || widget.ffi.closed) return;
@@ -269,6 +286,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
         ..size = entry.size
         ..entryType = entry.entryType;
       final jobId = _jobController.addTransferJob(remoteEntry, true);
+      _jobController.registerTransferConflictBatch([jobId]);
       final exportDir = Directory('${tmpBase.path}/rustdesk_downloads/$jobId');
       if (!exportDir.existsSync()) {
         exportDir.createSync(recursive: true);
@@ -301,13 +319,18 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   bool _exportInFlight = false;
 
   void _checkPendingExports() {
-    if (!mounted || _pendingExports.isEmpty || _exportInFlight) return;
+    if (!mounted || _pendingExports.isEmpty || _exportInFlight || _pickerBusy) {
+      return;
+    }
     for (final pending in _pendingExports.values.toList()) {
-      if (pending.exported || pending.failed) continue;
+      if (pending.exported || pending.failed || pending.autoExportAttempted) {
+        continue;
+      }
       final idx = _jobController.getJob(pending.jobId);
       if (idx == -1) continue;
       final job = _jobController.jobTable[idx];
       if (job.state == JobState.done) {
+        pending.autoExportAttempted = true;
         _exportToFiles(pending);
         break;
       } else if (job.state == JobState.error) {
@@ -322,8 +345,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   }
 
   Future<void> _exportToFiles(_PendingExport pending) async {
-    if (!mounted || widget.ffi.closed || _exportInFlight) return;
+    if (!mounted || widget.ffi.closed || _exportInFlight || _pickerBusy) return;
     _exportInFlight = true;
+    _pickerBusy = true;
     final ffiModel = widget.ffi.ffiModel;
     ffiModel.beginIosDocumentPicker();
     try {
@@ -341,6 +365,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       if (mounted) showToast('导出到「文件」失败');
     } finally {
       _exportInFlight = false;
+      _pickerBusy = false;
       ffiModel.endIosDocumentPicker();
       if (mounted) setState(() {});
     }
@@ -358,6 +383,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
 
   Widget _buildJobsStrip() {
     return Obx(() {
+      // Unconditionally read jobTable.length so GetX always registers an Rx
+      // dependency even when _trackedJobIds is empty on first open.
+      final _ = _jobController.jobTable.length;
       final jobs = <JobProgress>[];
       for (final id in _trackedJobIds.take(4)) {
         final idx = _jobController.getJob(id);
