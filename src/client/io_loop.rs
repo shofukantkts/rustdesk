@@ -212,7 +212,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
                 {
-                    self.send_close_reason(&mut peer, "").await;
+                    log::warn!(
+                        "Closing connection {}: insecure connection rejected (stream_type={}, direct={})",
+                        self.handler.get_id(),
+                        stream_type,
+                        direct
+                    );
+                    self.send_close_reason(&mut peer, "insecure_rejected").await;
                     if kcp.is_some() {
                         tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
                     }
@@ -642,7 +648,8 @@ impl<T: InvokeUiSession> Remote<T> {
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
         match data {
             Data::Close => {
-                self.send_close_reason(peer, "").await;
+                log::info!("Closing connection {}: Data::Close from UI", self.handler.get_id());
+                self.send_close_reason(peer, "ui_data_close").await;
                 return false;
             }
             Data::Login((os_username, os_password, password, remember)) => {
