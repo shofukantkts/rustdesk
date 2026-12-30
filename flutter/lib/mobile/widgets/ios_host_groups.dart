@@ -917,6 +917,14 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
     }
   }
 
+  void _handleCardDoubleTap() {
+    if (widget.isMultiSelectionMode()) {
+      widget.onSelect();
+    } else {
+      unawaited(_connect(quick: true));
+    }
+  }
+
   void _handleMenuTap() {
     if (widget.isMultiSelectionMode()) {
       widget.onSelect();
@@ -1197,6 +1205,7 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
                   clipBehavior: Clip.antiAlias,
                   child: InkWell(
                     onTap: _handleCardTap,
+                    onDoubleTap: _handleCardDoubleTap,
                     onLongPress: widget.onSelect,
                     child: Stack(
                       fit: StackFit.expand,
@@ -1873,12 +1882,15 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                     const SizedBox(width: 8),
                     OutlinedButton(
                       style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.white70,
+                        backgroundColor: const Color(0xFF25252D),
+                        disabledBackgroundColor: const Color(0xFF1F1F26),
+                        foregroundColor: Colors.white,
+                        disabledForegroundColor: Colors.white54,
                         side: const BorderSide(color: Colors.white24),
-                        minimumSize: const Size(72, 42),
+                        minimumSize: const Size(76, 42),
                       ),
                       onPressed: _probing ? null : () => unawaited(_probe()),
-                      child: const Text('测速'),
+                      child: Text(_probing ? '测速中' : '测速'),
                     ),
                   ],
                 ),
