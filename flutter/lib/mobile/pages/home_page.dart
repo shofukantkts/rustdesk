@@ -61,6 +61,10 @@ class HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final iosPageBg = isDark ? const Color(0xFF0A0B0F) : const Color(0xFFF4F6FA);
+    final iosNavBg = isDark ? const Color(0xFF0E1016) : Colors.white;
+    final iosNavBorder = isDark ? const Color(0x14FFFFFF) : const Color(0x140F172A);
     return WillPopScope(
         onWillPop: () async {
           if (_selectedIndex != 0) {
@@ -73,11 +77,11 @@ class HomePageState extends State<HomePage> {
           return false;
         },
         child: Scaffold(
-          backgroundColor: isIOS ? const Color(0xFF0A0B0F) : null,
+          backgroundColor: isIOS ? iosPageBg : null,
           appBar: isIOS && _selectedIndex == 0
               ? null
               : AppBar(
-                  backgroundColor: isIOS ? const Color(0xFF0A0B0F) : null,
+                  backgroundColor: isIOS ? iosPageBg : null,
                   elevation: isIOS ? 0 : null,
                   centerTitle: true,
                   title: appTitle(),
@@ -85,16 +89,16 @@ class HomePageState extends State<HomePage> {
                 ),
           bottomNavigationBar: Container(
             decoration: isIOS
-                ? const BoxDecoration(
-                    color: Color(0xFF0E1016),
+                ? BoxDecoration(
+                    color: iosNavBg,
                     border: Border(
-                      top: BorderSide(color: Color(0x14FFFFFF), width: 0.6),
+                      top: BorderSide(color: iosNavBorder, width: 0.6),
                     ),
                   )
                 : null,
             child: BottomNavigationBar(
               key: navigationBarKey,
-              backgroundColor: isIOS ? const Color(0xFF0E1016) : null,
+              backgroundColor: isIOS ? iosNavBg : null,
               elevation: isIOS ? 0 : 8,
               items: _pages
                   .map((page) =>
@@ -102,10 +106,12 @@ class HomePageState extends State<HomePage> {
                   .toList(),
               currentIndex: _selectedIndex,
               type: BottomNavigationBarType.fixed,
-              selectedItemColor:
-                  isIOS ? const Color(0xFF3B82F6) : MyTheme.accent,
-              unselectedItemColor:
-                  isIOS ? Colors.white38 : MyTheme.darkGray,
+              selectedItemColor: isIOS
+                  ? (isDark ? const Color(0xFF3B82F6) : const Color(0xFF2563EB))
+                  : MyTheme.accent,
+              unselectedItemColor: isIOS
+                  ? (isDark ? Colors.white38 : const Color(0xFF64748B))
+                  : MyTheme.darkGray,
               onTap: (index) => setState(() {
                 // close chat overlay when go chat page
                 if (_selectedIndex != index) {

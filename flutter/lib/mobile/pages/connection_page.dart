@@ -81,6 +81,12 @@ class _ConnectionPageState extends State<ConnectionPage> {
   Widget build(BuildContext context) {
     Provider.of<FfiModel>(context);
     if (isIOS) {
+      final isDark = Theme.of(context).brightness == Brightness.dark;
+      final titleColor = isDark ? Colors.white : const Color(0xFF0F172A);
+      final subtitleColor = isDark ? Colors.white54 : const Color(0xFF64748B);
+      final addBtnBg = isDark ? const Color(0xFF1A1D26) : Colors.white;
+      final addBtnBorder =
+          isDark ? const Color(0x1FFFFFFF) : const Color(0x1F0F172A);
       return SafeArea(
         bottom: false,
         child: Column(
@@ -91,24 +97,24 @@ class _ConnectionPageState extends State<ConnectionPage> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  const Column(
+                  Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         '我的设备',
                         style: TextStyle(
-                          color: Colors.white,
+                          color: titleColor,
                           fontSize: 26,
                           fontWeight: FontWeight.w800,
                           letterSpacing: -0.4,
                           height: 1.1,
                         ),
                       ),
-                      SizedBox(height: 3),
+                      const SizedBox(height: 3),
                       Text(
                         '并行测速 · 自动优选最快线路',
                         style: TextStyle(
-                          color: Colors.white54,
+                          color: subtitleColor,
                           fontSize: 12,
                           fontWeight: FontWeight.w400,
                         ),
@@ -119,23 +125,23 @@ class _ConnectionPageState extends State<ConnectionPage> {
                   Tooltip(
                     message: '手动连接 / 输入远程 ID',
                     child: Material(
-                      color: const Color(0xFF1A1D26),
+                      color: addBtnBg,
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(12),
-                        side: const BorderSide(
-                          color: Color(0x1FFFFFFF),
+                        side: BorderSide(
+                          color: addBtnBorder,
                           width: 0.7,
                         ),
                       ),
                       child: InkWell(
                         borderRadius: BorderRadius.circular(12),
                         onTap: _showIosConnectSheet,
-                        child: const SizedBox(
+                        child: SizedBox(
                           width: 40,
                           height: 40,
                           child: Icon(
                             Icons.add_rounded,
-                            color: Colors.white,
+                            color: titleColor,
                             size: 24,
                           ),
                         ),
@@ -167,10 +173,14 @@ class _ConnectionPageState extends State<ConnectionPage> {
   }
 
   Future<void> _showIosConnectSheet() async {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final sheetBg = isDark ? const Color(0xFF17171D) : Colors.white;
+    final titleColor = isDark ? Colors.white : const Color(0xFF0F172A);
+    final closeColor = isDark ? Colors.white70 : const Color(0xFF64748B);
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF17171D),
+      backgroundColor: sheetBg,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
       ),
@@ -188,10 +198,10 @@ class _ConnectionPageState extends State<ConnectionPage> {
             children: [
               Row(
                 children: [
-                  const Text(
+                  Text(
                     '远程连接',
                     style: TextStyle(
-                      color: Colors.white,
+                      color: titleColor,
                       fontSize: 17,
                       fontWeight: FontWeight.w700,
                     ),
@@ -200,7 +210,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     onPressed: () => Navigator.of(sheetCtx).pop(),
-                    icon: const Icon(Icons.close, color: Colors.white70, size: 20),
+                    icon: Icon(Icons.close, color: closeColor, size: 20),
                   ),
                 ],
               ),
@@ -287,16 +297,22 @@ class _ConnectionPageState extends State<ConnectionPage> {
   /// UI for the remote ID TextField.
   /// Search for a peer and connect to it if the id exists.
   Widget _buildRemoteIDTextField() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final w = SizedBox(
       height: isIOS ? 64 : 84,
       child: Padding(
         padding: EdgeInsets.symmetric(vertical: isIOS ? 6 : 8, horizontal: 2),
         child: Ink(
           decoration: BoxDecoration(
-            color: isIOS ? const Color(0xFF1A1A22) : Theme.of(context).cardColor,
+            color: isIOS
+                ? (isDark ? const Color(0xFF1A1A22) : const Color(0xFFF1F5F9))
+                : Theme.of(context).cardColor,
             borderRadius: BorderRadius.all(Radius.circular(isIOS ? 14 : 13)),
             border: isIOS
-                ? Border.all(color: Colors.white12, width: 0.7)
+                ? Border.all(
+                    color: isDark ? Colors.white12 : const Color(0x1F0F172A),
+                    width: 0.7,
+                  )
                 : null,
           ),
           child: Row(
@@ -376,7 +392,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
                           fontFamily: 'WorkSans',
                           fontWeight: isIOS ? FontWeight.w600 : FontWeight.bold,
                           fontSize: isIOS ? 19 : 30,
-                          color: isIOS ? Colors.white : MyTheme.idColor,
+                          color: isIOS
+                              ? (isDark ? Colors.white : const Color(0xFF0F172A))
+                              : MyTheme.idColor,
                         ),
                         decoration: InputDecoration(
                           labelText: translate('Remote ID'),
@@ -392,7 +410,11 @@ class _ConnectionPageState extends State<ConnectionPage> {
                             fontWeight: FontWeight.w500,
                             fontSize: isIOS ? 13 : 16,
                             letterSpacing: 0.2,
-                            color: isIOS ? Colors.white54 : MyTheme.darkGray,
+                            color: isIOS
+                                ? (isDark
+                                    ? Colors.white54
+                                    : const Color(0xFF64748B))
+                                : MyTheme.darkGray,
                           ),
                         ),
                         inputFormatters: [IDTextInputFormatter()],
