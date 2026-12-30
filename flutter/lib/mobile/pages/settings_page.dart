@@ -155,6 +155,80 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         mainGetLocalBoolOptionSync(kOptionEnableShowTerminalExtraKeys);
   }
 
+  Future<void> _showIosIdServerDialog() async {
+    final hostCtrl = TextEditingController(
+      text: bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim(),
+    );
+    final keyCtrl = TextEditingController(
+      text: bind.mainGetOptionSync(key: 'key').trim(),
+    );
+    await showDialog<void>(
+      context: context,
+      builder: (dialogCtx) {
+        return AlertDialog(
+          title: const Text('ID 服务器（P2P 打洞）'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: hostCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'ID 服务器（hbbs）',
+                  hintText: '82.109.96.193',
+                ),
+                autocorrect: false,
+                enableSuggestions: false,
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: keyCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Key（公钥）',
+                  hintText: '留空仅使用无鉴权服务器',
+                ),
+                autocorrect: false,
+                enableSuggestions: false,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                hostCtrl.text = '82.109.96.193';
+                keyCtrl.text = 'BGun0V9ZwxzGqqLVnWfUd0t7MTX8WUrYPAsz4cQ0PFA=';
+              },
+              child: const Text('恢复默认'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(),
+              child: Text(translate('Cancel')),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                await bind.mainSetOption(
+                  key: 'custom-rendezvous-server',
+                  value: hostCtrl.text.trim(),
+                );
+                await bind.mainSetOption(
+                  key: 'key',
+                  value: keyCtrl.text.trim(),
+                );
+                await bind.mainSetOption(key: 'relay-server', value: '');
+                if (dialogCtx.mounted) {
+                  Navigator.of(dialogCtx).pop();
+                }
+                showToast('已保存 ID 服务器设置');
+              },
+              child: Text(translate('OK')),
+            ),
+          ],
+        );
+      },
+    );
+    hostCtrl.dispose();
+    keyCtrl.dispose();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -748,6 +822,13 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             ],
           ),
         SettingsSection(title: Text(translate("Settings")), tiles: [
+          if (isIOS)
+            SettingsTile(
+                title: const Text('ID 服务器（P2P 打洞）'),
+                leading: const Icon(Icons.dns_rounded),
+                onPressed: (context) {
+                  _showIosIdServerDialog();
+                }),
           if (!isIOS && !disabledSettings && !_hideNetwork && !_hideServer)
             SettingsTile(
                 title: Text(translate('ID/Relay Server')),

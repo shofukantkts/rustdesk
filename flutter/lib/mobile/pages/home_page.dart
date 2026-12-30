@@ -43,6 +43,27 @@ class HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     initPages();
+    if (isIOS) {
+      _ensureDefaultIosHbbs();
+    }
+  }
+
+  static const _defaultIosHbbsHost = '82.109.96.193';
+  static const _defaultIosHbbsKey =
+      'BGun0V9ZwxzGqqLVnWfUd0t7MTX8WUrYPAsz4cQ0PFA=';
+
+  void _ensureDefaultIosHbbs() {
+    try {
+      final currentServer =
+          bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim();
+      final currentKey = bind.mainGetOptionSync(key: 'key').trim();
+      if (currentServer.isEmpty && currentKey.isEmpty) {
+        bind.mainSetOption(
+            key: 'custom-rendezvous-server', value: _defaultIosHbbsHost);
+        bind.mainSetOption(key: 'key', value: _defaultIosHbbsKey);
+        bind.mainSetOption(key: 'relay-server', value: '');
+      }
+    } catch (_) {}
   }
 
   void initPages() {
