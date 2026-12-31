@@ -1451,7 +1451,7 @@ async fn start_ipv6(
         );
         return Default::default();
     };
-    crate::test_ipv6().await;
+    crate::ensure_public_ipv6(Duration::from_millis(750)).await;
     if let Some((socket, local_addr_v6)) = crate::get_ipv6_socket().await {
         let server = server.clone();
         tokio::spawn(async move {

@@ -1141,6 +1141,7 @@ private final class IosDocumentPickerBridge: NSObject,
   private var networkChannel: FlutterMethodChannel?
   private var isCellular: Bool = false
   private var networkType: String = ""
+  private var supportsIPv6: Bool = false
   private var iosPipControllerStorage: AnyObject?
   private var iosFilesBridgeStorage: AnyObject?
 
@@ -1202,6 +1203,8 @@ private final class IosDocumentPickerBridge: NSObject,
           result(self?.isCellular ?? false)
         } else if call.method == "networkType" {
           result(self?.networkType ?? "")
+        } else if call.method == "supportsIPv6" {
+          result(self?.supportsIPv6 ?? false)
         } else {
           result(FlutterMethodNotImplemented)
         }
@@ -1215,6 +1218,7 @@ private final class IosDocumentPickerBridge: NSObject,
         path.usesInterfaceType(.cellular) &&
         !path.usesInterfaceType(.wifi) &&
         !path.usesInterfaceType(.wiredEthernet)
+      let supportsIPv6 = path.status == .satisfied && path.supportsIPv6
       let currentType: String
       if path.status != .satisfied {
         currentType = "Offline"
@@ -1227,12 +1231,18 @@ private final class IosDocumentPickerBridge: NSObject,
       } else {
         currentType = ""
       }
-      if self.isCellular != cellular || self.networkType != currentType {
+      if self.isCellular != cellular || self.networkType != currentType ||
+        self.supportsIPv6 != supportsIPv6 {
         self.isCellular = cellular
         self.networkType = currentType
+        self.supportsIPv6 = supportsIPv6
         self.networkChannel?.invokeMethod(
           "onNetworkChanged",
-          arguments: ["isCellular": cellular, "networkType": currentType]
+          arguments: [
+            "isCellular": cellular,
+            "networkType": currentType,
+            "supportsIPv6": supportsIPv6,
+          ]
         )
       }
     }

@@ -479,14 +479,6 @@ impl Client {
             }
         };
 
-        // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
-        // be used, so probing v6 reachability is wasted work on every such connection.
-        let ipv6_test_job = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
-            crate::test_ipv6().await
-        } else {
-            None
-        };
-
         let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
         let udp =
         // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
@@ -510,11 +502,7 @@ impl Client {
         // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
         // the controlled side likewise skips v6 when relaying.
         let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
-            if let Some(job) = ipv6_test_job {
-                if !crate::has_public_ipv6() {
-                    let _ = tokio::time::timeout(Duration::from_millis(1500), job).await;
-                }
-            }
+            crate::ensure_public_ipv6(Duration::from_millis(1500)).await;
             crate::get_ipv6_socket().await
         } else {
             None

@@ -94,7 +94,200 @@ lazy_static::lazy_static! {
     pub static ref SOFTWARE_UPDATE_URL: Arc<Mutex<String>> = Default::default();
     pub static ref DEVICE_ID: Arc<Mutex<String>> = Default::default();
     pub static ref DEVICE_NAME: Arc<Mutex<String>> = Default::default();
-    static ref PUBLIC_IPV6_ADDR: Arc<Mutex<(Option<SocketAddr>, Option<Instant>)>> = Default::default();
+    static ref PUBLIC_IPV6_ADDR: Arc<PublicIpv6Cache> = Arc::new(PublicIpv6Cache::new());
+}
+
+const PUBLIC_IPV6_CACHE_TTL: Duration = Duration::from_secs(60);
+const PUBLIC_IPV6_FAILURE_TTL: Duration = Duration::from_secs(5);
+const PUBLIC_IPV6_STUN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct PublicIpv6CacheState {
+    generation: u64,
+    in_flight: Option<u64>,
+    addr: Option<SocketAddr>,
+    checked_at: Option<Instant>,
+    succeeded: bool,
+}
+
+enum PublicIpv6Lookup {
+    Immediate(Option<SocketAddr>),
+    Wait {
+        generation: u64,
+        rx: tokio::sync::watch::Receiver<u64>,
+    },
+}
+
+struct PublicIpv6Cache {
+    state: Mutex<PublicIpv6CacheState>,
+    generation_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl PublicIpv6Cache {
+    fn new() -> Self {
+        let (generation_tx, _) = tokio::sync::watch::channel(0);
+        Self {
+            state: Default::default(),
+            generation_tx,
+        }
+    }
+
+    fn fresh_addr_from_state(state: &PublicIpv6CacheState, now: Instant) -> Option<SocketAddr> {
+        if !state.succeeded || now.duration_since(state.checked_at?) >= PUBLIC_IPV6_CACHE_TTL {
+            return None;
+        }
+        state.addr
+    }
+
+    fn fresh_addr(&self, now: Instant) -> Option<SocketAddr> {
+        let state = self.state.lock().unwrap();
+        Self::fresh_addr_from_state(&state, now)
+    }
+
+    fn probe_is_in_flight(&self, generation: u64) -> bool {
+        self.state.lock().unwrap().in_flight == Some(generation)
+    }
+
+    fn current_probe(&self) -> Option<(u64, tokio::sync::watch::Receiver<u64>)> {
+        let state = self.state.lock().unwrap();
+        state
+            .in_flight
+            .map(|generation| (generation, self.generation_tx.subscribe()))
+    }
+
+    fn acquire_probe(self: &Arc<Self>) -> PublicIpv6Lookup {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        if let Some(addr) = Self::fresh_addr_from_state(&state, now) {
+            return PublicIpv6Lookup::Immediate(Some(addr));
+        }
+        if let Some(generation) = state.in_flight {
+            return PublicIpv6Lookup::Wait {
+                generation,
+                rx: self.generation_tx.subscribe(),
+            };
+        }
+        if !state.succeeded
+            && state
+                .checked_at
+                .map(|at| now.duration_since(at) < PUBLIC_IPV6_FAILURE_TTL)
+                .unwrap_or(false)
+        {
+            return PublicIpv6Lookup::Immediate(None);
+        }
+
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
+        state.in_flight = Some(generation);
+        state.addr = None;
+        state.checked_at = None;
+        state.succeeded = false;
+        let rx = self.generation_tx.subscribe();
+        drop(state);
+
+        let cache = self.clone();
+        tokio::spawn(async move {
+            cache.run_probe(generation).await;
+        });
+        PublicIpv6Lookup::Wait { generation, rx }
+    }
+
+    fn publish_addr(&self, generation: u64, addr: SocketAddr) {
+        let mut state = self.state.lock().unwrap();
+        if state.in_flight != Some(generation) {
+            return;
+        }
+        state.addr = Some(addr);
+        state.checked_at = Some(Instant::now());
+        state.succeeded = true;
+        self.generation_tx.send_replace(generation);
+    }
+
+    fn finish_probe(&self, generation: u64, addr: Option<SocketAddr>) {
+        let mut state = self.state.lock().unwrap();
+        if state.in_flight != Some(generation) {
+            return;
+        }
+        state.in_flight = None;
+        if let Some(addr) = addr {
+            state.addr = Some(addr);
+            state.checked_at = Some(Instant::now());
+            state.succeeded = true;
+        } else if state.succeeded && state.addr.is_some() {
+            state.checked_at = Some(Instant::now());
+        } else {
+            state.addr = None;
+            state.checked_at = Some(Instant::now());
+            state.succeeded = false;
+        }
+        self.generation_tx.send_replace(generation);
+    }
+
+    fn invalidate_addr(&self, expected: SocketAddr) {
+        let mut state = self.state.lock().unwrap();
+        if state.addr != Some(expected) {
+            return;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.in_flight = None;
+        state.addr = None;
+        state.checked_at = None;
+        state.succeeded = false;
+        self.generation_tx.send_replace(state.generation);
+    }
+
+    async fn run_probe(self: Arc<Self>, generation: u64) {
+        match test_bind_ipv6().await {
+            Ok(mut addr) => {
+                if is_public_ipv6(addr) {
+                    addr.set_port(0);
+                    self.publish_addr(generation, addr);
+                    log::debug!("Found public IPv6 address locally: {}", addr);
+                }
+            }
+            Err(e) => {
+                log::warn!("Failed to bind IPv6 socket: {}", e);
+            }
+        }
+
+        let stun_addr = match tokio::time::timeout(PUBLIC_IPV6_STUN_TIMEOUT, async {
+            use hbb_common::futures::future::{select_ok, FutureExt};
+            let tests = hbb_common::webrtc::WebRTCStream::default_stun_servers()
+                .into_iter()
+                .map(|stun| stun_ipv6_test(stun).boxed())
+                .collect::<Vec<_>>();
+            select_ok(tests).await
+        })
+        .await
+        {
+            Ok(Ok((result, _))) => {
+                let mut addr = result.0;
+                if is_public_ipv6(addr) {
+                    addr.set_port(0);
+                    log::debug!(
+                        "Found public IPv6 address via STUN server {}: {}",
+                        result.1,
+                        addr
+                    );
+                    Some(addr)
+                } else {
+                    None
+                }
+            }
+            Ok(Err(e)) => {
+                log::error!("Failed to get public IPv6 address: {}", e);
+                None
+            }
+            Err(_) => {
+                log::error!(
+                    "Timed out after {}s getting public IPv6 address",
+                    PUBLIC_IPV6_STUN_TIMEOUT.as_secs()
+                );
+                None
+            }
+        };
+        self.finish_probe(generation, stun_addr);
+    }
 }
 
 lazy_static::lazy_static! {
@@ -2560,116 +2753,86 @@ async fn stun_ipv6_test(stun_server: String) -> ResultType<(SocketAddr, String)>
 }
 
 async fn test_bind_ipv6() -> ResultType<SocketAddr> {
-    use hbb_common::futures::future::FutureExt;
+    use std::net::{Ipv6Addr, SocketAddrV6};
     let local_addr = SocketAddr::from(([0u16; 8], 0)); // [::]:0
     let socket = UdpSocket::bind(local_addr).await?;
-    // Nothing is sent - `connect` only makes the kernel pick a route and a source address - so any
-    // resolvable target answers equally and the whole cost is DNS. Race the lookups rather than
-    // walk them: this is awaited inline on the connection path, not every STUN host publishes a
-    // AAAA, and one resolver that hangs must not decide whether this host has v6.
-    let lookups = hbb_common::webrtc::WebRTCStream::default_stun_servers()
-        .into_iter()
-        .map(|stun| {
-            (async move {
-                let addr = tokio::net::lookup_host(&stun)
-                    .await?
-                    .find(|x| x.is_ipv6())
-                    .ok_or_else(|| {
-                        anyhow!("Failed to resolve STUN ipv6 server address: {}", stun)
-                    })?;
-                Ok::<SocketAddr, hbb_common::anyhow::Error>(addr)
-            })
-            .boxed()
-        })
-        .collect::<Vec<_>>();
-    let (addr, _) = hbb_common::futures::future::select_ok(lookups).await?;
+    // UDP connect sends nothing; it asks the kernel to choose a route and source address.
+    let addr = SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+        53,
+        0,
+        0,
+    ));
     socket.connect(addr).await?;
     Ok(socket.local_addr()?)
 }
 
+fn is_public_ipv6(addr: SocketAddr) -> bool {
+    let std::net::IpAddr::V6(ip) = addr.ip() else {
+        return false;
+    };
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && (ip.segments()[0] & 0xe000) == 0x2000
+}
+
+async fn wait_for_ipv6_generation(rx: &mut tokio::sync::watch::Receiver<u64>, generation: u64) {
+    loop {
+        if *rx.borrow() >= generation {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn wait_for_ipv6_probe(rx: &mut tokio::sync::watch::Receiver<u64>, generation: u64) {
+    loop {
+        if !PUBLIC_IPV6_ADDR.probe_is_in_flight(generation) {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
-    if PUBLIC_IPV6_ADDR
-        .lock()
-        .unwrap()
-        .1
-        .map(|x| x.elapsed().as_secs() < 60)
-        .unwrap_or(false)
-    {
-        return None;
+    if let Some((generation, mut rx)) = PUBLIC_IPV6_ADDR.current_probe() {
+        return Some(tokio::spawn(async move {
+            wait_for_ipv6_probe(&mut rx, generation).await;
+        }));
     }
-    PUBLIC_IPV6_ADDR.lock().unwrap().1 = Some(Instant::now());
+    match PUBLIC_IPV6_ADDR.acquire_probe() {
+        PublicIpv6Lookup::Immediate(_) => None,
+        PublicIpv6Lookup::Wait { generation, mut rx } => Some(tokio::spawn(async move {
+            wait_for_ipv6_probe(&mut rx, generation).await;
+        })),
+    }
+}
 
-    match test_bind_ipv6().await {
-        Ok(mut addr) => {
-            if let std::net::IpAddr::V6(ip) = addr.ip() {
-                if !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && (ip.segments()[0] & 0xe000) == 0x2000
+pub async fn ensure_public_ipv6(max_wait: Duration) -> Option<SocketAddr> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match PUBLIC_IPV6_ADDR.acquire_probe() {
+            PublicIpv6Lookup::Immediate(addr) => return addr,
+            PublicIpv6Lookup::Wait { generation, mut rx } => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero()
+                    || tokio::time::timeout(
+                        remaining,
+                        wait_for_ipv6_generation(&mut rx, generation),
+                    )
+                    .await
+                    .is_err()
                 {
-                    addr.set_port(0);
-                    PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
-                    log::debug!("Found public IPv6 address locally: {}", addr);
+                    return None;
                 }
             }
-        }
-        Err(e) => {
-            log::warn!("Failed to bind IPv6 socket: {}", e);
         }
     }
-    // Interestingly, on my macOS, sometimes my ipv6 works, sometimes not (test with ping6 or https://test-ipv6.com/).
-    // I checked ifconfig, could not see any difference. Both secure ipv6 and temporary ipv6 are there.
-    // So we can not rely on the local ipv6 address queries with if_addrs.
-    // above test_bind_ipv6 is safer, because it can fail in this case.
-    /*
-    std::thread::spawn(|| {
-        if let Ok(ifaces) = if_addrs::get_if_addrs() {
-            for iface in ifaces {
-                if let if_addrs::IfAddr::V6(v6) = iface.addr {
-                    let ip = v6.ip;
-                    if !ip.is_loopback()
-                        && !ip.is_unspecified()
-                        && !ip.is_multicast()
-                        && !ip.is_unique_local()
-                        && !ip.is_unicast_link_local()
-                        && (ip.segments()[0] & 0xe000) == 0x2000
-                    {
-                        // only use the first one, on mac, the first one is the stable
-                        // one, the last one is the temporary one. The middle ones are deperecated.
-                        *PUBLIC_IPV6_ADDR.lock().unwrap() =
-                            Some((SocketAddr::from((ip, 0)), Instant::now()));
-                        log::debug!("Found public IPv6 address locally: {}", ip);
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    */
-
-    Some(tokio::spawn(async {
-        use hbb_common::futures::future::{select_ok, FutureExt};
-        let tests = hbb_common::webrtc::WebRTCStream::default_stun_servers()
-            .into_iter()
-            .map(|stun| stun_ipv6_test(stun).boxed())
-            .collect::<Vec<_>>();
-
-        match select_ok(tests).await {
-            Ok(res) => {
-                let mut addr = res.0 .0;
-                addr.set_port(0); // Set port to 0 to avoid conflicts
-                PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
-                log::debug!(
-                    "Found public IPv6 address via STUN server {}: {}",
-                    res.0 .1,
-                    addr
-                );
-            }
-            Err(e) => {
-                log::error!("Failed to get public IPv6 address: {}", e);
-            }
-        };
-    }))
 }
 
 // A punch packet carries a magic and a transaction id so a reply can be *proven* to answer this
@@ -2800,17 +2963,18 @@ fn test_ipv6_sync() {
 }
 
 pub fn has_public_ipv6() -> bool {
-    PUBLIC_IPV6_ADDR.lock().unwrap().0.is_some()
+    PUBLIC_IPV6_ADDR.fresh_addr(Instant::now()).is_some()
 }
 
 pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
-    let Some(addr) = PUBLIC_IPV6_ADDR.lock().unwrap().0 else {
+    let Some(addr) = PUBLIC_IPV6_ADDR.fresh_addr(Instant::now()) else {
         return None;
     };
 
     match UdpSocket::bind(addr).await {
         Err(err) => {
             log::warn!("Failed to create UDP socket for IPv6: {err}");
+            PUBLIC_IPV6_ADDR.invalidate_addr(addr);
         }
         Ok(socket) => {
             if let Ok(local_addr_v6) = socket.local_addr() {

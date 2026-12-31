@@ -1,14 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 import 'dart:io'
     if (dart.library.html) 'ios_host_groups.dart'
     if (dart.library.js_interop) 'ios_host_groups.dart' as io;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../common.dart';
+import '../../consts.dart';
 import '../../models/ab_model.dart';
 import '../../models/platform_model.dart';
 import 'ios_linux_wallpaper_sync.dart';
@@ -17,7 +18,8 @@ import 'ios_wallpaper_cache.dart';
 const String _iosHostGroupsOptionKey = 'ios-host-groups-v1';
 const int _defaultDirectPort = 21118;
 const Duration _defaultProbeTimeout = Duration(milliseconds: 900);
-const Duration _quickProbeTimeout = Duration(milliseconds: 700);
+const MethodChannel _iosNetworkChannel =
+    MethodChannel('rustdesk/ios_network');
 
 // Conditional self-import selects this stub on web, where dart:io is absent.
 class Socket {
@@ -39,13 +41,13 @@ class Socket {
 }
 
 class HostChannel {
-  const HostChannel({
+  HostChannel({
     required this.peerId,
     required this.label,
-    required this.isDirectAddress,
+    required bool isDirectAddress,
     this.lastRealDelayMs,
     this.lastRealDelayAtMs,
-  });
+  }) : isDirectAddress = _parseDirectHostAddress(peerId) != null;
 
   final String peerId;
   final String label;
@@ -66,7 +68,7 @@ class HostChannel {
   factory HostChannel.fromJson(Map<String, dynamic> json) {
     final peerId = (json['peerId'] ?? '').toString().trim();
     final rawLabel = (json['label'] ?? '').toString().trim();
-    final direct = json['isDirectAddress'];
+    final isDirectAddress = _parseDirectHostAddress(peerId) != null;
     final rawRealDelay = json['lastRealDelayMs'];
     final realDelay = rawRealDelay is int
         ? rawRealDelay
@@ -78,8 +80,7 @@ class HostChannel {
     return HostChannel(
       peerId: peerId,
       label: rawLabel.isEmpty ? inferHostChannelLabel(peerId) : rawLabel,
-      isDirectAddress:
-          direct is bool ? direct : _parseDirectHostAddress(peerId) != null,
+      isDirectAddress: isDirectAddress,
       lastRealDelayMs:
           realDelay != null && realDelay > 0 ? realDelay : null,
       lastRealDelayAtMs:
@@ -277,6 +278,39 @@ _HostAddress? _parseDirectHostAddress(String peerId) {
     return _HostAddress(raw, _defaultDirectPort);
   }
   return null;
+}
+
+bool hostChannelUsesTcpProbe(HostChannel channel) =>
+    channel.isDirectAddress && _parseDirectHostAddress(channel.peerId) != null;
+
+int hostChannelPriorityRank(
+  HostChannel channel, {
+  bool ipv6IdPreferred = false,
+}) {
+  if (!hostChannelUsesTcpProbe(channel)) {
+    return ipv6IdPreferred ? 1 : 4;
+  }
+  switch (channel.label.toUpperCase()) {
+    case 'LAN':
+      return 0;
+    case 'TAILNET':
+      return 2;
+    case 'FRP':
+    case '直连地址':
+      return 3;
+    default:
+      return 3;
+  }
+}
+
+Future<bool> _preferIpv6Id() async {
+  if (!isIOS) return false;
+  try {
+    if (!mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch)) return false;
+    return await _iosNetworkChannel.invokeMethod<bool>('supportsIPv6') == true;
+  } catch (_) {
+    return false;
+  }
 }
 
 String hostChannelConnectId(String peerId) {
@@ -697,100 +731,112 @@ class IosHostGroups extends ChangeNotifier {
     return quick ? _resolveQuick(group) : _resolveDefault(group);
   }
 
-  int _channelPriorityRank(HostChannel channel) {
-    switch (channel.label.toUpperCase()) {
-      case 'LAN':
-        return 0;
-      case 'TAILNET':
-        return 1;
-      case 'FRP':
-      case '直连地址':
-        return 2;
-      case 'ID':
-        return 3;
-      default:
-        return channel.isDirectAddress ? 2 : 3;
+  Future<List<HostChannelProbe>> _probeDirectChannels(
+    List<HostChannel> channels,
+  ) {
+    if (channels.isEmpty) {
+      return Future.value(const <HostChannelProbe>[]);
     }
+    final completer = Completer<List<HostChannelProbe>>();
+    final probes = <HostChannelProbe>[];
+    var remaining = channels.length;
+    for (final channel in channels) {
+      unawaited(() async {
+        HostChannelProbe probe;
+        try {
+          probe = await _probeChannel(channel, _defaultProbeTimeout);
+        } catch (_) {
+          probe = HostChannelProbe(
+            channel: channel,
+            state: HostProbeState.unreachable,
+          );
+        }
+        if (completer.isCompleted) return;
+        probes.add(probe);
+        remaining--;
+        if (probe.state == HostProbeState.reachable &&
+            hostChannelPriorityRank(channel) == 0) {
+          completer.complete([probe]);
+        } else if (remaining == 0) {
+          completer.complete(probes);
+        }
+      }());
+    }
+    return completer.future;
   }
 
-  Future<HostChannelChoice> _resolveDefault(HostGroup group) async {
+  Future<HostChannelChoice> _resolveDefault(HostGroup group) =>
+      _resolveChannels(group, preferLastSuccessful: false);
+
+  Future<HostChannelChoice> _resolveQuick(HostGroup group) =>
+      _resolveChannels(group, preferLastSuccessful: true);
+
+  Future<HostChannelChoice> _resolveChannels(
+    HostGroup group, {
+    required bool preferLastSuccessful,
+  }) async {
     final direct = group.channels
-        .where((channel) => channel.isDirectAddress)
+        .where(hostChannelUsesTcpProbe)
         .toList(growable: false);
-    final probes = await Future.wait(
-      direct.map(
-        (channel) => _probeChannel(channel, _defaultProbeTimeout),
-      ),
-    );
-    final reachable = probes
-        .where((probe) => probe.state == HostProbeState.reachable)
-        .toList(growable: false)
-      ..sort((left, right) {
-        final rankCompare = _channelPriorityRank(left.channel)
-            .compareTo(_channelPriorityRank(right.channel));
-        if (rankCompare != 0) return rankCompare;
-        return (left.rttMs ?? 0).compareTo(right.rttMs ?? 0);
-      });
-    if (reachable.isNotEmpty) {
-      final probe = reachable.first;
+    final hasIdCandidate =
+        group.channels.any((channel) => !hostChannelUsesTcpProbe(channel));
+    final ipv6Future =
+        hasIdCandidate ? _preferIpv6Id() : Future<bool>.value(false);
+    final probes = await _probeDirectChannels(direct);
+    final lan = probes
+        .where(
+          (probe) =>
+              probe.state == HostProbeState.reachable &&
+              hostChannelPriorityRank(probe.channel) == 0,
+        )
+        .toList(growable: false);
+    if (lan.isNotEmpty) {
+      final probe = lan.first;
       return HostChannelChoice(
         channel: probe.channel,
         rttMs: probe.rttMs,
         fallback: false,
       );
     }
-    return _fallbackChoice(group);
-  }
-
-  Future<HostChannelChoice> _resolveQuick(HostGroup group) async {
-    HostChannel? last;
-    for (final channel in group.channels) {
-      if (channel.peerId == group.lastSuccessfulPeerId) {
-        last = channel;
-        break;
-      }
-    }
-
-    if (last != null && last.isDirectAddress) {
-      final probe = await _probeChannel(last, _quickProbeTimeout);
-      if (probe.state == HostProbeState.reachable) {
-        return HostChannelChoice(
-          channel: last,
-          rttMs: probe.rttMs,
-          fallback: false,
-        );
-      }
-    }
-
-    final remainingDirect = group.channels
-        .where(
-          (channel) =>
-              channel.isDirectAddress && channel.peerId != last?.peerId,
-        )
-        .toList(growable: false);
-    final probes = await Future.wait(
-      remainingDirect.map(
-        (channel) => _probeChannel(channel, _defaultProbeTimeout),
+    final ipv6IdPreferred = await ipv6Future;
+    final candidates = <HostChannelProbe>[
+      ...probes.where(
+        (probe) => probe.state == HostProbeState.reachable,
       ),
-    );
-    final reachable = probes
-        .where((probe) => probe.state == HostProbeState.reachable)
-        .toList(growable: false)
+      ...group.channels
+          .where((channel) => !hostChannelUsesTcpProbe(channel))
+          .map(
+            (channel) => HostChannelProbe(
+              channel: channel,
+              state: HostProbeState.fallback,
+            ),
+          ),
+    ]
       ..sort((left, right) {
-        final rankCompare = _channelPriorityRank(left.channel)
-            .compareTo(_channelPriorityRank(right.channel));
+        final rankCompare = hostChannelPriorityRank(
+          left.channel,
+          ipv6IdPreferred: ipv6IdPreferred,
+        ).compareTo(
+          hostChannelPriorityRank(
+            right.channel,
+            ipv6IdPreferred: ipv6IdPreferred,
+          ),
+        );
         if (rankCompare != 0) return rankCompare;
-        final leftLast = left.channel.peerId == group.lastSuccessfulPeerId;
-        final rightLast = right.channel.peerId == group.lastSuccessfulPeerId;
-        if (leftLast != rightLast) return leftLast ? -1 : 1;
+        if (preferLastSuccessful) {
+          final leftLast = left.channel.peerId == group.lastSuccessfulPeerId;
+          final rightLast =
+              right.channel.peerId == group.lastSuccessfulPeerId;
+          if (leftLast != rightLast) return leftLast ? -1 : 1;
+        }
         return (left.rttMs ?? 0).compareTo(right.rttMs ?? 0);
       });
-    if (reachable.isNotEmpty) {
-      final probe = reachable.first;
+    if (candidates.isNotEmpty) {
+      final probe = candidates.first;
       return HostChannelChoice(
         channel: probe.channel,
         rttMs: probe.rttMs,
-        fallback: false,
+        fallback: probe.state != HostProbeState.reachable,
       );
     }
     return _fallbackChoice(group);
@@ -799,7 +845,7 @@ class IosHostGroups extends ChangeNotifier {
   HostChannelChoice _fallbackChoice(HostGroup group) {
     HostChannel? selected;
     for (final channel in group.channels) {
-      if (!channel.isDirectAddress) {
+      if (!hostChannelUsesTcpProbe(channel)) {
         selected = channel;
         break;
       }
