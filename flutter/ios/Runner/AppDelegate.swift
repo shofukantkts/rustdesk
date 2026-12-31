@@ -1099,6 +1099,41 @@ private final class IosDocumentPickerBridge: NSObject,
     return directory
   }
 
+  private func cleanupExpiredUploadStaging() {
+    let fileManager = FileManager.default
+    guard let support = try? fileManager.url(
+      for: .applicationSupportDirectory,
+      in: .userDomainMask,
+      appropriateFor: nil,
+      create: false
+    ) else {
+      return
+    }
+    let uploads = support
+      .appendingPathComponent("RustDeskTransferStaging", isDirectory: true)
+      .appendingPathComponent("uploads", isDirectory: true)
+    guard let entries = try? fileManager.contentsOfDirectory(
+      at: uploads,
+      includingPropertiesForKeys: [.contentModificationDateKey],
+      options: [.skipsHiddenFiles]
+    ) else {
+      return
+    }
+    let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
+    for entry in entries {
+      guard
+        let values = try? entry.resourceValues(
+          forKeys: [.contentModificationDateKey]
+        ),
+        let modified = values.contentModificationDate,
+        modified < cutoff
+      else {
+        continue
+      }
+      try? fileManager.removeItem(at: entry)
+    }
+  }
+
   func documentPickerWasCancelled(
     _ controller: UIDocumentPickerViewController
   ) {
@@ -1168,12 +1203,18 @@ private final class IosDocumentPickerBridge: NSObject,
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    cleanupExpiredUploadStaging()
     GeneratedPluginRegistrant.register(with: self)
     dummyMethodToEnforceBundling()
     setupNetworkMonitor()
     setupIosPip()
     setupIosFilesBridge()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func applicationWillTerminate(_ application: UIApplication) {
+    cleanupExpiredUploadStaging()
+    super.applicationWillTerminate(application)
   }
 
   private func setupIosFilesBridge() {

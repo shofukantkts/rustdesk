@@ -14,7 +14,12 @@ import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
 import '../widgets/ios_transfer_queue.dart';
 
-typedef _IosTransferSource = ({String path, String name, int size});
+typedef _IosTransferSource = ({
+  String path,
+  String name,
+  int size,
+  bool isDirectory,
+});
 
 class FileManagerPage extends StatefulWidget {
   FileManagerPage(
@@ -360,12 +365,16 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
   List<_IosTransferSource> _iosSources(Iterable<Entry> entries) {
     return entries
-        .where((entry) => entry.isFile)
+        .where(
+          (entry) =>
+              (entry.isFile || entry.isDirectory) && entry.path.isNotEmpty,
+        )
         .map(
           (entry) => (
             path: entry.path,
             name: entry.name,
             size: entry.size,
+            isDirectory: entry.isDirectory,
           ),
         )
         .toList(growable: false);
@@ -374,9 +383,16 @@ class _FileManagerPageState extends State<FileManagerPage> {
   Future<bool> _confirmIosDestination({
     required bool sending,
     required int fileCount,
+    required int directoryCount,
     required String sourceDirectory,
     required String destinationDirectory,
   }) async {
+    final itemSummary = switch ((fileCount, directoryCount)) {
+      (final files, 0) => '共 $files 个文件',
+      (0, final directories) => '共 $directories 个目录',
+      (final files, final directories) =>
+        '共 $files 个文件、$directories 个目录',
+    };
     return await showDialog<bool>(
           context: context,
           builder: (dialogContext) => AlertDialog(
@@ -385,7 +401,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('共 $fileCount 个文件'),
+                Text(itemSummary),
                 const SizedBox(height: 12),
                 const Text('来源目录',
                     style: TextStyle(fontWeight: FontWeight.w600)),
@@ -397,8 +413,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
                 const SizedBox(height: 12),
                 Text(
                   sending
-                      ? '文件将发送到电脑当前打开目录，两端目录都会保留。'
-                      : '文件完成后会提交到 App 的独立下载目录。',
+                      ? '所选项目将发送到电脑当前打开目录，两端目录都会保留。'
+                      : '文件与目录将保存到 App 的独立下载目录。',
                   style: Theme.of(dialogContext)
                       .textTheme
                       .bodySmall
@@ -438,7 +454,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
     }
     final confirmed = await _confirmIosDestination(
       sending: true,
-      fileCount: selected.length,
+      fileCount: selected.where((item) => !item.isDirectory).length,
+      directoryCount: selected.where((item) => item.isDirectory).length,
       sourceDirectory: model.localController.directory.value.path,
       destinationDirectory: destination,
     );
@@ -474,7 +491,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
     if (!mounted) return;
     final confirmed = await _confirmIosDestination(
       sending: false,
-      fileCount: selected.length,
+      fileCount: selected.where((item) => !item.isDirectory).length,
+      directoryCount: selected.where((item) => item.isDirectory).length,
       sourceDirectory: model.remoteController.directory.value.path,
       destinationDirectory: downloads.path,
     );
@@ -494,9 +512,12 @@ class _FileManagerPageState extends State<FileManagerPage> {
     required int batchId,
     int? replaceJobId,
   }) async {
-    final validSources = sources
-        .where((source) => source.path.isNotEmpty && File(source.path).existsSync())
-        .toList(growable: false);
+    final validSources = sources.where((source) {
+      if (source.path.isEmpty) return false;
+      return source.isDirectory
+          ? Directory(source.path).existsSync()
+          : File(source.path).existsSync();
+    }).toList(growable: false);
     if (validSources.isEmpty) {
       if (mounted) showToast('待发送文件不存在');
       return;
@@ -514,7 +535,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
         ..name = source.name
         ..path = source.path
         ..size = source.size
-        ..entryType = 4;
+        ..entryType = source.isDirectory ? 0 : 4;
       final target = PathUtil.join(destination, source.name, isWindows);
       final jobId = model.jobController.addTransferJob(entry, false);
       if (replaceJobId != null && index == 0) {
@@ -527,6 +548,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
         source: source.path,
         target: target,
         batchId: batchId,
+        destination: destination,
+        isDirectory: source.isDirectory,
         totalBytes: source.size,
       );
       jobs.add((source: source, jobId: jobId, target: target));
@@ -542,6 +565,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
             gFFI.ffiModel.rustConnectionRound != startRustRound) {
           throw StateError('会话或连接已变更');
         }
+        if (!queue.canDispatch(job.jobId)) {
+          continue;
+        }
         await bind.sessionSendFiles(
           sessionId: gFFI.sessionId,
           actId: job.jobId,
@@ -550,7 +576,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
           fileNum: 0,
           includeHidden: showHidden,
           isRemote: false,
-          isDir: false,
+          isDir: job.source.isDirectory,
         );
         started++;
       } catch (error) {
@@ -575,8 +601,12 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final epoch = gFFI.ffiModel.iosReconnectEpoch;
     final startRustRound = gFFI.ffiModel.rustConnectionRound;
     final queue = iosTransferQueue;
-    final jobs =
-        <({_IosTransferSource source, int jobId, String temporaryPath})>[];
+    final jobs = <({
+      _IosTransferSource source,
+      int jobId,
+      String targetPath,
+      String? temporaryPath,
+    })>[];
     var prepareFailed = 0;
     for (var index = 0; index < sources.length; index++) {
       final source = sources[index];
@@ -585,29 +615,43 @@ class _FileManagerPageState extends State<FileManagerPage> {
         ..name = source.name
         ..path = source.path
         ..size = source.size
-        ..entryType = 4;
+        ..entryType = source.isDirectory ? 0 : 4;
       final jobId = model.jobController.addTransferJob(entry, true);
       try {
-        final destination =
-            await IosTransferStorage.prepareDownload(jobId, source.name);
+        String fileName;
+        String targetPath;
+        String? temporaryPath;
+        if (source.isDirectory) {
+          fileName = source.name;
+          targetPath =
+              await IosTransferStorage.availableDownloadPath(source.name);
+        } else {
+          final destination =
+              await IosTransferStorage.prepareDownload(jobId, source.name);
+          fileName = destination.fileName;
+          targetPath = destination.targetPath;
+          temporaryPath = destination.temporaryPath;
+        }
         if (replaceJobId != null && index == 0) {
           queue.removeRecord(replaceJobId);
         }
         queue.registerJob(
           jobId: jobId,
           direction: IosTransferDirection.download,
-          fileName: destination.fileName,
+          fileName: fileName,
           source: source.path,
-          target: destination.targetPath,
+          target: targetPath,
           batchId: batchId,
           totalBytes: source.size,
-          temporaryPath: destination.temporaryPath,
+          temporaryPath: temporaryPath,
+          isDirectory: source.isDirectory,
         );
         jobs.add(
           (
             source: source,
             jobId: jobId,
-            temporaryPath: destination.temporaryPath,
+            targetPath: targetPath,
+            temporaryPath: temporaryPath,
           ),
         );
       } catch (error) {
@@ -630,15 +674,18 @@ class _FileManagerPageState extends State<FileManagerPage> {
             gFFI.ffiModel.rustConnectionRound != startRustRound) {
           throw StateError('会话或连接已变更');
         }
+        if (!queue.canDispatch(job.jobId)) {
+          continue;
+        }
         await bind.sessionSendFiles(
           sessionId: gFFI.sessionId,
           actId: job.jobId,
           path: job.source.path,
-          to: job.temporaryPath,
+          to: job.temporaryPath ?? job.targetPath,
           fileNum: 0,
           includeHidden: false,
           isRemote: true,
-          isDir: false,
+          isDir: job.source.isDirectory,
         );
         started++;
       } catch (error) {
@@ -664,11 +711,12 @@ class _FileManagerPageState extends State<FileManagerPage> {
       path: record.source,
       name: record.fileName,
       size: record.totalBytes,
+      isDirectory: record.isDirectory,
     );
     if (record.direction == IosTransferDirection.upload) {
-      final destination = model.remoteController.directory.value.path;
-      if (destination.isEmpty) {
-        showToast('电脑当前目录不可用');
+      final destination = record.destination;
+      if (destination == null || destination.isEmpty) {
+        showToast('原目标目录不可用');
         return;
       }
       await _startIosUploads(
@@ -799,9 +847,11 @@ class _FileManagerPageState extends State<FileManagerPage> {
   Widget _buildIosActionBar() {
     return Obx(() {
       final localCount =
-          model.localController.selectedItems.items.where((e) => e.isFile).length;
+          model.localController.selectedItems.items
+              .where((e) => e.isFile || e.isDirectory)
+              .length;
       final remoteCount = model.remoteController.selectedItems.items
-          .where((e) => e.isFile)
+          .where((e) => e.isFile || e.isDirectory)
           .length;
       return Container(
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),

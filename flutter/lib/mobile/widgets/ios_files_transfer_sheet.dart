@@ -13,7 +13,12 @@ import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import 'ios_transfer_queue.dart';
 
-typedef _IosTransferSource = ({String path, String name, int size});
+typedef _IosTransferSource = ({
+  String path,
+  String name,
+  int size,
+  bool isDirectory,
+});
 
 class _DownloadedFile {
   const _DownloadedFile({
@@ -417,7 +422,12 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       } catch (error) {
         debugPrint('Failed to inspect staged file $path: $error');
       }
-      sources.add((path: path, name: name, size: size));
+      sources.add((
+        path: path,
+        name: name,
+        size: size,
+        isDirectory: false,
+      ));
     }
     if (sources.isEmpty) {
       if (mounted) showToast('没有可发送的文件');
@@ -468,6 +478,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
               path: staged,
               name: name,
               size: await File(staged).length(),
+              isDirectory: false,
             ),
           );
         } catch (error) {
@@ -556,6 +567,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
         source: source.path,
         target: target,
         batchId: resolvedBatchId,
+        destination: targetDir,
+        isDirectory: source.isDirectory,
         totalBytes: source.size,
       );
       jobs.add((source: source, jobId: jobId, target: target));
@@ -569,6 +582,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
           widget.ffi.ffiModel.rustConnectionRound != startRustRound ||
           !_hasFilePermission) {
         _jobController.updateJobStatus(job.jobId, error: '会话或连接已变更');
+        continue;
+      }
+      if (!_queue.canDispatch(job.jobId)) {
         continue;
       }
       try {
@@ -650,6 +666,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
         _jobController.updateJobStatus(job.jobId, error: '会话或连接已变更');
         continue;
       }
+      if (!_queue.canDispatch(job.jobId)) {
+        continue;
+      }
       try {
         await bind.sessionSendFiles(
           sessionId: widget.ffi.sessionId,
@@ -703,15 +722,17 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       path: record.source,
       name: record.fileName,
       size: record.totalBytes,
+      isDirectory: record.isDirectory,
     );
     if (record.direction == IosTransferDirection.upload) {
-      if (!_canSubmit) {
-        showToast('当前目录不可用，无法重试');
+      final destination = record.destination;
+      if (destination == null || destination.isEmpty) {
+        showToast('原目标目录不可用，无法重试');
         return;
       }
       final started = await _startUploads(
         [source],
-        targetDir: _currentDir,
+        targetDir: destination,
         batchId: record.batchId,
         replaceJobId: record.jobId,
       );

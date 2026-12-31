@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_transfer_queue.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 final _sessionId = UuidValue('00000000-0000-0000-0000-000000000000');
@@ -65,8 +68,12 @@ void main() {
       totalBytes: 200,
     );
 
+    expect(queue.canDispatch(1), isTrue);
+    expect(queue.canDispatch(2), isTrue);
     await queue.cancelJobById(1);
 
+    expect(queue.canDispatch(1), isFalse);
+    expect(queue.canDispatch(2), isTrue);
     expect(cancelled, [1]);
     expect(queue.records.map((record) => record.jobId), [1, 2]);
     expect(
@@ -112,6 +119,7 @@ void main() {
       source: '/staged/three',
       target: '/remote/three',
       batchId: 4,
+      destination: '/remote',
       totalBytes: 1000,
     );
 
@@ -133,6 +141,7 @@ void main() {
       queue.recordFor(3)?.status,
       IosTransferStatus.failed,
     );
+    expect(queue.recordFor(3)?.destination, '/remote');
     job
       ..state = JobState.done
       ..err = '';
@@ -149,6 +158,7 @@ void main() {
       source: '/staged/three',
       target: '/remote/three',
       batchId: 4,
+      destination: '/remote',
       status: IosTransferStatus.inProgress,
       totalBytes: 1000,
     );
@@ -207,5 +217,89 @@ void main() {
     expect(queue.recordFor(5)?.finalizing, isFalse);
     expect(queue.recordFor(5)?.readyPath, '/downloads/five (1).bin');
     queue.dispose();
+  });
+
+  test('download commit never overwrites an existing file', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'ios_transfer_queue_commit_',
+    );
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final documents = Directory(p.join(root.path, 'documents'));
+    final downloads = Directory(
+      p.join(documents.path, 'RustDeskDownloads'),
+    );
+    await downloads.create(recursive: true);
+    final existing = File(p.join(downloads.path, 'wallpaper.png'));
+    await existing.writeAsString('user-data');
+    final staged = File(p.join(root.path, 'staging', 'wallpaper.png'));
+    await staged.create(recursive: true);
+    await staged.writeAsString('downloaded-data');
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'getApplicationDocumentsDirectory':
+          return documents.path;
+        case 'getApplicationSupportDirectory':
+          return p.join(root.path, 'support');
+      }
+      return null;
+    });
+
+    try {
+      final committed = await IosTransferStorage.commitDownloadedFile(
+        staged.path,
+        'wallpaper.png',
+      );
+
+      expect(p.basename(committed), 'wallpaper (1).png');
+      expect(await existing.readAsString(), 'user-data');
+      expect(await File(committed).readAsString(), 'downloaded-data');
+      expect(await staged.exists(), isFalse);
+    } finally {
+      messenger.setMockMethodCallHandler(channel, null);
+      await root.delete(recursive: true);
+    }
+  });
+
+  test('completed upload staging is removed without touching app files',
+      () async {
+    final root = await Directory.systemTemp.createTemp(
+      'ios_transfer_queue_cleanup_',
+    );
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final support = Directory(p.join(root.path, 'support'));
+    final staged = File(
+      p.join(
+        support.path,
+        'RustDeskTransferStaging',
+        'uploads',
+        'job',
+        'upload.bin',
+      ),
+    );
+    await staged.create(recursive: true);
+    final appFile = File(p.join(support.path, 'app-file.bin'));
+    await appFile.writeAsString('keep');
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'getApplicationSupportDirectory') {
+        return support.path;
+      }
+      return null;
+    });
+
+    try {
+      await IosTransferStorage.deleteUploadStagingFile(staged.path);
+      await IosTransferStorage.deleteUploadStagingFile(appFile.path);
+
+      expect(await staged.exists(), isFalse);
+      expect(await staged.parent.exists(), isFalse);
+      expect(await appFile.exists(), isTrue);
+    } finally {
+      messenger.setMockMethodCallHandler(channel, null);
+      await root.delete(recursive: true);
+    }
   });
 }

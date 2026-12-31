@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/widgets.dart';
 import 'package:path/path.dart' as p;
@@ -11,6 +13,7 @@ import 'ios_wallpaper_cache.dart';
 
 const int _maxLinuxWallpaperBytes = 4 * 1024 * 1024;
 const int _maxWallpaperManifestBytes = 64 * 1024;
+const int _maxWallpaperDimension = 4096;
 const String _wallpaperDirectoryName = 'RustDeskWallpapers';
 const String _wallpaperManifestName = 'current.json';
 const String _pendingRefreshOptionKey = 'ios-linux-wallpaper-refresh-v1';
@@ -319,6 +322,11 @@ class IosLinuxWallpaperSync {
           !session.canCheck()) {
         return;
       }
+      if (!await _isDecodableWallpaper(bytes) ||
+          !session.isCurrent() ||
+          !session.canCheck()) {
+        return;
+      }
       await IosWallpaperCache.instance.saveLinuxBytes(
         groupId: session.groupId,
         version: version,
@@ -394,6 +402,50 @@ class IosLinuxWallpaperSync {
     return true;
   }
 
+  Future<bool> _isDecodableWallpaper(List<int> bytes) async {
+    if (bytes.length < 24 ||
+        bytes[12] != 0x49 ||
+        bytes[13] != 0x48 ||
+        bytes[14] != 0x44 ||
+        bytes[15] != 0x52) {
+      return false;
+    }
+    final width = (bytes[16] << 24) |
+        (bytes[17] << 16) |
+        (bytes[18] << 8) |
+        bytes[19];
+    final height = (bytes[20] << 24) |
+        (bytes[21] << 16) |
+        (bytes[22] << 8) |
+        bytes[23];
+    if (width <= 0 ||
+        height <= 0 ||
+        width > _maxWallpaperDimension ||
+        height > _maxWallpaperDimension) {
+      return false;
+    }
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      codec = await ui.instantiateImageCodec(Uint8List.fromList(bytes));
+      final frame = await codec.getNextFrame();
+      image = frame.image;
+      final decodedWidth = image.width;
+      final decodedHeight = image.height;
+      return decodedWidth == width &&
+          decodedHeight == height &&
+          decodedWidth > 0 &&
+          decodedHeight > 0 &&
+          decodedWidth <= _maxWallpaperDimension &&
+          decodedHeight <= _maxWallpaperDimension;
+    } catch (_) {
+      return false;
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+    }
+  }
+
   Future<List<int>?> _downloadFile(
     _ActiveWallpaperSession session, {
     required String remotePath,
@@ -414,7 +466,8 @@ class IosLinuxWallpaperSync {
         remotePath: remotePath,
         localPath: localPath,
       );
-      final completed = await _waitForTransfer(session, jobId);
+      final completed =
+          await _waitForTransfer(session, jobId, maxBytes: maxBytes);
       if (!completed || !session.isCurrent()) {
         _markTransferFailed(session, jobId);
         return null;
@@ -433,20 +486,71 @@ class IosLinuxWallpaperSync {
 
   Future<bool> _waitForTransfer(
     _ActiveWallpaperSession session,
-    int jobId,
-  ) async {
-    final deadline = DateTime.now().add(_transferTimeout);
-    while (DateTime.now().isBefore(deadline)) {
-      if (!session.isCurrent() || !session.canCheck()) return false;
+    int jobId, {
+    required int maxBytes,
+  }) {
+    final completer = Completer<bool>();
+    StreamSubscription<List<JobProgress>>? subscription;
+    Timer? pollTimer;
+    Timer? timeoutTimer;
+
+    void finish(bool completed, {bool cancel = false}) {
+      if (completer.isCompleted) return;
+      timeoutTimer?.cancel();
+      pollTimer?.cancel();
+      unawaited(subscription?.cancel());
+      completer.complete(completed);
+      if (cancel) {
+        unawaited(_cancelTransfer(session, jobId));
+      }
+    }
+
+    void inspect() {
+      if (completer.isCompleted) return;
+      if (!session.isCurrent() || !session.canCheck()) {
+        finish(false, cancel: true);
+        return;
+      }
       final index = session.jobController.getJob(jobId);
       if (index != -1) {
-        final state = session.jobController.jobTable[index].state;
-        if (state == JobState.done) return true;
-        if (state == JobState.error) return false;
+        final job = session.jobController.jobTable[index];
+        if (job.finishedSize > maxBytes) {
+          finish(false, cancel: true);
+          return;
+        }
+        if (job.state == JobState.done) {
+          finish(true);
+          return;
+        }
+        if (job.state == JobState.error) {
+          finish(false);
+          return;
+        }
       }
-      await Future<void>.delayed(_transferPollInterval);
     }
-    return false;
+
+    subscription = session.jobController.jobTable.listen((_) => inspect());
+    pollTimer = Timer.periodic(
+      _transferPollInterval,
+      (_) => inspect(),
+    );
+    timeoutTimer = Timer(
+      _transferTimeout,
+      () => finish(false, cancel: true),
+    );
+    inspect();
+    return completer.future;
+  }
+
+  Future<void> _cancelTransfer(
+    _ActiveWallpaperSession session,
+    int jobId,
+  ) async {
+    try {
+      await session.jobController.cancelJobById(jobId);
+    } catch (error) {
+      debugPrint('Cancel Linux wallpaper transfer $jobId failed: $error');
+    }
   }
 
   void _markTransferFailed(

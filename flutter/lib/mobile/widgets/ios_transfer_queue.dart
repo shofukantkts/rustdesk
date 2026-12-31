@@ -21,6 +21,8 @@ class IosTransferRecord {
     required this.target,
     required this.batchId,
     required this.status,
+    this.destination,
+    this.isDirectory = false,
     this.totalBytes = 0,
     this.transferredBytes = 0,
     this.speedBytesPerSecond = 0,
@@ -35,6 +37,8 @@ class IosTransferRecord {
   final String fileName;
   final String source;
   final String target;
+  final String? destination;
+  final bool isDirectory;
   final int batchId;
   final IosTransferStatus status;
   final int totalBytes;
@@ -79,6 +83,8 @@ class IosTransferRecord {
       fileName: fileName,
       source: source,
       target: target ?? this.target,
+      destination: destination,
+      isDirectory: isDirectory,
       batchId: batchId,
       status: status ?? this.status,
       totalBytes: totalBytes ?? this.totalBytes,
@@ -133,6 +139,9 @@ class IosTransferQueue extends ChangeNotifier {
 
   IosTransferRecord? recordFor(int jobId) => _records[jobId];
 
+  bool canDispatch(int jobId) =>
+      _records[jobId]?.status == IosTransferStatus.inProgress;
+
   void registerJob({
     required int jobId,
     required IosTransferDirection direction,
@@ -140,6 +149,8 @@ class IosTransferQueue extends ChangeNotifier {
     required String source,
     required String target,
     required int batchId,
+    String? destination,
+    bool isDirectory = false,
     int totalBytes = 0,
     String? temporaryPath,
   }) {
@@ -151,6 +162,8 @@ class IosTransferQueue extends ChangeNotifier {
       fileName: fileName,
       source: source,
       target: target,
+      destination: destination,
+      isDirectory: isDirectory,
       batchId: batchId,
       status: IosTransferStatus.inProgress,
       totalBytes: totalBytes,
@@ -233,6 +246,14 @@ class IosTransferQueue extends ChangeNotifier {
     if (changed) {
       _records[job.id] = updated;
       if (notify) _notify();
+      if (current.status == IosTransferStatus.inProgress &&
+          (nextStatus == IosTransferStatus.done ||
+              nextStatus == IosTransferStatus.cancelled) &&
+          current.direction == IosTransferDirection.upload) {
+        unawaited(
+          IosTransferStorage.deleteUploadStagingFile(current.source),
+        );
+      }
     }
     if (needsDownloadCommit && !_committingJobIds.contains(job.id)) {
       unawaited(_finishDownload(job.id));
@@ -320,6 +341,11 @@ class IosTransferQueue extends ChangeNotifier {
     if (temporaryPath != null) {
       unawaited(_deleteIfExists(temporaryPath));
     }
+    if (current.direction == IosTransferDirection.upload) {
+      unawaited(
+        IosTransferStorage.deleteUploadStagingFile(current.source),
+      );
+    }
     await _cancelJob(jobId);
   }
 
@@ -394,6 +420,23 @@ class IosTransferStorage {
     );
   }
 
+  static Future<String> availableDownloadPath(String fileName) async {
+    final downloads = await downloadsDirectory();
+    final safeName = sanitizeFileName(fileName);
+    final extension = p.extension(safeName);
+    final stem = p.basenameWithoutExtension(safeName);
+    for (var index = 0;; index++) {
+      final candidate = p.join(
+        downloads.path,
+        index == 0 ? safeName : '$stem ($index)$extension',
+      );
+      final type = await FileSystemEntity.type(candidate, followLinks: false);
+      if (type == FileSystemEntityType.notFound) {
+        return candidate;
+      }
+    }
+  }
+
   static Future<String> stagePickedFile(
     String sourcePath,
     String fileName,
@@ -443,31 +486,34 @@ class IosTransferStorage {
     }
     final downloads = await downloadsDirectory();
     final safeName = sanitizeFileName(fileName);
-    final target = File(_uniquePath(downloads.path, safeName));
-
+    final target = await _createUniqueFile(downloads, safeName);
     try {
-      await staged.rename(target.path);
-    } on FileSystemException {
-      final partial = File(
-        p.join(
-          downloads.path,
-          '.$safeName.${DateTime.now().microsecondsSinceEpoch}.partial',
-        ),
-      );
+      final sink = target.openWrite(mode: FileMode.writeOnly);
       try {
-        await staged.copy(partial.path);
-        await partial.rename(target.path);
-      } catch (_) {
-        if (await partial.exists()) {
-          await partial.delete();
-        }
-        rethrow;
+        await sink.addStream(staged.openRead());
+        await sink.flush();
+      } finally {
+        await sink.close();
       }
+    } catch (_) {
+      try {
+        if (await target.exists()) {
+          await target.delete();
+        }
+      } catch (error) {
+        debugPrint(
+          'Failed to remove incomplete download ${target.path}: $error',
+        );
+      }
+      rethrow;
+    }
+    try {
       if (await staged.exists()) {
         await staged.delete();
       }
+    } catch (error) {
+      debugPrint('Failed to remove committed download staging: $error');
     }
-
     try {
       final parent = staged.parent;
       if (await parent.exists()) {
@@ -485,19 +531,53 @@ class IosTransferStorage {
     return name.isEmpty || name == '.' || name == '..' ? 'download' : name;
   }
 
-  static String _uniquePath(String directory, String fileName) {
-    var candidate = p.join(directory, fileName);
-    if (!File(candidate).existsSync() && !Directory(candidate).existsSync()) {
-      return candidate;
-    }
+  static Future<File> _createUniqueFile(
+    Directory directory,
+    String fileName,
+  ) async {
     final extension = p.extension(fileName);
     final stem = p.basenameWithoutExtension(fileName);
-    var index = 1;
-    do {
-      candidate = p.join(directory, '$stem ($index)$extension');
-      index++;
-    } while (File(candidate).existsSync() || Directory(candidate).existsSync());
-    return candidate;
+    for (var index = 0;; index++) {
+      final candidate = File(
+        p.join(
+          directory.path,
+          index == 0 ? fileName : '$stem ($index)$extension',
+        ),
+      );
+      try {
+        return await candidate.create(exclusive: true);
+      } on FileSystemException {
+        final type = await FileSystemEntity.type(
+          candidate.path,
+          followLinks: false,
+        );
+        if (type == FileSystemEntityType.notFound) {
+          rethrow;
+        }
+      }
+    }
+  }
+
+  static Future<void> deleteUploadStagingFile(String sourcePath) async {
+    try {
+      final support = await getApplicationSupportDirectory();
+      final uploadRoot = p.normalize(
+        p.join(support.path, 'RustDeskTransferStaging', 'uploads'),
+      );
+      final stagedPath = p.normalize(p.absolute(sourcePath));
+      if (!p.isWithin(uploadRoot, stagedPath)) return;
+      final staged = File(stagedPath);
+      if (await staged.exists()) {
+        await staged.delete();
+      }
+      final parent = staged.parent;
+      if (p.isWithin(uploadRoot, parent.path) &&
+          await parent.list(followLinks: false).isEmpty) {
+        await parent.delete();
+      }
+    } catch (error) {
+      debugPrint('Failed to remove upload staging $sourcePath: $error');
+    }
   }
 }
 

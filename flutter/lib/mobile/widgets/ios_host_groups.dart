@@ -2006,8 +2006,8 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
 
   Future<void> _followLinuxWallpaper() async {
     await IosWallpaperCache.instance.clearCustom(widget.groupId);
+    IosLinuxWallpaperSync.instance.requestRefreshForGroup(widget.groupId);
     if (!mounted) return;
-    IosLinuxWallpaperSync.instance.notifyGroupAvailable(widget.groupId);
     showToast('已改为跟随 Linux');
     setState(_reload);
   }

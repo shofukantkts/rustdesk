@@ -123,6 +123,19 @@ struct PublicIpv6Cache {
     generation_tx: tokio::sync::watch::Sender<u64>,
 }
 
+struct ProbeGuard {
+    generation: u64,
+    completed: bool,
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            PUBLIC_IPV6_ADDR.cancel_probe(self.generation);
+        }
+    }
+}
+
 impl PublicIpv6Cache {
     fn new() -> Self {
         let (generation_tx, _) = tokio::sync::watch::channel(0);
@@ -186,8 +199,13 @@ impl PublicIpv6Cache {
         drop(state);
 
         let cache = self.clone();
+        let mut guard = ProbeGuard {
+            generation,
+            completed: false,
+        };
         tokio::spawn(async move {
             cache.run_probe(generation).await;
+            guard.completed = true;
         });
         PublicIpv6Lookup::Wait { generation, rx }
     }
@@ -220,6 +238,18 @@ impl PublicIpv6Cache {
             state.checked_at = Some(Instant::now());
             state.succeeded = false;
         }
+        self.generation_tx.send_replace(generation);
+    }
+
+    fn cancel_probe(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.in_flight != Some(generation) {
+            return;
+        }
+        state.in_flight = None;
+        state.addr = None;
+        state.checked_at = Some(Instant::now());
+        state.succeeded = false;
         self.generation_tx.send_replace(generation);
     }
 
