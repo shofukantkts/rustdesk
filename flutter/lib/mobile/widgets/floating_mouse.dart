@@ -2,10 +2,12 @@
 
 import 'dart:async';
 import 'dart:math';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/utils/ios_cursor_size.dart';
 import 'package:flutter_hbb/utils/image.dart';
 import 'package:provider/provider.dart';
 
@@ -29,9 +31,11 @@ double? _tryParseCoordinateFromEvt(Map<String, dynamic>? evt, String key) {
 
 class FloatingMouse extends StatefulWidget {
   final FFI ffi;
+  final ValueListenable<double>? iosCursorSize;
   const FloatingMouse({
     super.key,
     required this.ffi,
+    this.iosCursorSize,
   });
 
   @override
@@ -680,6 +684,7 @@ class _FloatingMouseState extends State<FloatingMouse> {
                 CursorPaint(
                   key: _cursorPaintKey,
                   scale: _mouseScale,
+                  cursorSize: widget.iosCursorSize,
                 ),
                 const Spacer(),
                 GestureDetector(
@@ -1180,7 +1185,8 @@ class DragAreaTopIndentPainter extends CustomPainter {
 
 class CursorPaint extends StatelessWidget {
   final double scale;
-  CursorPaint({super.key, required this.scale});
+  final ValueListenable<double>? cursorSize;
+  CursorPaint({super.key, required this.scale, this.cursorSize});
 
   @override
   Widget build(BuildContext context) {
@@ -1202,14 +1208,36 @@ class CursorPaint extends StatelessWidget {
     if (scale <= 0) {
       return const Offstage();
     }
-    const mobileCursorLogicalSize = 24.0;
     final maxDim = image.width > image.height ? image.width : image.height;
-    final effectiveScale = isIOS && maxDim > 0
-        ? mobileCursorLogicalSize / maxDim
-        : scale;
+    if (isIOS && maxDim > 0) {
+      final img = image;
+      final listenable = cursorSize ??
+          const AlwaysStoppedAnimation<double>(kIosCursorSizeDefault);
+      return ValueListenableBuilder<double>(
+        valueListenable: listenable,
+        builder: (context, sizePt, _) {
+          final geometry = computeIosFloatingCursorGeometry(
+            imageWidth: img.width,
+            imageHeight: img.height,
+            hotx: hotx,
+            hoty: hoty,
+            sizePt: sizePt,
+          );
+          return CustomPaint(
+            painter: ImagePainter(
+              image: img,
+              x: geometry.x,
+              y: geometry.y,
+              scale: geometry.scale,
+              subpixel: true,
+            ),
+          );
+        },
+      );
+    }
     return CustomPaint(
       painter: ImagePainter(
-          image: image, x: -hotx, y: -hoty, scale: effectiveScale),
+          image: image, x: -hotx, y: -hoty, scale: scale),
     );
   }
 }

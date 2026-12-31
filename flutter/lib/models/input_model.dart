@@ -20,6 +20,8 @@ import 'input_modifier_utils.dart';
 import 'relative_mouse_model.dart';
 import '../common.dart';
 import '../consts.dart';
+import '../common/widgets/ios_canvas_gesture_recognizer.dart';
+import '../utils/ios_mouse_touch_dedup.dart';
 
 /// Mouse button enum.
 enum MouseButtons { left, right, wheel, back, forward }
@@ -27,6 +29,142 @@ enum MouseButtons { left, right, wheel, back, forward }
 const _kMouseEventDown = 'mousedown';
 const _kMouseEventUp = 'mouseup';
 const _kMouseEventMove = 'mousemove';
+
+class _IosMouseButtonCommit {
+  const _IosMouseButtonCommit({
+    required this.round,
+    required this.pointer,
+    required this.button,
+  });
+
+  final IosInputRound round;
+  final int pointer;
+  final String button;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _IosMouseButtonCommit &&
+      other.round == round &&
+      other.pointer == pointer &&
+      other.button == button;
+
+  @override
+  int get hashCode => Object.hash(round, pointer, button);
+}
+
+enum IosMouseStepKind { move, down, up }
+
+/// One ordered step of an iOS physical mouse event.
+class IosMouseStep {
+  const IosMouseStep.move(this.position)
+      : kind = IosMouseStepKind.move,
+        bit = 0;
+
+  const IosMouseStep.button(this.kind, this.bit) : position = null;
+
+  final IosMouseStepKind kind;
+  final Offset? position;
+  final int bit;
+
+  String get button => mouseButtonsToPeer(bit);
+}
+
+const List<int> kIosMouseButtonBits = <int>[
+  kPrimaryMouseButton,
+  kSecondaryMouseButton,
+  kMiddleMouseButton,
+  kBackMouseButton,
+  kForwardMouseButton,
+];
+
+/// Ordered steps for an iOS physical mouse button press.
+///
+/// Absolute mode always commits the press position first: a touch tap may
+/// have moved the remote cursor away even when the physical pointer already
+/// hovered here.
+List<IosMouseStep> planIosMouseDownSteps({
+  required Offset position,
+  required bool relativeMouseMode,
+  required int previousButtons,
+  required int buttons,
+}) {
+  final pressed = buttons & ~previousButtons;
+  if (pressed == 0) return const <IosMouseStep>[];
+  final steps = <IosMouseStep>[
+    if (!relativeMouseMode) IosMouseStep.move(position),
+  ];
+  for (final bit in kIosMouseButtonBits) {
+    if (pressed & bit != 0) {
+      steps.add(IosMouseStep.button(IosMouseStepKind.down, bit));
+    }
+  }
+  return steps;
+}
+
+/// Ordered steps for an iOS physical mouse move.
+///
+/// Button changes reported through `PointerMove` are handled per bit. Only
+/// pointers that started on the remote canvas may press a new button; buttons
+/// committed for the same round and pointer can always be released.
+List<IosMouseStep> planIosMouseMoveSteps({
+  required Offset position,
+  required bool relativeMouseMode,
+  required int previousButtons,
+  required int buttons,
+  required bool canvasStarted,
+  required bool Function(String button) isCommitted,
+}) {
+  final pressed = buttons & ~previousButtons;
+  final released = previousButtons & ~buttons;
+  final steps = <IosMouseStep>[
+    if (!relativeMouseMode) IosMouseStep.move(position),
+  ];
+  for (final bit in kIosMouseButtonBits) {
+    final button = mouseButtonsToPeer(bit);
+    if (button.isEmpty) continue;
+    if (pressed & bit != 0) {
+      if (!canvasStarted) continue;
+      steps.add(IosMouseStep.button(IosMouseStepKind.down, bit));
+    } else if (released & bit != 0) {
+      if (!isCommitted(button)) continue;
+      steps.add(IosMouseStep.button(IosMouseStepKind.up, bit));
+    }
+  }
+  return steps;
+}
+
+/// Runs [steps] in order for one iOS physical mouse event inside the current
+/// serial queue action. Stops if the round dies; a failed move only blocks
+/// later presses so already-committed buttons can still be released.
+Future<bool> runIosMouseSteps(
+  List<IosMouseStep> steps, {
+  required bool Function() isRoundAlive,
+  required Future<bool> Function(IosMouseStep step) send,
+  void Function(IosMouseStep step)? onSent,
+}) async {
+  var allSent = true;
+  var blockNewDowns = false;
+  for (final step in steps) {
+    if (!isRoundAlive()) return false;
+    if (step.kind == IosMouseStepKind.down && blockNewDowns) {
+      allSent = false;
+      continue;
+    }
+    if (await send(step)) {
+      onSent?.call(step);
+      continue;
+    }
+    allSent = false;
+    if (step.kind == IosMouseStepKind.move) {
+      blockNewDowns = true;
+      continue;
+    }
+    if (step.kind == IosMouseStepKind.down) {
+      return false;
+    }
+  }
+  return allSent;
+}
 
 class CanvasCoords {
   double x = 0;
@@ -1140,6 +1278,23 @@ class InputModel {
         command: command);
   }
 
+  /// Sends an iOS gesture shortcut through the round-checked input JSON path.
+  Future<void> sendIosShortcutKey(String name,
+      {required int expectedRound}) async {
+    if (!keyboardPerm) return;
+    if (isViewCamera) return;
+    final evt = <String, dynamic>{
+      'type': 'key',
+      'key': name,
+      'press': 'true',
+    };
+    if (expectedRound > 0) {
+      evt['expected_round'] = '$expectedRound';
+    }
+    await bind.sessionSendMouse(
+        sessionId: sessionId, msg: json.encode(modify(evt)));
+  }
+
   static Map<String, dynamic> getMouseEventMove() => {
         'type': _kMouseEventMove,
         'buttons': 0,
@@ -1196,13 +1351,29 @@ class InputModel {
     await sendMouse('up', button);
   }
 
+  /// iOS ordered-sender button dispatch.
+  ///
+  /// The button is forwarded unconditionally with the captured connection
+  /// round so the original round can always release a lease even after
+  /// viewOnly/permission changes.
+  Future<void> sendIosButton(String type, MouseButtons button,
+      {int? expectedRound}) async {
+    await _sendMouseUnchecked(type, button, expectedRound: expectedRound);
+  }
+
   /// Send scroll event with scroll distance [y].
-  Future<void> scroll(int y) async {
+  Future<void> scroll(int y, {int? expectedRound}) async {
     if (isViewCamera) return;
+    final evt = <String, dynamic>{
+      'id': id,
+      'type': 'wheel',
+      'y': y.toString(),
+    };
+    if (expectedRound != null && expectedRound > 0) {
+      evt['expected_round'] = '$expectedRound';
+    }
     await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json
-            .encode(modify({'id': id, 'type': 'wheel', 'y': y.toString()})));
+        sessionId: sessionId, msg: json.encode(modify(evt)));
   }
 
   /// Reset key modifiers to false, including [shift], [ctrl], [alt] and [command].
@@ -1223,17 +1394,22 @@ class InputModel {
   /// Send mouse event unconditionally (no permission checks).
   /// Used for side button releases that must go through even if permissions
   /// changed after the matching down was sent.
-  Future<void> _sendMouseUnchecked(String type, MouseButtons button) async {
+  Future<void> _sendMouseUnchecked(String type, MouseButtons button,
+      {int? expectedRound}) async {
+    final evt = <String, dynamic>{'type': type, 'buttons': button.value};
+    if (expectedRound != null && expectedRound > 0) {
+      evt['expected_round'] = '$expectedRound';
+    }
     await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify({'type': type, 'buttons': button.value})));
+        sessionId: sessionId, msg: json.encode(modify(evt)));
   }
 
   /// Send mouse press event.
-  Future<void> sendMouse(String type, MouseButtons button) async {
+  Future<void> sendMouse(String type, MouseButtons button,
+      {int? expectedRound}) async {
     if (!keyboardPerm) return;
     if (isViewCamera) return;
-    await _sendMouseUnchecked(type, button);
+    await _sendMouseUnchecked(type, button, expectedRound: expectedRound);
   }
 
   void enterOrLeave(bool enter) {
@@ -1265,14 +1441,17 @@ class InputModel {
   }
 
   /// Send mouse movement event with distance in [x] and [y].
-  Future<void> moveMouse(double x, double y) async {
+  Future<void> moveMouse(double x, double y, {int? expectedRound}) async {
     if (!keyboardPerm) return;
     if (isViewCamera) return;
     var x2 = x.toInt();
     var y2 = y.toInt();
+    final evt = <String, dynamic>{'x': '$x2', 'y': '$y2'};
+    if (expectedRound != null && expectedRound > 0) {
+      evt['expected_round'] = '$expectedRound';
+    }
     await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify({'x': '$x2', 'y': '$y2'})));
+        sessionId: sessionId, msg: json.encode(modify(evt)));
   }
 
   /// Send relative mouse movement for mobile clients (virtual joystick).
@@ -1281,7 +1460,8 @@ class InputModel {
   ///
   /// Accumulates fractional deltas to avoid losing slow/fine movements.
   /// Only sends events when relative mouse mode is enabled and supported.
-  Future<void> sendMobileRelativeMouseMove(double dx, double dy) async {
+  Future<void> sendMobileRelativeMouseMove(double dx, double dy,
+      {int? expectedRound}) async {
     if (!keyboardPerm) return;
     if (isViewCamera) return;
     // Only send relative mouse events when relative mode is enabled and supported.
@@ -1293,13 +1473,16 @@ class InputModel {
     _mobileDeltaRemainderX -= x;
     _mobileDeltaRemainderY -= y;
     if (x == 0 && y == 0) return;
+    final evt = <String, dynamic>{
+      'type': 'move_relative',
+      'x': '$x',
+      'y': '$y',
+    };
+    if (expectedRound != null && expectedRound > 0) {
+      evt['expected_round'] = '$expectedRound';
+    }
     await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify({
-          'type': 'move_relative',
-          'x': '$x',
-          'y': '$y',
-        })));
+        sessionId: sessionId, msg: json.encode(modify(evt)));
   }
 
   /// Update the pointer lock center position based on current window frame.
@@ -1407,7 +1590,12 @@ class InputModel {
       isPhysicalMouse.value = true;
     }
     if (isPhysicalMouse.value) {
-      if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
+      if (isIOS) {
+        _iosLastEventTimeStamp = e.timeStamp;
+        final round = _captureIosInputRound();
+        iosInputQueue.enqueue(
+            () => _forwardIosMouseMove(e, round, canvasStarted: false));
+      } else if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
             edgeScroll: useEdgeScroll);
@@ -1582,33 +1770,65 @@ class InputModel {
   // iOS Magic Mouse duplicate event detection.
   // When using Magic Mouse on iPad, iOS may emit both mouse and touch events
   // for the same click in certain areas (like top-left corner).
-  int _lastMouseDownTimeMs = 0;
-  ui.Offset _lastMouseDownPos = ui.Offset.zero;
+  final IosMouseTouchDedup _iosMouseTouchDedup = IosMouseTouchDedup();
+  final IosInputSerialQueue iosInputQueue = IosInputSerialQueue();
+  final List<void Function(int pointer)> _iosDuplicateTouchListeners =
+      <void Function(int pointer)>[];
+  final Set<_IosMouseButtonCommit> _iosMouseButtonCommits =
+      <_IosMouseButtonCommit>{};
+  final Set<int> _iosCanvasStartedMousePointers = <int>{};
+  Duration _iosLastEventTimeStamp = Duration.zero;
+
+  void addIosDuplicateTouchListener(void Function(int pointer) listener) {
+    _iosDuplicateTouchListeners.add(listener);
+  }
+
+  void removeIosDuplicateTouchListener(void Function(int pointer) listener) {
+    _iosDuplicateTouchListeners.remove(listener);
+  }
+
+  void _notifyIosDuplicateTouch(int pointer) {
+    for (final listener
+        in List<void Function(int)>.of(_iosDuplicateTouchListeners)) {
+      listener(pointer);
+    }
+  }
+
+  /// Records a physical mouse pointer whose press started on the remote
+  /// canvas. Only such pointers may press new buttons through move events.
+  void registerIosCanvasStartedMousePointer(PointerEvent event) {
+    if (!isIOS || event.kind != ui.PointerDeviceKind.mouse) return;
+    _iosCanvasStartedMousePointers.add(event.pointer);
+  }
+
+  void unregisterIosCanvasStartedMousePointer(int pointer) {
+    _iosCanvasStartedMousePointers.remove(pointer);
+  }
+
+  bool isIosCanvasStartedMousePointer(int pointer) =>
+      _iosCanvasStartedMousePointers.contains(pointer);
+
+  /// Check if a touch pointer event should be ignored because it duplicates a
+  /// physical mouse click (iOS Magic Mouse issue).
+  bool shouldIgnoreTouchEvent(PointerEvent event) {
+    if (!isIOS) return false;
+    _iosLastEventTimeStamp = event.timeStamp;
+    return _iosMouseTouchDedup.isDuplicateTouch(
+      pointer: event.pointer,
+      position: event.position,
+      timeStamp: event.timeStamp,
+      synthesized: event.synthesized,
+    );
+  }
 
   /// Check if a touch tap event should be ignored because it's a duplicate
   /// of a recent mouse event (iOS Magic Mouse issue).
   bool shouldIgnoreTouchTap(ui.Offset pos) {
     if (!isIOS) return false;
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final dt = nowMs - _lastMouseDownTimeMs;
-    final distance = (_lastMouseDownPos - pos).distance;
-    // If touch tap is within 2000ms and 80px of the last mouse down,
-    // it's likely a duplicate event from the same Magic Mouse click.
-    if (dt >= 0 && dt < 2000 && distance < 80.0) {
-      debugPrint("shouldIgnoreTouchTap: IGNORED (dt=$dt, dist=$distance)");
-      return true;
-    }
-    return false;
-  }
-
-  /// iOS may emit a synthesized touch event after a real mouse click.
-  /// This helper ignores touch-down events that arrive shortly after a mouse down,
-  /// even when the position is far (e.g., near the top edge).
-  bool _shouldIgnoreTouchAfterMouse(int nowMs) {
-    if (!isIOS) return false;
-    const int kTouchAfterMouseWindowMs = 700;
-    final dt = nowMs - _lastMouseDownTimeMs;
-    return dt >= 0 && dt < kTouchAfterMouseWindowMs;
+    return _iosMouseTouchDedup.isDuplicateTouch(
+      position: pos,
+      timeStamp: _iosLastEventTimeStamp,
+    );
   }
 
   void onPointDownImage(PointerDownEvent e) {
@@ -1620,14 +1840,21 @@ class InputModel {
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
 
-    // Track mouse down events for duplicate detection on iOS.
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
     if (e.kind == ui.PointerDeviceKind.mouse) {
       if (!isPhysicalMouse.value) {
         isPhysicalMouse.value = true;
       }
-      _lastMouseDownTimeMs = nowMs;
-      _lastMouseDownPos = e.position;
+      if (isIOS) {
+        IosCanvasClickEpoch.invalidate();
+        _pruneIosMouseCommits();
+        final touchPointer = _iosMouseTouchDedup.matchTouchForMouseDown(
+          position: e.position,
+          timeStamp: e.timeStamp,
+        );
+        if (touchPointer != null) {
+          _notifyIosDuplicateTouch(touchPointer);
+        }
+      }
     }
 
     if (_relativeMouse.enabled.value) {
@@ -1635,51 +1862,179 @@ class InputModel {
     }
 
     if (e.kind != ui.PointerDeviceKind.mouse) {
-      // Ignore duplicate touch events that follow a recent mouse click (iOS Magic Mouse issue).
-      if (isPhysicalMouse.value && _shouldIgnoreTouchAfterMouse(nowMs)) {
-        return;
+      if (isIOS && e.kind == ui.PointerDeviceKind.touch) {
+        _iosLastEventTimeStamp = e.timeStamp;
+        // Ignore duplicate touch events that follow a recent mouse click
+        // (iOS Magic Mouse issue).
+        if (_iosMouseTouchDedup.isDuplicateTouch(
+            pointer: e.pointer,
+            position: e.position,
+            timeStamp: e.timeStamp,
+            synthesized: e.synthesized)) {
+          return;
+        }
+        _iosMouseTouchDedup.recordForwardedTouchDown(
+          pointer: e.pointer,
+          position: e.position,
+          timeStamp: e.timeStamp,
+        );
       }
       if (isPhysicalMouse.value) {
         isPhysicalMouse.value = false;
       }
+      return;
     }
     if (isPhysicalMouse.value) {
-      // In relative mouse mode, send button events without position.
-      // Use _relativeMouse.enabled.value consistently with the guard above.
-      if (_relativeMouse.enabled.value) {
-        _relativeMouse
-            .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventDown));
+      if (isIOS) {
+        _iosLastEventTimeStamp = e.timeStamp;
+        final round = _captureIosInputRound();
+        iosInputQueue.enqueue(() => _forwardIosMouseDown(e, round));
       } else {
-        final canvasPosition = _pointerPositionForRemoteCanvas(e);
-        handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
+        // In relative mouse mode, send button events without position.
+        // Use _relativeMouse.enabled.value consistently with the guard above.
+        if (_relativeMouse.enabled.value) {
+          _relativeMouse
+              .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventDown));
+        } else {
+          final canvasPosition = _pointerPositionForRemoteCanvas(e);
+          handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
+        }
       }
     }
+  }
+
+  bool _iosCanForwardNow(IosInputRound round) {
+    if (!_iosRoundAlive(round)) return false;
+    if (isViewCamera) return false;
+    if (isViewOnly && !showMyCursor) return false;
+    return true;
+  }
+
+  Future<bool> _sendIosMouseMessage(
+      Map<String, dynamic> msg, IosInputRound round) async {
+    if (!_iosRoundAlive(round)) return false;
+    if (round.rustConnectionRound > 0) {
+      msg['expected_round'] = '${round.rustConnectionRound}';
+    }
+    try {
+      await bind.sessionSendMouse(
+        sessionId: round.sessionId as SessionID,
+        msg: json.encode(modify(msg)),
+      );
+      return true;
+    } catch (e) {
+      debugPrint('Failed to send iOS mouse event: $e');
+      return false;
+    }
+  }
+
+  void _afterIosMouseDownCommitted(
+      IosInputRound round, PointerEvent e, String button) {
+    _iosMouseButtonCommits.add(_IosMouseButtonCommit(
+      round: round,
+      pointer: e.pointer,
+      button: button,
+    ));
+    final touchPointer = _iosMouseTouchDedup.matchTouchForMouseDown(
+      position: e.position,
+      timeStamp: e.timeStamp,
+    );
+    if (touchPointer != null) {
+      _notifyIosDuplicateTouch(touchPointer);
+    }
+    _iosMouseTouchDedup.recordForwardedMouseDown(
+      pointer: e.pointer,
+      position: e.position,
+      timeStamp: e.timeStamp,
+    );
+  }
+
+  Future<void> _forwardIosMouseDown(
+      PointerDownEvent e, IosInputRound round) async {
+    if (!_iosCanForwardNow(round)) return;
+    final savedButtons = _lastButtons;
+    final position = _pointerPositionForRemoteCanvas(e);
+    final steps = planIosMouseDownSteps(
+      position: position,
+      relativeMouseMode: _relativeMouse.enabled.value,
+      previousButtons: savedButtons,
+      buttons: e.buttons,
+    );
+    if (steps.isEmpty) return;
+    final ok = await _runIosMouseSteps(e, round, steps, position, savedButtons);
+    if (ok) _lastButtons = e.buttons;
   }
 
   void onPointUpImage(PointerUpEvent e) {
     if (isDesktop) _queryOtherWindowCoords = false;
-    if (isViewOnly && !showMyCursor) return;
-    if (isViewCamera) return;
-
     if (_relativeMouse.enabled.value) {
       _relativeMouse.updatePointerRegionTopLeftGlobal(e);
     }
 
-    if (e.kind != ui.PointerDeviceKind.mouse) return;
-    if (isPhysicalMouse.value) {
-      // In relative mouse mode, send button events without position.
-      // Use _relativeMouse.enabled.value consistently with the guard above.
-      if (_relativeMouse.enabled.value) {
-        _relativeMouse
-            .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventUp));
-      } else {
-        final canvasPosition = _pointerPositionForRemoteCanvas(e);
-        handleMouse(_getMouseEvent(e, _kMouseEventUp), canvasPosition);
+    if (e.kind != ui.PointerDeviceKind.mouse) {
+      if (isIOS && e.kind == ui.PointerDeviceKind.touch) {
+        _iosLastEventTimeStamp = e.timeStamp;
+        _iosMouseTouchDedup.releaseTouch(e.pointer);
       }
+      return;
+    }
+    if (isIOS) {
+      _iosLastEventTimeStamp = e.timeStamp;
+      _pruneIosMouseCommits();
+      final round = _captureIosInputRound();
+      iosInputQueue.enqueue(() => _releaseIosMouse(e.pointer, round, up: e));
+      return;
+    }
+    if (isViewOnly && !showMyCursor) return;
+    if (isViewCamera) return;
+    if (isPhysicalMouse.value) {
+      _forwardMouseEvent(e, _kMouseEventUp);
     }
   }
 
-  void onPointMoveImage(PointerMoveEvent e) {
+  Future<void> _releaseIosMouse(int pointer, IosInputRound round,
+      {PointerUpEvent? up}) async {
+    _iosMouseTouchDedup.consumeMouseUp(pointer);
+    if (up != null) {
+      _getMouseEvent(up, _kMouseEventUp);
+    }
+    final commits = _iosMouseButtonCommits
+        .where((commit) => commit.pointer == pointer)
+        .toList(growable: false);
+    final capturedRoundAlive = _iosRoundAlive(round);
+    for (final commit in commits) {
+      _iosMouseButtonCommits.remove(commit);
+      if (!capturedRoundAlive || commit.round != round) continue;
+      if (!_iosRoundAlive(commit.round)) continue;
+      final msg = <String, dynamic>{'type': 'up', 'buttons': commit.button};
+      await _sendIosMouseMessage(msg, commit.round);
+    }
+    _pruneIosMouseCommits();
+    _iosCanvasStartedMousePointers.remove(pointer);
+  }
+
+  void _forwardMouseEvent(PointerEvent e, String type) {
+    if (_relativeMouse.enabled.value) {
+      _relativeMouse.sendRelativeMouseButton(_getMouseEvent(e, type));
+    } else {
+      final canvasPosition = _pointerPositionForRemoteCanvas(e);
+      handleMouse(_getMouseEvent(e, type), canvasPosition);
+    }
+  }
+
+  void onPointCancelImage(PointerCancelEvent e) {
+    if (!isIOS) return;
+    _iosLastEventTimeStamp = e.timeStamp;
+    if (e.kind == ui.PointerDeviceKind.mouse) {
+      _pruneIosMouseCommits();
+      final round = _captureIosInputRound();
+      iosInputQueue.enqueue(() => _releaseIosMouse(e.pointer, round));
+    } else {
+      _iosMouseTouchDedup.releaseTouch(e.pointer);
+    }
+  }
+
+  void onPointMoveImage(PointerMoveEvent e, {bool? canvasStarted}) {
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
@@ -1694,14 +2049,139 @@ class InputModel {
       });
       _queryOtherWindowCoords = false;
     }
-    if (isPhysicalMouse.value) {
-      if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
+    final activeMouse = isPhysicalMouse.value ||
+        (isIOS &&
+            (_iosMouseTouchDedup.hasForwardedMouseDown ||
+                _iosMouseButtonCommits.isNotEmpty));
+    if (activeMouse) {
+      if (isIOS) {
+        _iosLastEventTimeStamp = e.timeStamp;
+        final round = _captureIosInputRound();
+        final capturedCanvasStarted =
+            canvasStarted ?? isIosCanvasStartedMousePointer(e.pointer);
+        iosInputQueue.enqueue(() => _forwardIosMouseMove(
+            e, round,
+            canvasStarted: capturedCanvasStarted));
+      } else if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
             edgeScroll: useEdgeScroll);
       }
     }
   }
+
+  Future<void> _forwardIosMouseMove(
+      PointerEvent e, IosInputRound round,
+      {required bool canvasStarted}) async {
+    if (!_iosCanForwardNow(round)) return;
+    final savedButtons = _lastButtons;
+    final relative = _relativeMouse.enabled.value;
+    if (relative) {
+      _relativeMouse.handleRelativeMouseMove(e.localPosition);
+    }
+    final position = _pointerPositionForRemoteCanvas(e);
+    final steps = planIosMouseMoveSteps(
+      position: position,
+      relativeMouseMode: relative,
+      previousButtons: savedButtons,
+      buttons: e.buttons,
+      canvasStarted: canvasStarted,
+      isCommitted: (button) => _iosMouseButtonCommits.contains(
+          _IosMouseButtonCommit(
+              round: round, pointer: e.pointer, button: button)),
+    );
+    if (steps.isEmpty) return;
+    final ok = await _runIosMouseSteps(e, round, steps, position, savedButtons);
+    if (ok) _lastButtons = e.buttons;
+  }
+
+  Future<bool> _runIosMouseSteps(PointerEvent e, IosInputRound round,
+      List<IosMouseStep> steps, Offset position, int previousButtons) {
+    return runIosMouseSteps(
+      steps,
+      isRoundAlive: () => _iosCanForwardNow(round),
+      send: (step) => _sendIosMouseStep(e, round, step, position, previousButtons),
+      onSent: (step) {
+        if (step.kind == IosMouseStepKind.down) {
+          _lastButtons |= step.bit;
+          _afterIosMouseDownCommitted(round, e, step.button);
+        } else if (step.kind == IosMouseStepKind.up) {
+          _lastButtons &= ~step.bit;
+          _iosMouseButtonCommits.remove(_IosMouseButtonCommit(
+            round: round,
+            pointer: e.pointer,
+            button: step.button,
+          ));
+        }
+      },
+    );
+  }
+
+  Future<bool> _sendIosMouseStep(PointerEvent e, IosInputRound round,
+      IosMouseStep step, Offset position, int previousButtons) async {
+    Map<String, dynamic>? msg;
+    if (_relativeMouse.enabled.value) {
+      if (step.kind == IosMouseStepKind.move) return true;
+      msg = <String, dynamic>{
+        'type': step.kind == IosMouseStepKind.down ? 'down' : 'up',
+        'buttons': step.button,
+      };
+    } else {
+      final evt = step.kind == IosMouseStepKind.move
+          ? <String, dynamic>{
+              'type': _kMouseEventMove,
+              'buttons': previousButtons,
+            }
+          : <String, dynamic>{
+              'type': step.kind == IosMouseStepKind.down
+                  ? _kMouseEventDown
+                  : _kMouseEventUp,
+              'buttons': step.bit,
+            };
+      msg = processEventToPeer(
+        evt,
+        step.position ?? position,
+        edgeScroll: useEdgeScroll,
+        expectedRound: round.rustConnectionRound,
+      );
+      if (msg == null && step.kind == IosMouseStepKind.up) {
+        msg = <String, dynamic>{
+          'type': _kMouseEventUp,
+          'buttons': step.button,
+        };
+      }
+    }
+    if (msg == null) return false;
+    return _sendIosMouseMessage(msg, round);
+  }
+
+  void _pruneIosMouseCommits() {
+    _iosMouseButtonCommits
+        .removeWhere((commit) => !_iosRoundAlive(commit.round));
+  }
+
+  IosInputRound _captureIosInputRound() {
+    final ffi = parent.target;
+    return IosInputRound(
+      sessionId: sessionId,
+      sessionGeneration: ffi?.sessionGeneration ?? 0,
+      iosReconnectEpoch: ffi?.ffiModel.iosReconnectEpoch ?? 0,
+      rustConnectionRound: ffi?.ffiModel.rustConnectionRound ?? 0,
+    );
+  }
+
+  IosInputRound captureIosInputRound() => _captureIosInputRound();
+
+  bool _iosRoundAlive(IosInputRound round) {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) return false;
+    return ffi.sessionId == round.sessionId &&
+        ffi.sessionGeneration == round.sessionGeneration &&
+        ffi.ffiModel.iosReconnectEpoch == round.iosReconnectEpoch &&
+        ffi.ffiModel.rustConnectionRound == round.rustConnectionRound;
+  }
+
+  bool isIosInputRoundAlive(IosInputRound round) => _iosRoundAlive(round);
 
   /// Convert pointer coordinates into the visible remote canvas space.
   ///
@@ -1798,16 +2278,34 @@ class InputModel {
       } else if (dy < 0) {
         dy = accel;
       }
+      if (isIOS) {
+        final round = _captureIosInputRound();
+        iosInputQueue.enqueue(() => _sendIosWheel(dx, dy, round));
+        return;
+      }
       bind.sessionSendMouse(
           sessionId: sessionId,
           msg: '{"type": "wheel", "x": "$dx", "y": "$dy"}');
     }
   }
 
-  void refreshMousePos() => handleMouse({
-        'buttons': 0,
-        'type': _kMouseEventMove,
-      }, lastMousePos, edgeScroll: useEdgeScroll);
+  Future<void> _sendIosWheel(int dx, int dy, IosInputRound round) async {
+    if (!_iosRoundAlive(round)) return;
+    await _sendIosMouseMessage(
+      <String, dynamic>{'type': 'wheel', 'x': '$dx', 'y': '$dy'},
+      round,
+    );
+  }
+
+  void refreshMousePos({int? expectedRound}) => handleMouse(
+        {
+          'buttons': 0,
+          'type': _kMouseEventMove,
+        },
+        lastMousePos,
+        edgeScroll: useEdgeScroll,
+        expectedRound: expectedRound,
+      );
 
   void tryMoveEdgeOnExit(Offset pos) => handleMouse(
         {
@@ -1920,6 +2418,7 @@ class InputModel {
     bool onExit = false,
     bool moveCanvas = true,
     bool edgeScroll = false,
+    int? expectedRound,
   }) {
     if (isViewCamera) return null;
     double x = offset.dx;
@@ -1949,7 +2448,7 @@ class InputModel {
     if (type == kMouseEventTypeDown && !_pointerMovedAfterEnter) {
       // Move mouse to the position of the down event first.
       lastMousePos = ui.Offset(x, y);
-      refreshMousePos();
+      refreshMousePos(expectedRound: expectedRound);
     }
 
     final pos = handlePointerDevicePos(
@@ -1995,10 +2494,17 @@ class InputModel {
     bool onExit = false,
     bool moveCanvas = true,
     bool edgeScroll = false,
+    int? expectedRound,
   }) {
     final evtToPeer = processEventToPeer(evt, offset,
-        onExit: onExit, moveCanvas: moveCanvas, edgeScroll: edgeScroll);
+        onExit: onExit,
+        moveCanvas: moveCanvas,
+        edgeScroll: edgeScroll,
+        expectedRound: expectedRound);
     if (evtToPeer != null) {
+      if (expectedRound != null && expectedRound > 0) {
+        evtToPeer['expected_round'] = '$expectedRound';
+      }
       bind.sessionSendMouse(
           sessionId: sessionId, msg: json.encode(modify(evtToPeer)));
     }

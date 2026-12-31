@@ -1937,6 +1937,9 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
 
 /// Send mouse event from Flutter to the remote peer.
 ///
+/// Messages with `type="key"` carry an iOS gesture shortcut and require a
+/// valid `expected_round`.
+///
 /// # Relative Mouse Mode Message Contract
 ///
 /// When the message contains a `relative_mouse_mode` field, this function validates
@@ -1965,6 +1968,21 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
 /// legitimate mouse events may be silently dropped by the early-return logic below.
 pub fn session_send_mouse(session_id: SessionID, msg: String) {
     if let Ok(m) = serde_json::from_str::<HashMap<String, String>>(&msg) {
+        let expected_round = match m.get("expected_round") {
+            Some(value) => match value.parse::<u32>() {
+                Ok(round) => Some(round),
+                Err(_) => {
+                    log::warn!(
+                        "Session {} drop mouse/input event with invalid expected_round: {}",
+                        session_id,
+                        value
+                    );
+                    return;
+                }
+            },
+            None => None,
+        };
+
         // Relative mouse mode marker validation (Flutter-only).
         // This only validates and filters markers; the server tracks per-connection
         // relative-movement processing state but not mode activation/deactivation.
@@ -2032,6 +2050,40 @@ pub fn session_send_mouse(session_id: SessionID, msg: String) {
         let ctrl = m.get("ctrl").is_some();
         let shift = m.get("shift").is_some();
         let command = m.get("command").is_some();
+        if m.get("type").map(|t| t.as_str()) == Some("key") {
+            let Some(expected_round) = expected_round else {
+                log::warn!(
+                    "Session {} drop key shortcut without expected_round",
+                    session_id
+                );
+                return;
+            };
+            let Some(name) = m.get("key") else {
+                return;
+            };
+            if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+                let down = m.get("down").is_some();
+                let press = m.get("press").is_some();
+                if !session.send_key_for_round(
+                    expected_round,
+                    name,
+                    down,
+                    press,
+                    alt,
+                    ctrl,
+                    shift,
+                    command,
+                ) {
+                    log::warn!(
+                        "Session {} drop key shortcut for stale or unauthorized round {}",
+                        session_id,
+                        expected_round
+                    );
+                }
+            }
+            return;
+        }
+
         let x = m
             .get("x")
             .map(|x| x.parse::<i32>().unwrap_or(0))
@@ -2062,7 +2114,26 @@ pub fn session_send_mouse(session_id: SessionID, msg: String) {
             } << 3;
         }
         if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-            session.send_mouse(mask, x, y, alt, ctrl, shift, command);
+            if let Some(expected_round) = expected_round {
+                if !session.send_mouse_for_round(
+                    expected_round,
+                    mask,
+                    x,
+                    y,
+                    alt,
+                    ctrl,
+                    shift,
+                    command,
+                ) {
+                    log::warn!(
+                        "Session {} drop mouse event for stale or unauthorized round {}",
+                        session_id,
+                        expected_round
+                    );
+                }
+            } else {
+                session.send_mouse(mask, x, y, alt, ctrl, shift, command);
+            }
         }
     }
 }

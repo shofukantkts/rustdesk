@@ -288,11 +288,14 @@ class FfiModel with ChangeNotifier {
   }
 
   updatePermission(Map<String, dynamic> evt, String id) {
+    final round = int.tryParse(evt['round']?.toString() ?? '');
+    if (round != null && round < _rustConnectionRound) return;
+
     // Track previous keyboard permission to detect revocation.
     final hadKeyboardPerm = _permissions['keyboard'] != false;
 
     evt.forEach((k, v) {
-      if (k == 'name' || k.isEmpty) return;
+      if (k == 'name' || k == 'round' || k.isEmpty) return;
       _permissions[k] = v == 'true';
     });
     // Only inited at remote page
@@ -444,7 +447,7 @@ class FfiModel with ChangeNotifier {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
         final round = int.tryParse(evt['round']?.toString() ?? '');
-        if (round != null) {
+        if (round != null && round >= _rustConnectionRound) {
           _rustConnectionRound = round;
           _connectionRoundAtRustReady = _connectionRound;
           parent.target?.fileModel.fileFetcher.setConnectionRound(round);
@@ -1476,6 +1479,7 @@ class FfiModel with ChangeNotifier {
     final generation = _sessionGeneration;
     parent.target?.fileModel.beginRemoteSession();
     bumpConnectionRound();
+    _rustConnectionRound++;
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
     if (isIOS && _pi.isSet.isTrue) {
@@ -3697,6 +3701,28 @@ class PredefinedCursor {
   }
 }
 
+/// Inclusive integer pixel bounds of the intersection of [display] and
+/// [visible]. Returns null when the intersection contains no integer pixel.
+({int left, int top, int right, int bottom})? iosRemotePixelBounds(
+    Rect display, Rect visible) {
+  final left = max(display.left, visible.left).ceil();
+  final top = max(display.top, visible.top).ceil();
+  final right = (min(display.right, visible.right) - 1.0).floor();
+  final bottom = (min(display.bottom, visible.bottom) - 1.0).floor();
+  if (right < left || bottom < top) return null;
+  return (left: left, top: top, right: right, bottom: bottom);
+}
+
+/// Clamps a remote display coordinate to the valid integer pixel range
+/// `[left, right] x [top, bottom]` of the visible display area.
+Offset? clampIosRemotePixelToRect(Offset raw, Rect display, Rect visible) {
+  final bounds = iosRemotePixelBounds(display, visible);
+  if (bounds == null) return null;
+  final x = raw.dx.floor().clamp(bounds.left, bounds.right).toDouble();
+  final y = raw.dy.floor().clamp(bounds.top, bounds.bottom).toDouble();
+  return Offset(x, y);
+}
+
 class CursorModel with ChangeNotifier {
   ui.Image? _image;
   final _images = <String, Tuple3<ui.Image, double, double>>{};
@@ -3790,6 +3816,8 @@ class CursorModel with ChangeNotifier {
 
   double get x => _x - _displayOriginX;
   double get y => _y - _displayOriginY;
+  double get displayOriginX => _displayOriginX;
+  double get displayOriginY => _displayOriginY;
 
   double get devicePixelRatio => parent.target!.canvasModel.devicePixelRatio;
 
@@ -3870,8 +3898,32 @@ class CursorModel with ChangeNotifier {
     return false;
   }
 
+  /// iOS variant of [shouldBlock] that always validates global coordinates.
+  ///
+  /// Blocked rectangles registered by the iOS floating controls are actual
+  /// widget global rects, so touch events (local to the canvas) must be
+  /// compared in global space.
+  bool shouldBlockGlobal(Offset global) {
+    if (_blockEvents) {
+      return true;
+    }
+    for (final rect in _blockedRects) {
+      if (isPointInRect(global, rect)) {
+        return true;
+      }
+    }
+    if (!(parent.target?.ffiModel.touchMode ?? false)) {
+      return false;
+    }
+    if (_keyHelpToolsRect != null &&
+        isPointInRect(global, _keyHelpToolsRect!)) {
+      return true;
+    }
+    return false;
+  }
+
   // For touch mode
-  Future<bool> move(double x, double y) async {
+  Future<bool> move(double x, double y, {int? expectedRound}) async {
     if (shouldBlock(x, y)) {
       _lastIsBlocked = true;
       return false;
@@ -3880,12 +3932,94 @@ class CursorModel with ChangeNotifier {
     if (!_moveLocalIfInRemoteRect(x, y)) {
       return false;
     }
-    await parent.target?.inputModel.moveMouse(_x, _y);
+    await parent.target?.inputModel
+        .moveMouse(_x, _y, expectedRound: expectedRound);
     return true;
   }
 
-  Future<void> syncCursorPosition() async {
-    await parent.target?.inputModel.moveMouse(_x, _y);
+  /// iOS pointer entry: blocked regions are validated in global coordinates
+  /// while the remote cursor mapping uses local canvas coordinates.
+  Future<bool> moveIosCanvas(Offset local, Offset global,
+      {int? expectedRound}) async {
+    _lastIsBlocked = false;
+    if (shouldBlockGlobal(global)) {
+      _lastIsBlocked = true;
+      return false;
+    }
+    if (!_moveLocalIfInRemoteRect(local.dx, local.dy)) {
+      return false;
+    }
+    await parent.target?.inputModel
+        .moveMouse(_x, _y, expectedRound: expectedRound);
+    return true;
+  }
+
+  /// Ensures the cursor is inside the visible remote canvas before a
+  /// mouse-mode pan starts, matching the legacy pan behavior.
+  Future<void> ensureIosCursorVisible({int? expectedRound}) async {
+    final visible = getVisibleRect().inflate(1);
+    if (visible.contains(offset)) return;
+    final size = parent.target?.canvasModel.getSize() ??
+        MediaQueryData.fromView(ui.window).size;
+    await move(size.width / 2, size.height / 2, expectedRound: expectedRound);
+  }
+
+  /// Maps a local canvas position to a remote display pixel inside the valid
+  /// half-open range `[left, right - 1] x [top, bottom - 1]`.
+  Offset? getIosTapPixel(Offset local) {
+    final raw = getRemotePosInRect(local);
+    if (raw == null) return null;
+    return clampIosRemotePixel(raw);
+  }
+
+  Offset? clampIosRemotePixel(Offset raw) {
+    final display = parent.target?.ffiModel.rect;
+    if (display == null) return null;
+    return clampIosRemotePixelToRect(raw, display, getVisibleRect());
+  }
+
+  bool _isValidIosRemotePixel(Offset pixel) {
+    final display = parent.target?.ffiModel.rect;
+    if (display == null) return false;
+    final bounds = iosRemotePixelBounds(display, getVisibleRect());
+    if (bounds == null) return false;
+    if (pixel.dx < bounds.left ||
+        pixel.dx > bounds.right ||
+        pixel.dy < bounds.top ||
+        pixel.dy > bounds.bottom) return false;
+    return true;
+  }
+
+  /// Inverse of [getIosTapPixel] used to re-validate a locked tap anchor.
+  Offset? localForIosRemotePixel(Offset pixel) {
+    if (!_isValidIosRemotePixel(pixel)) return null;
+    final scale = this.scale;
+    final xoffset = parent.target?.canvasModel.x ?? 0;
+    final yoffset = parent.target?.canvasModel.y ?? 0;
+    final adjust = parent.target?.canvasModel.getAdjustY() ?? 0;
+    return Offset(
+      (pixel.dx - _displayOriginX) * scale + xoffset,
+      (pixel.dy - _displayOriginY) * scale + yoffset + adjust,
+    );
+  }
+
+  /// Moves the cursor to an exact remote display pixel, used to keep
+  /// consecutive taps of a multi-click group anchored to the first click.
+  Future<bool> moveToIosRemotePixel(Offset remotePixel,
+      {int? expectedRound}) async {
+    _lastIsBlocked = false;
+    if (!_isValidIosRemotePixel(remotePixel)) return false;
+    _x = remotePixel.dx;
+    _y = remotePixel.dy;
+    notifyListeners();
+    await parent.target?.inputModel
+        .moveMouse(_x, _y, expectedRound: expectedRound);
+    return true;
+  }
+
+  Future<void> syncCursorPosition({int? expectedRound}) async {
+    await parent.target?.inputModel
+        .moveMouse(_x, _y, expectedRound: expectedRound);
   }
 
   bool isInRemoteRect(Offset offset) {
@@ -3942,9 +4076,11 @@ class CursorModel with ChangeNotifier {
     notifyListeners();
   }
 
-  updatePan(Offset delta, Offset localPosition, bool touchMode) async {
+  updatePan(Offset delta, Offset localPosition, bool touchMode,
+      {int? expectedRound}) async {
     if (touchMode) {
-      await _handleTouchMode(delta, localPosition);
+      await _handleTouchMode(delta, localPosition,
+          expectedRound: expectedRound);
       return;
     }
     double dx = delta.dx;
@@ -4033,7 +4169,11 @@ class CursorModel with ChangeNotifier {
       parent.target?.canvasModel.panY(-dy * scale);
     }
 
-    parent.target?.inputModel.moveMouse(_x, _y);
+    final move = parent.target?.inputModel
+        .moveMouse(_x, _y, expectedRound: expectedRound);
+    if (isIOS) {
+      await move;
+    }
     notifyListeners();
   }
 
@@ -4043,7 +4183,8 @@ class CursorModel with ChangeNotifier {
     return x >= 0 && y >= 0 && x <= w && y <= h;
   }
 
-  _handleTouchMode(Offset delta, Offset localPosition) async {
+  _handleTouchMode(Offset delta, Offset localPosition,
+      {int? expectedRound}) async {
     bool isMoved = false;
     if (_remoteWindowCoords.isNotEmpty &&
         _windowRect != null &&
@@ -4059,7 +4200,8 @@ class CursorModel with ChangeNotifier {
                 coords.canvas.scale;
         x2 += coords.cursor.offset.dx;
         y2 += coords.cursor.offset.dy;
-        await parent.target?.inputModel.moveMouse(x2, y2);
+        await parent.target?.inputModel
+            .moveMouse(x2, y2, expectedRound: expectedRound);
         isMoved = true;
       }
     }
@@ -4102,7 +4244,8 @@ class CursorModel with ChangeNotifier {
 
       _x = movement.dx;
       _y = movement.dy;
-      await parent.target?.inputModel.moveMouse(_x, _y);
+      await parent.target?.inputModel
+          .moveMouse(_x, _y, expectedRound: expectedRound);
     }
     notifyListeners();
   }

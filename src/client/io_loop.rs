@@ -126,6 +126,7 @@ impl<T: InvokeUiSession> Remote<T> {
     ) -> Self {
         handler.ui_handler.set_connection_round(round);
         *handler.server_file_transfer_enabled.write().unwrap() = true;
+        *handler.server_keyboard_enabled.write().unwrap() = true;
         handler.ui_handler.set_permission("file", true);
         Self {
             handler,
@@ -2063,13 +2064,27 @@ impl<T: InvokeUiSession> Remote<T> {
                         // https://github.com/rustdesk/rustdesk/issues/3703#issuecomment-1474734754
                         match p.permission.enum_value() {
                             Ok(Permission::Keyboard) => {
-                                *self.handler.server_keyboard_enabled.write().unwrap() = p.enabled;
+                                {
+                                    let connection_round_state =
+                                        self.handler.connection_round_state.lock().unwrap();
+                                    if connection_round_state.is_round_gt(self.round) {
+                                        log::info!(
+                                            "Drop stale keyboard permission {} for round {}",
+                                            p.enabled,
+                                            self.round
+                                        );
+                                        return false;
+                                    }
+                                    *self.handler.server_keyboard_enabled.write().unwrap() =
+                                        p.enabled;
+                                }
                                 #[cfg(feature = "flutter")]
                                 #[cfg(not(target_os = "ios"))]
                                 crate::flutter::update_text_clipboard_required();
                                 #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
                                 crate::flutter::update_file_clipboard_required();
-                                self.handler.set_permission("keyboard", p.enabled);
+                                self.handler
+                                    .set_permission_with_round(self.round, "keyboard", p.enabled);
                             }
                             Ok(Permission::Clipboard) => {
                                 *self.handler.server_clipboard_enabled.write().unwrap() = p.enabled;
@@ -2082,14 +2097,27 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.set_permission("audio", p.enabled);
                             }
                             Ok(Permission::File) => {
-                                *self.handler.server_file_transfer_enabled.write().unwrap() =
-                                    p.enabled;
+                                {
+                                    let connection_round_state =
+                                        self.handler.connection_round_state.lock().unwrap();
+                                    if connection_round_state.is_round_gt(self.round) {
+                                        log::info!(
+                                            "Drop stale file permission {} for round {}",
+                                            p.enabled,
+                                            self.round
+                                        );
+                                        return false;
+                                    }
+                                    *self.handler.server_file_transfer_enabled.write().unwrap() =
+                                        p.enabled;
+                                }
                                 if !p.enabled && self.handler.is_file_transfer() {
                                     return true;
                                 }
                                 #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
                                 crate::flutter::update_file_clipboard_required();
-                                self.handler.set_permission("file", p.enabled);
+                                self.handler
+                                    .set_permission_with_round(self.round, "file", p.enabled);
                                 #[cfg(feature = "unix-file-copy-paste")]
                                 if !p.enabled {
                                     try_empty_clipboard_files(

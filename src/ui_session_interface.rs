@@ -1390,6 +1390,171 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
+    /// Sends a mouse event only when `expected_round` is still the live,
+    /// connected connection round. Button releases bypass the viewOnly and
+    /// keyboard permission checks so a committed down can always be paired.
+    pub fn send_mouse_for_round(
+        &self,
+        expected_round: u32,
+        mask: i32,
+        x: i32,
+        y: i32,
+        alt: bool,
+        ctrl: bool,
+        shift: bool,
+        command: bool,
+    ) -> bool {
+        let sender = {
+            let connection_round_state = self.connection_round_state.lock().unwrap();
+            if connection_round_state.is_closed()
+                || connection_round_state.round != expected_round
+                || connection_round_state.is_round_gt(expected_round)
+                || !connection_round_state.is_connected()
+            {
+                return false;
+            }
+            if mask & MOUSE_TYPE_MASK != MOUSE_TYPE_UP {
+                let lc = self.lc.read().unwrap();
+                let absolute_move_allowed_in_view_only =
+                    mask == 0 && lc.view_only.v && lc.show_my_cursor.v;
+                if !absolute_move_allowed_in_view_only
+                    && (lc.view_only.v || !*self.server_keyboard_enabled.read().unwrap())
+                {
+                    return false;
+                }
+            }
+            let Some(sender) = self.sender.read().unwrap().as_ref().cloned() else {
+                return false;
+            };
+            sender
+        };
+        let data = self.build_mouse_data_for_round(mask, x, y, alt, ctrl, shift, command);
+        sender.send(data).is_ok()
+    }
+
+    pub fn send_key_for_round(
+        &self,
+        expected_round: u32,
+        name: &str,
+        down: bool,
+        press: bool,
+        alt: bool,
+        ctrl: bool,
+        shift: bool,
+        command: bool,
+    ) -> bool {
+        let sender = {
+            let connection_round_state = self.connection_round_state.lock().unwrap();
+            if connection_round_state.is_closed()
+                || connection_round_state.round != expected_round
+                || connection_round_state.is_round_gt(expected_round)
+                || !connection_round_state.is_connected()
+            {
+                return false;
+            }
+            let lc = self.lc.read().unwrap();
+            if lc.view_only.v || !*self.server_keyboard_enabled.read().unwrap() {
+                return false;
+            }
+            let Some(sender) = self.sender.read().unwrap().as_ref().cloned() else {
+                return false;
+            };
+            sender
+        };
+        let Some(mut key_event) =
+            Self::legacy_key_event_for_name(name, down, press, alt, ctrl, shift, command)
+        else {
+            return false;
+        };
+        self.swap_modifier_key(&mut key_event);
+        let mut msg_out = Message::new();
+        msg_out.set_key_event(key_event);
+        sender.send(Data::Message(msg_out)).is_ok()
+    }
+
+    fn build_mouse_data_for_round(
+        &self,
+        mut mask: i32,
+        x: i32,
+        y: i32,
+        alt: bool,
+        ctrl: bool,
+        shift: bool,
+        command: bool,
+    ) -> Data {
+        // Mirrors Session::send_mouse without re-reading self.sender.
+        let event_type = mask & MOUSE_TYPE_MASK;
+        let (x, y) = if event_type == MOUSE_TYPE_WHEEL || event_type == MOUSE_TYPE_TRACKPAD {
+            self.get_scroll_xy((x, y))
+        } else {
+            (x, y)
+        };
+        let (alt, ctrl, shift, command) =
+            keyboard::client::get_modifiers_state(alt, ctrl, shift, command);
+        let is_left = (mask & (MOUSE_BUTTON_LEFT << 3)) > 0;
+        let is_right = (mask & (MOUSE_BUTTON_RIGHT << 3)) > 0;
+        if is_left ^ is_right && self.get_toggle_option("swap-left-right-mouse".to_string()) {
+            if is_left {
+                mask = (mask & (!(MOUSE_BUTTON_LEFT << 3))) | (MOUSE_BUTTON_RIGHT << 3);
+            } else {
+                mask = (mask & (!(MOUSE_BUTTON_RIGHT << 3))) | (MOUSE_BUTTON_LEFT << 3);
+            }
+        }
+        let mut msg_out = Message::new();
+        let mut mouse_event = MouseEvent {
+            mask,
+            x,
+            y,
+            ..Default::default()
+        };
+        if alt {
+            mouse_event.modifiers.push(ControlKey::Alt.into());
+        }
+        if shift {
+            mouse_event.modifiers.push(ControlKey::Shift.into());
+        }
+        if ctrl {
+            mouse_event.modifiers.push(ControlKey::Control.into());
+        }
+        if command {
+            mouse_event.modifiers.push(ControlKey::Meta.into());
+        }
+        self.swap_modifier_mouse(&mut mouse_event);
+        msg_out.set_mouse_event(mouse_event);
+        Data::Message(msg_out)
+    }
+
+    fn legacy_key_event_for_name(
+        name: &str,
+        down: bool,
+        press: bool,
+        alt: bool,
+        ctrl: bool,
+        shift: bool,
+        command: bool,
+    ) -> Option<KeyEvent> {
+        let chars: Vec<char> = name.chars().collect();
+        let key = if chars.len() == 1 {
+            Key::_Raw(chars[0] as _)
+        } else {
+            KEY_MAP.get(name)?.clone()
+        };
+        let mut key_event = KeyEvent::new();
+        match key {
+            Key::Chr(chr) => key_event.set_chr(chr),
+            Key::ControlKey(key) => key_event.set_control_key(key),
+            Key::_Raw(raw) => key_event.set_chr(raw),
+        }
+        if down && !press {
+            key_event.down = true;
+        } else if press {
+            key_event.press = true;
+        }
+        keyboard::client::legacy_modifiers(&mut key_event, alt, ctrl, shift, command);
+        key_event.mode = KeyboardMode::Legacy.into();
+        Some(key_event)
+    }
+
     pub fn reset_audio(&self) {
         self.send(Data::ResetAudio);
     }
@@ -1915,6 +2080,9 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn on_connected(&self, conn_type: ConnType);
     fn update_privacy_mode(&self);
     fn set_permission(&self, name: &str, value: bool);
+    fn set_permission_with_round(&self, _round: u32, name: &str, value: bool) {
+        self.set_permission(name, value);
+    }
     fn close_success(&self);
     fn update_quality_status(&self, qs: QualityStatus);
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str);

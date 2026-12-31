@@ -10,6 +10,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/ios_canvas_gesture_recognizer.dart';
 import 'package:flutter_hbb/common/widgets/remote_input.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -116,6 +117,7 @@ class _FloatingWheelState extends State<FloatingWheel> {
   Offset _position = Offset.zero;
   bool _isInitialized = false;
   Rect? _lastBlockedRect;
+  final GlobalKey _wheelKey = GlobalKey();
 
   bool _isUpDown = false;
   bool _isMidDown = false;
@@ -154,7 +156,14 @@ class _FloatingWheelState extends State<FloatingWheel> {
     if (_lastBlockedRect != null) {
       _cursorModel.removeBlockedRect(_lastBlockedRect!);
     }
-    final newRect =
+    Rect? newRect;
+    if (isIOS) {
+      final box = _wheelKey.currentContext?.findRenderObject() as RenderBox?;
+      if (box != null && box.attached) {
+        newRect = box.localToGlobal(Offset.zero) & box.size;
+      }
+    }
+    newRect ??=
         Rect.fromLTWH(_position.dx, _position.dy, _wheelWidth, _wheelHeight);
     _cursorModel.addBlockedRect(newRect);
     _lastBlockedRect = newRect;
@@ -221,6 +230,7 @@ class _FloatingWheelState extends State<FloatingWheel> {
 
   Widget _buildWidget(BuildContext context) {
     return Container(
+      key: _wheelKey,
       width: _wheelWidth,
       height: _wheelHeight,
       child: Column(
@@ -368,21 +378,143 @@ class FloatingLeftRightButton extends StatefulWidget {
       _FloatingLeftRightButtonState();
 }
 
+/// Serializes the timed hold press of the floating left/right buttons.
+///
+/// The press waits for `syncCursorPosition()` before it can press, but the
+/// pointer may lift during that wait. A monotonic generation and the cancelled
+/// flag stop a cancelled press from sending `down`; `up` is only queued for a
+/// press that was actually sent, and it runs in the same serial queue so it
+/// can never overtake the matching `down`.
+class IosFloatingHoldController {
+  IosFloatingHoldController({
+    required IosInputSerialQueue queue,
+    required IosInputRound Function() captureRound,
+    required bool Function(IosInputRound round) isRoundAlive,
+    required Future<void> Function(IosInputRound round) syncCursorPosition,
+    required Future<void> Function(IosInputRound round) tapDown,
+    required Future<void> Function(IosInputRound round) tapUp,
+    this.isMounted,
+    this.onActiveChanged,
+  })  : _queue = queue,
+        _captureRound = captureRound,
+        _isRoundAlive = isRoundAlive,
+        _syncCursorPosition = syncCursorPosition,
+        _tapDown = tapDown,
+        _tapUp = tapUp;
+
+  final IosInputSerialQueue _queue;
+  final IosInputRound Function() _captureRound;
+  final bool Function(IosInputRound round) _isRoundAlive;
+  final Future<void> Function(IosInputRound round) _syncCursorPosition;
+  final Future<void> Function(IosInputRound round) _tapDown;
+  final Future<void> Function(IosInputRound round) _tapUp;
+  final bool Function()? isMounted;
+  final void Function(bool active)? onActiveChanged;
+
+  int _holdGeneration = 0;
+  bool _holdCancelled = false;
+  bool _holdDownSent = false;
+  bool _holdActive = false;
+  IosInputRound? _holdRound;
+
+  bool get holdActive => _holdActive;
+
+  bool _isCurrent(int generation) =>
+      generation == _holdGeneration &&
+      !_holdCancelled &&
+      (isMounted?.call() ?? true);
+
+  /// Queues a hold press that is sent only if the hold is still wanted after
+  /// the cursor has been synced.
+  void startHold({IosInputRound? round}) {
+    final generation = ++_holdGeneration;
+    final capturedRound = round ?? _captureRound();
+    _holdCancelled = false;
+    _queue.enqueue(() async {
+      if (!_isCurrent(generation) ||
+          _holdDownSent ||
+          !_isRoundAlive(capturedRound)) {
+        return;
+      }
+      await _syncCursorPosition(capturedRound);
+      if (!_isCurrent(generation) ||
+          _holdDownSent ||
+          !_isRoundAlive(capturedRound)) {
+        return;
+      }
+      _holdDownSent = true;
+      _holdRound = capturedRound;
+      _holdActive = true;
+      onActiveChanged?.call(true);
+      await _tapDown(capturedRound);
+    });
+  }
+
+  /// Cancels a pending hold press, or queues the `up` for a committed press.
+  void release() {
+    _holdCancelled = true;
+    _holdGeneration++;
+    if (!_holdDownSent) return;
+    final round = _holdRound;
+    _holdDownSent = false;
+    _holdRound = null;
+    _queue.enqueue(() async {
+      if (!_holdActive) return;
+      _holdActive = false;
+      onActiveChanged?.call(false);
+      if (round == null || !_isRoundAlive(round)) return;
+      await _tapUp(round);
+    });
+  }
+
+  Future<void> quickTap({IosInputRound? round}) {
+    final capturedRound = round ?? _captureRound();
+    return _queue.enqueue(() async {
+      if (!_isRoundAlive(capturedRound)) return;
+      await _syncCursorPosition(capturedRound);
+      if (!_isRoundAlive(capturedRound)) return;
+      await _tapDown(capturedRound);
+      if (!_isRoundAlive(capturedRound)) return;
+      await Future.delayed(const Duration(milliseconds: 50));
+      if (!_isRoundAlive(capturedRound)) return;
+      await _tapUp(capturedRound);
+    });
+  }
+}
+
 class _FloatingLeftRightButtonState extends State<FloatingLeftRightButton> {
   Offset _position = Offset.zero;
   bool _isInitialized = false;
   bool _isDown = false;
   Rect? _lastBlockedRect;
+  final GlobalKey _buttonKey = GlobalKey();
 
   Orientation? _previousOrientation;
   Offset _preSavedPos = Offset.zero;
 
   // Gesture ambiguity resolution
   Timer? _tapDownTimer;
+  int? _activePointer;
+  IosInputRound? _pressRound;
   final Duration _pressTimeout = const Duration(milliseconds: 200);
   bool _isDragging = false;
+  late final IosFloatingHoldController _holdController =
+      IosFloatingHoldController(
+    queue: _inputModel.iosInputQueue,
+    captureRound: _inputModel.captureIosInputRound,
+    isRoundAlive: _inputModel.isIosInputRoundAlive,
+    syncCursorPosition: (round) => _cursorModel.syncCursorPosition(
+        expectedRound: round.rustConnectionRound),
+    tapDown: (round) => _inputModel.sendIosButton('down', _button,
+        expectedRound: round.rustConnectionRound),
+    tapUp: (round) => _inputModel.sendIosButton('up', _button,
+        expectedRound: round.rustConnectionRound),
+    isMounted: () => mounted,
+    onActiveChanged: (active) => isSpecialHoldDragActive = active,
+  );
 
   bool get _isLeft => widget.isLeft;
+  MouseButtons get _button => _isLeft ? MouseButtons.left : MouseButtons.right;
   InputModel get _inputModel => widget.inputModel;
   CursorModel get _cursorModel => widget.cursorModel;
 
@@ -402,6 +534,7 @@ class _FloatingLeftRightButtonState extends State<FloatingLeftRightButton> {
       _cursorModel.removeBlockedRect(_lastBlockedRect!);
     }
     _tapDownTimer?.cancel();
+    _holdController.release();
     _trySavePosition();
     super.dispose();
   }
@@ -484,7 +617,14 @@ class _FloatingLeftRightButtonState extends State<FloatingLeftRightButton> {
     if (_lastBlockedRect != null) {
       _cursorModel.removeBlockedRect(_lastBlockedRect!);
     }
-    final newRect = Rect.fromLTWH(_position.dx, _position.dy,
+    Rect? newRect;
+    if (isIOS) {
+      final box = _buttonKey.currentContext?.findRenderObject() as RenderBox?;
+      if (box != null && box.attached) {
+        newRect = box.localToGlobal(Offset.zero) & box.size;
+      }
+    }
+    newRect ??= Rect.fromLTWH(_position.dx, _position.dy,
         _kLeftRightButtonWidth, _kLeftRightButtonHeight);
     _cursorModel.addBlockedRect(newRect);
     _lastBlockedRect = newRect;
@@ -522,6 +662,10 @@ class _FloatingLeftRightButtonState extends State<FloatingLeftRightButton> {
     _tapDownTimer?.cancel();
     _tapDownTimer = null;
     _onMoveUpdateDelta(event.delta);
+  }
+
+  void _quickTap({IosInputRound? round}) {
+    _holdController.quickTap(round: round);
   }
 
   Widget _buildButtonIcon() {
@@ -569,69 +713,63 @@ class _FloatingLeftRightButtonState extends State<FloatingLeftRightButton> {
       child: Listener(
         onPointerMove: _onBodyPointerMoveUpdate,
         onPointerDown: (event) async {
+          if (_activePointer != null) return;
+          _activePointer = event.pointer;
           _isDragging = false;
+          final pressRound = _inputModel.captureIosInputRound();
+          _pressRound = pressRound;
           setState(() {
             _isDown = true;
           });
           // Start a timer. If it fires, it's a hold.
           _tapDownTimer?.cancel();
           _tapDownTimer = Timer(_pressTimeout, () {
-            isSpecialHoldDragActive = true;
-            () async {
-              await _cursorModel.syncCursorPosition();
-              await _inputModel
-                  .tapDown(_isLeft ? MouseButtons.left : MouseButtons.right);
-            }();
             _tapDownTimer = null;
+            _holdController.startHold(round: pressRound);
           });
         },
         onPointerUp: (event) {
+          if (_activePointer != event.pointer) return;
+          _activePointer = null;
           _cursorModel.blockEvents = false;
           setState(() {
             _isDown = false;
           });
+          final pressRound = _pressRound;
+          _pressRound = null;
           // If timer is active, it's a quick tap.
           if (_tapDownTimer != null) {
             _tapDownTimer!.cancel();
             _tapDownTimer = null;
+            _holdController.release();
             // Fire tap down and up quickly.
-            _inputModel
-                .tapDown(_isLeft ? MouseButtons.left : MouseButtons.right)
-                .then(
-                    (_) => Future.delayed(const Duration(milliseconds: 50), () {
-                          _inputModel.tapUp(
-                              _isLeft ? MouseButtons.left : MouseButtons.right);
-                        }));
+            _quickTap(round: pressRound);
           } else {
             // If it's not a quick tap, it could be a hold or drag.
-            // If it was a hold, isSpecialHoldDragActive is true.
-            if (isSpecialHoldDragActive) {
-              _inputModel
-                  .tapUp(_isLeft ? MouseButtons.left : MouseButtons.right);
-            }
+            _holdController.release();
           }
 
           if (_isDragging) {
             _trySavePosition();
           }
-          isSpecialHoldDragActive = false;
         },
         onPointerCancel: (event) {
+          if (_activePointer != event.pointer) return;
+          _activePointer = null;
           _cursorModel.blockEvents = false;
           setState(() {
             _isDown = false;
           });
+          _pressRound = null;
           _tapDownTimer?.cancel();
           _tapDownTimer = null;
-          if (isSpecialHoldDragActive) {
-            _inputModel.tapUp(_isLeft ? MouseButtons.left : MouseButtons.right);
-          }
-          isSpecialHoldDragActive = false;
+          _holdController.release();
           if (_isDragging) {
             _trySavePosition();
           }
         },
         child: Container(
+          key: _buttonKey,
           width: _kLeftRightButtonWidth,
           height: _kLeftRightButtonHeight,
           alignment: Alignment.center,

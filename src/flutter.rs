@@ -723,6 +723,12 @@ impl InvokeUiSession for FlutterHandler {
         self.push_event("permission", &[(name, &value.to_string())], &[]);
     }
 
+    fn set_permission_with_round(&self, round: u32, name: &str, value: bool) {
+        let value = value.to_string();
+        let round = round.to_string();
+        self.push_event("permission", &[(name, &value), ("round", &round)], &[]);
+    }
+
     // unused in flutter
     fn close_success(&self) {}
 

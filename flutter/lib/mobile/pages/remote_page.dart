@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -33,6 +34,7 @@ import '../../models/input_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../utils/image.dart';
+import '../../utils/ios_cursor_size.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
 
@@ -173,6 +175,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   String? _iosWallpaperActivatingToken;
   double _iosScrollSensitivity = 1.0;
   double _iosCursorSensitivity = 1.0;
+  late final IosCursorSizeController _iosCursorSize;
+  int _iosCursorSizeDragGeneration = 0;
+  final Set<int> _iosCanvasPhysicalPointers = <int>{};
   bool _iosHostChannelRecorded = false;
 
   Worker? _waylandKeyboardGateWorker;
@@ -203,6 +208,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
+    );
+    _iosCursorSize = IosCursorSizeController(
+      peerId: widget.id,
+      readOption: (key) => bind.mainGetLocalOption(key: key),
+      writeOption: (key, value) =>
+          bind.mainSetLocalOption(key: key, value: value),
     );
     _sessionGeneration = gFFI.sessionGeneration;
     if (!_sessionRegistered) {
@@ -341,6 +352,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         _iosCursorSensitivityGlobalKey,
         _iosCursorSensitivityPrefix,
         1.0);
+    _iosCursorSize.load(perConnection: _iosSensitivityPerConnection);
     _applyIosInputSensitivity();
   }
 
@@ -355,6 +367,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       bool perConnection, StateSetter setSheetState) {
     if (_iosSensitivityPerConnection == perConnection) return;
     HapticFeedback.selectionClick();
+    _iosCursorSize.setPerConnection(perConnection);
     setState(() {
       _iosSensitivityPerConnection = perConnection;
       _iosScrollSensitivity = _readIosSensitivityForScope(
@@ -410,6 +423,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   void _resetIosInputSensitivity(StateSetter setSheetState) {
     HapticFeedback.selectionClick();
+    _iosCursorSize.reset();
     setState(() {
       _iosScrollSensitivity = 1.0;
       _iosCursorSensitivity = 1.0;
@@ -985,6 +999,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _iosDisposed = true;
       _pageGeneration++;
       _iosFilesState.dispose();
+      _iosCursorSize.dispose();
+      _iosCanvasPhysicalPointers.clear();
       _galleryPasteEpoch++;
       _keyboardMeasurement?.cancel();
       _rotationTimer?.cancel();
@@ -1882,6 +1898,65 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildIosCursorSizeSlider() {
+    return ValueListenableBuilder<double>(
+      valueListenable: _iosCursorSize.notifier,
+      builder: (context, value, _) {
+        final label = '${value.toStringAsFixed(0)} pt';
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Text(
+                  '光标大小',
+                  style: TextStyle(color: Colors.white70, fontSize: 12),
+                ),
+                const Spacer(),
+                Text(
+                  label,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+            SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 2,
+                thumbShape:
+                    const RoundSliderThumbShape(enabledThumbRadius: 7),
+                overlayShape:
+                    const RoundSliderOverlayShape(overlayRadius: 14),
+              ),
+              child: Slider(
+                value: value,
+                min: kIosCursorSizeMin,
+                max: kIosCursorSizeMax,
+                divisions: kIosCursorSizeDivisions,
+                label: label,
+                onChangeStart: (_) {
+                  _iosCursorSizeDragGeneration =
+                      _iosCursorSize.onDragStart();
+                },
+                onChanged: (value) => _iosCursorSize.onChanged(
+                  value,
+                  dragGeneration: _iosCursorSizeDragGeneration,
+                ),
+                onChangeEnd: (value) => _iosCursorSize.onChangeEnd(
+                  value,
+                  dragGeneration: _iosCursorSizeDragGeneration,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   Widget _buildIosInputSensitivitySection(StateSetter setSheetState) {
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
@@ -1914,8 +1989,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
                 onPressed: () => _resetIosInputSensitivity(setSheetState),
-                child: const Text('重置 1.0x',
-                    style: TextStyle(fontSize: 12)),
+                child: const Text('重置', style: TextStyle(fontSize: 12)),
               ),
             ],
           ),
@@ -1958,6 +2032,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             onChanged: (value) =>
                 _setIosCursorSensitivity(value, setSheetState),
           ),
+          _buildIosCursorSizeSlider(),
         ],
       ),
     );
@@ -2058,6 +2133,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             void dismissSheet() {
               if (dismissed) return;
               dismissed = true;
+              _iosCursorSize.flushPending();
               Navigator.pop(sheetContext);
             }
             double dragDelta = 0;
@@ -2467,7 +2543,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           },
         );
       },
-    );
+    ).whenComplete(_iosCursorSize.flushPending);
   }
 
   @override
@@ -2614,6 +2690,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     return RawPointerMouseRegion(
       cursor: ffiModel.keyboard ? SystemMouseCursors.none : MouseCursor.defer,
       inputModel: inputModel,
+      shouldForwardPointerDown: (event) =>
+          !isIOS ||
+          event.kind != ui.PointerDeviceKind.mouse ||
+          _iosCanvasPhysicalPointers.contains(event.pointer),
       // Disable RawKeyFocusScope before the connecting is established.
       // The "Delete" key on the soft keyboard may be grabbed when inputting the password dialog.
       child: gFFI.ffiModel.pi.isSet.isTrue
@@ -2772,11 +2852,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         fit: StackFit.expand,
         children: [
           ImagePaint(ffiModel: gFFI.ffiModel),
-          if (showCursorPaint) CursorPaint(widget.id),
+          if (showCursorPaint)
+            CursorPaint(widget.id, iosCursorSize: _iosCursorSize.notifier),
         ],
       ),
     );
-    if (!inputModel.isPhysicalMouse.value) {
+    // Keep the iOS canvas touch recognizer mounted even while a physical mouse
+    // is connected; otherwise the first mouse click would unmount touch input.
+    final keepIosCanvasTouch = isIOS && !gFFI.ffiModel.isPeerMobile;
+    if (!inputModel.isPhysicalMouse.value || keepIosCanvasTouch) {
       remoteCanvas = RawTouchGestureDetectorRegion(
         child: remoteCanvas,
         ffi: gFFI,
@@ -2793,7 +2877,22 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 color: MyTheme.canvasColor,
                 child: Stack(
                   children: [
-                    Positioned.fill(child: remoteCanvas),
+                    Positioned.fill(
+                      child: Listener(
+                        behavior: HitTestBehavior.opaque,
+                        onPointerDown: (e) {
+                          if (isIOS &&
+                              e.kind == ui.PointerDeviceKind.mouse) {
+                            _iosCanvasPhysicalPointers.add(e.pointer);
+                          }
+                        },
+                        onPointerUp: (e) =>
+                            _iosCanvasPhysicalPointers.remove(e.pointer),
+                        onPointerCancel: (e) =>
+                            _iosCanvasPhysicalPointers.remove(e.pointer),
+                        child: remoteCanvas,
+                      ),
+                    ),
                     if (_useIosUuOverlay)
                       Positioned(
                         top: 10,
@@ -2880,6 +2979,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     if (gFFI.ffiModel.touchMode)
                       FloatingMouse(
                         ffi: gFFI,
+                        iosCursorSize: _iosCursorSize.notifier,
                       )
                     else
                       FloatingMouseWidgets(
@@ -2894,7 +2994,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             Positioned.fill(
               key: const ValueKey('ios_quick_bar_barrier'),
               child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
+                behavior: HitTestBehavior.opaque,
                 onTap: _collapseIosQuickBar,
               ),
             ),
@@ -3406,7 +3506,8 @@ class ImagePaint extends StatelessWidget {
 
 class CursorPaint extends StatelessWidget {
   late final String id;
-  CursorPaint(this.id);
+  final ValueListenable<double>? iosCursorSize;
+  CursorPaint(this.id, {this.iosCursorSize});
 
   @override
   Widget build(BuildContext context) {
@@ -3437,7 +3538,39 @@ class CursorPaint extends StatelessWidget {
     }
 
     final adjust = c.getAdjustY();
-    if (isIOS || isAndroid) {
+    if (isIOS) {
+      final img = image;
+      final listenable =
+          iosCursorSize ?? const AlwaysStoppedAnimation<double>(kIosCursorSizeDefault);
+      return ValueListenableBuilder<double>(
+        valueListenable: listenable,
+        builder: (context, sizePt, _) {
+          final geometry = computeIosCanvasCursorGeometry(
+            imageWidth: img.width,
+            imageHeight: img.height,
+            hotx: hotx,
+            hoty: hoty,
+            sizePt: sizePt,
+            remoteX: m.x,
+            remoteY: m.y,
+            canvasScale: s,
+            canvasX: c.x,
+            canvasY: c.y,
+            adjustY: adjust,
+          );
+          return CustomPaint(
+            painter: ImagePainter(
+              image: img,
+              x: geometry.x,
+              y: geometry.y,
+              scale: geometry.scale,
+              subpixel: true,
+            ),
+          );
+        },
+      );
+    }
+    if (isAndroid) {
       // Keep remote cursor a constant, readable screen-space size on mobile
       // regardless of canvas zoom level, while keeping the hotspot exact.
       const mobileCursorLogicalSize = 24.0;

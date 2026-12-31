@@ -1,0 +1,2389 @@
+import 'dart:async';
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_hbb/common/widgets/ios_canvas_gesture_recognizer.dart';
+import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
+import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/utils/ios_mouse_touch_dedup.dart';
+
+class RecordedGestureEvent {
+  RecordedGestureEvent(
+    this.type, {
+    this.local,
+    this.global,
+    this.delta,
+    this.scale,
+    this.timeStamp,
+  });
+
+  final String type;
+  final Offset? local;
+  final Offset? global;
+  final Offset? delta;
+  final double? scale;
+  final Duration? timeStamp;
+
+  @override
+  String toString() =>
+      '$type(local=$local, global=$global, delta=$delta, scale=$scale)';
+}
+
+class RecordingTarget implements IosCanvasGestureTarget {
+  final List<RecordedGestureEvent> events = <RecordedGestureEvent>[];
+  bool acceptLongPress = true;
+  bool acceptRightClick = true;
+
+  List<RecordedGestureEvent> ofType(String type) =>
+      events.where((e) => e.type == type).toList();
+
+  @override
+  void onTap(Offset local, Offset global, Duration timeStamp,
+      {int? pointer}) {
+    events.add(RecordedGestureEvent('tap',
+        local: local, global: global, timeStamp: timeStamp));
+  }
+
+  @override
+  void onPanStart(Offset local, Offset global) {
+    events.add(RecordedGestureEvent('panStart', local: local, global: global));
+  }
+
+  @override
+  void onPanUpdate(Offset local, Offset global, Offset delta) {
+    events.add(RecordedGestureEvent('panUpdate',
+        local: local, global: global, delta: delta));
+  }
+
+  @override
+  void onPanEnd(Offset local, Offset global) {
+    events.add(RecordedGestureEvent('panEnd', local: local, global: global));
+  }
+
+  @override
+  void onPanCancel(Offset local, Offset global) {
+    events.add(RecordedGestureEvent('panCancel', local: local, global: global));
+  }
+
+  @override
+  bool onLongPressStart(Offset local, Offset global) {
+    events.add(
+        RecordedGestureEvent('longPressStart', local: local, global: global));
+    return acceptLongPress;
+  }
+
+  @override
+  void onLongPressUpdate(Offset local, Offset global, Offset delta) {
+    events.add(RecordedGestureEvent('longPressUpdate',
+        local: local, global: global, delta: delta));
+  }
+
+  @override
+  void onLongPressEnd(Offset local, Offset global) {
+    events.add(
+        RecordedGestureEvent('longPressEnd', local: local, global: global));
+  }
+
+  @override
+  void onLongPressCancel(Offset local, Offset global) {
+    events.add(
+        RecordedGestureEvent('longPressCancel', local: local, global: global));
+  }
+
+  @override
+  bool onRightClick(Offset local, Offset global) {
+    events
+        .add(RecordedGestureEvent('rightClick', local: local, global: global));
+    return acceptRightClick;
+  }
+
+  @override
+  void onMultiFingerDown() {
+    events.add(RecordedGestureEvent('multiFingerDown'));
+  }
+
+  @override
+  void onTwoFingerStart(Offset focalLocal, Offset focalGlobal) {
+    events.add(RecordedGestureEvent('twoFingerStart',
+        local: focalLocal, global: focalGlobal));
+  }
+
+  @override
+  void onTwoFingerUpdate(
+      Offset focalLocal, Offset focalGlobal, Offset delta, double scale) {
+    events.add(RecordedGestureEvent('twoFingerUpdate',
+        local: focalLocal, global: focalGlobal, delta: delta, scale: scale));
+  }
+
+  @override
+  void onTwoFingerEnd() {
+    events.add(RecordedGestureEvent('twoFingerEnd'));
+  }
+
+  @override
+  void onThreeFingerStart(Offset focalLocal, Offset focalGlobal) {
+    events.add(RecordedGestureEvent('threeFingerStart',
+        local: focalLocal, global: focalGlobal));
+  }
+
+  @override
+  void onThreeFingerUpdate(
+      Offset focalLocal, Offset focalGlobal, Offset delta) {
+    events.add(RecordedGestureEvent('threeFingerUpdate',
+        local: focalLocal, global: focalGlobal, delta: delta));
+  }
+
+  @override
+  void onThreeFingerEnd() {
+    events.add(RecordedGestureEvent('threeFingerEnd'));
+  }
+
+  @override
+  void onHapticLongPress() {
+    events.add(RecordedGestureEvent('hapticLongPress'));
+  }
+
+  @override
+  void onHapticSelectionClick() {
+    events.add(RecordedGestureEvent('hapticSelection'));
+  }
+}
+
+class MachineHarness {
+  MachineHarness({IosGestureAllowed? isAllowed}) {
+    machine = IosCanvasGestureStateMachine(
+      target: target,
+      isAllowed: isAllowed,
+      transformSignature: () => transform,
+      onLongPressTimer: (delay) => longPressDelays.add(delay),
+      onRightClickTimer: (delay) => rightClickDelays.add(delay),
+    );
+  }
+
+  final RecordingTarget target = RecordingTarget();
+  late final IosCanvasGestureStateMachine machine;
+  final List<Duration?> longPressDelays = <Duration?>[];
+  final List<Duration?> rightClickDelays = <Duration?>[];
+  Object transform = 'v1';
+
+  void down(int pointer, Offset local, int ms, {Offset? global}) {
+    machine.pointerDown(pointer, local, global ?? local + const Offset(0, 100),
+        Duration(milliseconds: ms));
+  }
+
+  void move(int pointer, Offset local, int ms, {Offset? global}) {
+    machine.pointerMove(pointer, local, global ?? local + const Offset(0, 100),
+        Duration(milliseconds: ms));
+  }
+
+  void up(int pointer, Offset local, int ms, {Offset? global}) {
+    machine.pointerUp(pointer, local, global ?? local + const Offset(0, 100),
+        Duration(milliseconds: ms));
+  }
+
+  void cancel(int pointer, Offset local, int ms) {
+    machine.pointerCancel(pointer, local, local + const Offset(0, 100),
+        Duration(milliseconds: ms));
+  }
+}
+
+class FakeBridge implements IosCanvasInputBridge {
+  FakeBridge();
+
+  IosInputRound round = const IosInputRound(
+    sessionId: 'session-1',
+    sessionGeneration: 1,
+    iosReconnectEpoch: 0,
+    rustConnectionRound: 1,
+  );
+  bool alive = true;
+  bool ready = true;
+  bool control = true;
+  bool touch = true;
+  bool relative = false;
+  bool specialHold = false;
+  bool Function(Offset local, Offset global)? blockedAt;
+  Offset? Function(Offset local)? pixelFor;
+  Object? transform = 'v1';
+
+  final List<String> events = <String>[];
+  final List<String> roundEvents = <String>[];
+  Completer<void>? moveGate;
+  Completer<void>? buttonGate;
+
+  @override
+  IosInputRound captureRound() => round;
+
+  @override
+  bool isRoundAlive(IosInputRound r) => alive && r == round;
+
+  @override
+  bool isSessionReady(IosInputRound r) => ready;
+
+  @override
+  bool get canControl => control;
+
+  @override
+  bool get touchMode => touch;
+
+  @override
+  bool get relativeMouseMode => relative;
+
+  @override
+  bool get specialHoldDragActive => specialHold;
+
+  @override
+  Object? get transformSignature => transform;
+
+  @override
+  bool isBlockedAt(Offset local, Offset global) =>
+      blockedAt?.call(local, global) ?? false;
+
+  @override
+  Offset? remotePixelFor(Offset local) =>
+      pixelFor != null ? pixelFor!(local) : local / 2.0;
+
+  @override
+  Offset? localForRemotePixel(Offset pixel) => pixel * 2.0;
+
+  @override
+  Future<void> ensureCursorVisible(IosInputRound r) async {
+    if (!isRoundAlive(r)) return;
+    events.add('ensureVisible');
+  }
+
+  @override
+  Future<bool> moveTo(Offset local, Offset global, IosInputRound r) async {
+    if (!isRoundAlive(r)) return false;
+    final gate = moveGate;
+    if (gate != null) await gate.future;
+    if (!isRoundAlive(r)) return false;
+    events.add(
+        'move ${local.dx.toStringAsFixed(1)},${local.dy.toStringAsFixed(1)}');
+    return true;
+  }
+
+  @override
+  Future<bool> moveToRemotePixel(Offset pixel, IosInputRound r) async {
+    if (!isRoundAlive(r)) return false;
+    final gate = moveGate;
+    if (gate != null) await gate.future;
+    if (!isRoundAlive(r)) return false;
+    events.add(
+        'pixel ${pixel.dx.toStringAsFixed(0)},${pixel.dy.toStringAsFixed(0)}');
+    return true;
+  }
+
+  @override
+  Future<void> panUpdate(Offset delta, Offset local, Offset global,
+      bool touchMode, IosInputRound r) async {
+    if (!isRoundAlive(r)) return;
+    events.add(
+        'pan ${delta.dx.toStringAsFixed(1)},${delta.dy.toStringAsFixed(1)} touch=$touchMode');
+  }
+
+  @override
+  Future<void> relativeMove(Offset delta, IosInputRound r) async {
+    if (!isRoundAlive(r)) return;
+    events.add(
+        'relative ${delta.dx.toStringAsFixed(1)},${delta.dy.toStringAsFixed(1)}');
+  }
+
+  @override
+  Future<void> sendButton(
+      String type, IosCanvasButton button, IosInputRound r) async {
+    if (!isRoundAlive(r)) return;
+    if (type == 'down') {
+      final gate = buttonGate;
+      if (gate != null) await gate.future;
+      if (!isRoundAlive(r)) return;
+    }
+    events.add('$type ${button.name}');
+    roundEvents.add('$type ${button.name}@${r.rustConnectionRound}');
+  }
+}
+
+Duration ms(int value) => Duration(milliseconds: value);
+
+void main() {
+  group('iOS canvas single-finger state machine', () {
+    test('single tap fires immediately at pointer up', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      expect(h.machine.state, IosCanvasGestureState.singlePending);
+      expect(h.target.events, isEmpty);
+      expect(h.longPressDelays, [IosCanvasGestureConfig.longPressDelay]);
+
+      h.up(1, const Offset(102, 101), 120);
+      expect(h.machine.state, IosCanvasGestureState.idle);
+      expect(h.target.ofType('tap'), hasLength(1));
+      expect(h.target.ofType('tap').single.local, const Offset(102, 101));
+      expect(h.target.ofType('tap').single.timeStamp, ms(120));
+      expect(h.longPressDelays.last, isNull);
+    });
+
+    test('tap duration and travel boundaries', () {
+      // Exactly at both limits still taps.
+      var h = MachineHarness();
+      h.down(1, const Offset(0, 0), 0);
+      h.move(1, const Offset(12, 0), 100);
+      h.up(1, const Offset(12, 0), 350);
+      expect(h.target.ofType('tap'), hasLength(1));
+
+      // Over the duration limit.
+      h = MachineHarness();
+      h.down(1, const Offset(0, 0), 0);
+      h.up(1, const Offset(0, 0), 351);
+      expect(h.target.ofType('tap'), isEmpty);
+
+      // Over the travel limit.
+      h = MachineHarness();
+      h.down(1, const Offset(0, 0), 0);
+      h.move(1, const Offset(12.5, 0), 50);
+      expect(h.machine.state, IosCanvasGestureState.singlePan);
+      h.up(1, const Offset(12.5, 0), 100);
+      expect(h.target.ofType('tap'), isEmpty);
+    });
+
+    test('exceeding slop switches to pan synchronously and cancels tap', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.move(1, const Offset(113, 100), 40);
+      expect(h.machine.state, IosCanvasGestureState.singlePan);
+      expect(h.target.ofType('panStart').single.local, const Offset(100, 100));
+      expect(h.target.ofType('panUpdate').single.delta, const Offset(13, 0));
+      expect(h.machine.tapEligible, isFalse);
+      h.move(1, const Offset(120, 100), 60);
+      expect(h.target.ofType('panUpdate').last.delta, const Offset(7, 0));
+      h.up(1, const Offset(120, 100), 80);
+      expect(h.target.ofType('panEnd'), hasLength(1));
+      expect(h.target.ofType('tap'), isEmpty);
+      expect(h.longPressDelays.last, isNull);
+    });
+
+    test('500ms stationary hold starts long press drag with haptic', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(50, 60), 0);
+      h.machine.handleLongPressTimeout();
+      expect(h.machine.state, IosCanvasGestureState.longPressDrag);
+      expect(
+          h.target.ofType('longPressStart').single.local, const Offset(50, 60));
+      expect(h.target.ofType('hapticLongPress'), hasLength(1));
+      h.move(1, const Offset(54, 63), 560);
+      expect(
+          h.target.ofType('longPressUpdate').single.delta, const Offset(4, 3));
+      h.up(1, const Offset(54, 63), 600);
+      expect(h.target.ofType('longPressEnd'), hasLength(1));
+      expect(h.target.ofType('tap'), isEmpty);
+      expect(h.target.ofType('panStart'), isEmpty);
+    });
+
+    test('blocked long press does not start or tap', () {
+      final h = MachineHarness(isAllowed: (_, __) => false);
+      h.down(1, const Offset(50, 60), 0);
+      expect(h.machine.state, IosCanvasGestureState.singlePending);
+      expect(h.machine.tapEligible, isFalse);
+      h.machine.handleLongPressTimeout();
+      expect(h.target.events, isEmpty);
+      h.up(1, const Offset(50, 60), 100);
+      expect(h.target.events, isEmpty);
+      expect(h.machine.state, IosCanvasGestureState.idle);
+    });
+
+    test('tap then press-and-hold uses the hold-drag delay', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.up(1, const Offset(100, 100), 80);
+      expect(h.target.ofType('tap'), hasLength(1));
+
+      h.down(1, const Offset(101, 100), 150);
+      expect(h.longPressDelays.last, IosCanvasGestureConfig.holdDragDelay);
+      expect(h.machine.state, IosCanvasGestureState.singlePending);
+      h.machine.handleLongPressTimeout();
+      expect(h.machine.state, IosCanvasGestureState.longPressDrag);
+      h.move(1, const Offset(110, 100), 460);
+      expect(h.target.ofType('longPressUpdate'), hasLength(1));
+      h.up(1, const Offset(110, 100), 500);
+      expect(h.target.ofType('longPressEnd'), hasLength(1));
+      expect(h.target.ofType('tap'), hasLength(1));
+    });
+
+    test('blocked position keeps two fingers out of motion', () {
+      final h = MachineHarness(isAllowed: (_, __) => false);
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 40);
+      expect(h.machine.state, IosCanvasGestureState.drain);
+      h.move(1, const Offset(100, 120), 60);
+      h.move(2, const Offset(140, 120), 60);
+      expect(h.target.ofType('twoFingerStart'), isEmpty);
+      expect(h.target.ofType('twoFingerUpdate'), isEmpty);
+      h.up(2, const Offset(140, 120), 90);
+      h.up(1, const Offset(100, 120), 110);
+      expect(h.target.ofType('rightClick'), isEmpty);
+      expect(h.target.ofType('tap'), isEmpty);
+    });
+
+    test('disallowed position at up blocks the tap', () {
+      var allowed = true;
+      final h = MachineHarness(isAllowed: (_, __) => allowed);
+      h.down(1, const Offset(10, 10), 0);
+      allowed = false;
+      h.up(1, const Offset(10, 10), 100);
+      expect(h.target.ofType('tap'), isEmpty);
+    });
+
+    test('transform change between down and up cancels the tap', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(10, 10), 0);
+      h.transform = 'v2';
+      h.up(1, const Offset(10, 10), 100);
+      expect(h.target.ofType('tap'), isEmpty);
+    });
+
+    test('second finger cancels pending single tap and ends an active drag',
+        () {
+      var h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      // The second finger arrives too late for a right click, which makes the
+      // two-finger gesture start in motion mode instead.
+      h.down(2, const Offset(160, 100), 150);
+      h.up(2, const Offset(160, 100), 190);
+      h.up(1, const Offset(100, 100), 200);
+      expect(h.target.ofType('tap'), isEmpty);
+      expect(h.target.ofType('rightClick'), isEmpty);
+
+      h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.move(1, const Offset(120, 100), 30);
+      expect(h.machine.state, IosCanvasGestureState.singlePan);
+      h.down(2, const Offset(140, 100), 50);
+      expect(h.target.ofType('panCancel'), hasLength(1));
+      expect(h.target.ofType('panEnd'), isEmpty);
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+    });
+  });
+
+  group('iOS canvas two-finger right click state machine', () {
+    test('second finger up then first finger up', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      expect(h.machine.state, IosCanvasGestureState.twoPending);
+      expect(h.rightClickDelays.last, ms(200));
+
+      h.up(2, const Offset(140, 100), 100);
+      expect(h.target.ofType('rightClick'), isEmpty);
+      expect(h.machine.frozenRightClickMidpoint, const Offset(120, 100));
+      h.up(1, const Offset(100, 100), 150);
+      expect(h.target.ofType('rightClick'), hasLength(1));
+      expect(
+          h.target.ofType('rightClick').single.local, const Offset(120, 100));
+      expect(
+          h.target.ofType('rightClick').single.global, const Offset(120, 200));
+      expect(h.target.ofType('hapticSelection'), hasLength(1));
+      expect(h.machine.state, IosCanvasGestureState.idle);
+    });
+
+    test('first finger up then second finger up uses latest midpoint', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.up(1, const Offset(100, 100), 100);
+      h.up(2, const Offset(140, 100), 160);
+      expect(h.target.ofType('rightClick'), hasLength(1));
+      expect(
+          h.target.ofType('rightClick').single.local, const Offset(120, 100));
+      expect(h.target.ofType('hapticSelection'), hasLength(1));
+    });
+
+    test('frozen midpoint is taken at first up even if last finger moves', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.up(2, const Offset(140, 100), 100);
+      expect(h.machine.frozenRightClickMidpoint, const Offset(120, 100));
+      h.move(1, const Offset(105, 100), 130);
+      h.up(1, const Offset(105, 100), 160);
+      expect(
+          h.target.ofType('rightClick').single.local, const Offset(120, 100));
+    });
+
+    test('small jitter within thresholds still right clicks', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.move(1, const Offset(104, 103), 70);
+      h.move(2, const Offset(143, 102), 80);
+      h.up(2, const Offset(143, 102), 110);
+      h.up(1, const Offset(104, 103), 150);
+      expect(h.target.ofType('rightClick'), hasLength(1));
+      expect(h.target.ofType('rightClick').single.local,
+          const Offset(123.5, 102.5));
+      expect(h.target.ofType('panStart'), isEmpty);
+      expect(h.target.ofType('twoFingerStart'), isEmpty);
+    });
+
+    test('third finger revokes right click immediately', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.down(3, const Offset(120, 130), 70);
+      expect(h.machine.state, IosCanvasGestureState.threeMotion);
+      expect(h.target.ofType('threeFingerStart'), hasLength(1));
+      h.up(3, const Offset(120, 130), 100);
+      h.up(2, const Offset(140, 100), 110);
+      h.up(1, const Offset(100, 100), 120);
+      expect(h.target.ofType('rightClick'), isEmpty);
+      expect(h.target.ofType('hapticSelection'), isEmpty);
+      expect(h.machine.state, IosCanvasGestureState.idle);
+    });
+
+    test('slop violation then return never becomes a right click', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.move(1, const Offset(111, 100), 70);
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+      expect(h.target.ofType('twoFingerStart'), hasLength(1));
+      h.move(1, const Offset(100, 100), 90);
+      h.up(2, const Offset(140, 100), 110);
+      h.up(1, const Offset(100, 100), 130);
+      expect(h.target.ofType('rightClick'), isEmpty);
+      expect(h.target.ofType('tap'), isEmpty);
+    });
+
+    test('centroid drift and span change revoke right click', () {
+      // Centroid drift > 6pt with both fingers moving together.
+      var h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.move(1, const Offset(107, 100), 60);
+      h.move(2, const Offset(147, 100), 70);
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+      h.up(2, const Offset(147, 100), 90);
+      h.up(1, const Offset(107, 100), 100);
+      expect(h.target.ofType('rightClick'), isEmpty);
+
+      // Span change > 8pt without moving the centroid.
+      h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.move(1, const Offset(95, 100), 60);
+      h.move(2, const Offset(145, 100), 70);
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+      h.up(1, const Offset(95, 100), 90);
+      h.up(2, const Offset(145, 100), 100);
+      expect(h.target.ofType('rightClick'), isEmpty);
+    });
+
+    test('second finger too late is not a right click', () {
+      var h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(130, 100), 101);
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+      h.up(2, const Offset(130, 100), 140);
+      h.up(1, const Offset(100, 100), 150);
+      expect(h.target.ofType('rightClick'), isEmpty);
+    });
+
+    test('wide finger separation is still a right click', () {
+      // The 48pt initial-separation cap was not part of the spec.
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(200, 100), 30);
+      expect(h.machine.state, IosCanvasGestureState.twoPending);
+      h.up(2, const Offset(200, 100), 100);
+      h.up(1, const Offset(100, 100), 150);
+      expect(h.target.ofType('rightClick'), hasLength(1));
+      expect(
+          h.target.ofType('rightClick').single.local, const Offset(150, 100));
+    });
+
+    test('total duration over 250ms revokes right click', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.machine.handleRightClickTimeout();
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+      h.up(2, const Offset(140, 100), 260);
+      h.up(1, const Offset(100, 100), 270);
+      expect(h.target.ofType('rightClick'), isEmpty);
+
+      // Even without the timer firing, a late last up is rejected.
+      final h2 = MachineHarness();
+      h2.down(1, const Offset(100, 100), 0);
+      h2.down(2, const Offset(140, 100), 50);
+      h2.up(2, const Offset(140, 100), 100);
+      h2.up(1, const Offset(100, 100), 260);
+      expect(h2.target.ofType('rightClick'), isEmpty);
+    });
+
+    test('cancel and arena loss revoke right click', () {
+      var h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.cancel(1, const Offset(100, 100), 70);
+      h.up(2, const Offset(140, 100), 90);
+      expect(h.target.ofType('rightClick'), isEmpty);
+      expect(h.machine.state, IosCanvasGestureState.idle);
+
+      h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.machine.onArenaRejected(1);
+      expect(h.machine.state, IosCanvasGestureState.drain);
+      h.up(2, const Offset(140, 100), 90);
+      h.up(1, const Offset(100, 100), 100);
+      expect(h.target.ofType('rightClick'), isEmpty);
+      expect(h.target.ofType('tap'), isEmpty);
+      expect(h.target.ofType('hapticSelection'), isEmpty);
+      expect(h.machine.state, IosCanvasGestureState.idle);
+    });
+
+    test('drain after two-finger gesture does not allow a tap until all up',
+        () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.move(1, const Offset(100, 120), 60);
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+      h.up(2, const Offset(140, 100), 80);
+      expect(h.machine.state, IosCanvasGestureState.drain);
+      expect(h.target.ofType('twoFingerEnd'), hasLength(1));
+      h.up(1, const Offset(100, 120), 100);
+      expect(h.target.ofType('tap'), isEmpty);
+      expect(h.machine.state, IosCanvasGestureState.idle);
+    });
+
+    test('two consecutive rounds produce two right clicks and no left events',
+        () {
+      final h = MachineHarness();
+      for (var round = 0; round < 2; round++) {
+        final t = round * 1000;
+        h.down(1, const Offset(100, 100), t);
+        h.down(2, const Offset(140, 100), t + 40);
+        h.up(2, const Offset(140, 100), t + 100);
+        h.up(1, const Offset(100, 100), t + 150);
+      }
+      expect(h.target.ofType('rightClick'), hasLength(2));
+      expect(h.target.ofType('hapticSelection'), hasLength(2));
+      expect(h.target.ofType('tap'), isEmpty);
+      expect(h.target.ofType('panStart'), isEmpty);
+      expect(h.target.ofType('panEnd'), isEmpty);
+      expect(h.target.ofType('longPressStart'), isEmpty);
+      expect(h.target.ofType('twoFingerEnd'), isEmpty);
+    });
+
+    test('first finger up then remaining finger exceeds limits revokes', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 50);
+      h.up(2, const Offset(140, 100), 80);
+      h.move(1, const Offset(89, 100), 100);
+      h.up(1, const Offset(89, 100), 120);
+      expect(h.target.ofType('rightClick'), isEmpty);
+      expect(h.target.ofType('hapticSelection'), isEmpty);
+    });
+
+    test('timeout to twoMotion keeps the current centroid/span baseline', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 40);
+      expect(h.machine.state, IosCanvasGestureState.twoPending);
+      h.machine.handleRightClickTimeout();
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+      expect(h.target.ofType('twoFingerStart').single.local,
+          const Offset(120, 100));
+
+      h.move(1, const Offset(101, 100), 80);
+      final update = h.target.ofType('twoFingerUpdate').single;
+      expect(update.delta, const Offset(0.5, 0));
+      expect(update.local, const Offset(120.5, 100));
+      expect(update.scale, closeTo(0.975, 0.001));
+    });
+
+    test('first finger up then new finger down is two fingers, not three', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 40);
+      h.up(1, const Offset(100, 100), 80);
+      expect(h.machine.rightClickCommitted, isTrue);
+
+      h.down(3, const Offset(170, 100), 100);
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+      expect(h.target.ofType('threeFingerStart'), isEmpty);
+      expect(h.target.ofType('twoFingerStart'), hasLength(1));
+      expect(h.target.ofType('rightClick'), isEmpty);
+
+      h.up(3, const Offset(170, 100), 140);
+      h.up(2, const Offset(140, 100), 160);
+      expect(h.target.ofType('rightClick'), isEmpty);
+      expect(h.target.ofType('threeFingerEnd'), isEmpty);
+      expect(h.machine.state, IosCanvasGestureState.idle);
+    });
+
+    test('second finger down immediately ends a click group', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      expect(h.target.ofType('multiFingerDown'), isEmpty);
+      h.down(2, const Offset(140, 100), 40);
+      expect(h.target.ofType('multiFingerDown'), hasLength(1));
+    });
+
+    test('isAllowed failure keeps two fingers out of twoMotion', () {
+      final h = MachineHarness(isAllowed: (_, __) => false);
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 40);
+      expect(h.machine.state, IosCanvasGestureState.drain);
+      expect(h.target.ofType('twoFingerStart'), isEmpty);
+      h.move(1, const Offset(100, 140), 60);
+      expect(h.target.ofType('twoFingerUpdate'), isEmpty);
+      h.up(2, const Offset(140, 100), 90);
+      h.up(1, const Offset(100, 140), 110);
+      expect(h.machine.state, IosCanvasGestureState.idle);
+    });
+
+    test('second finger, cancel and dispose use cancel, not normal end', () {
+      var h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.move(1, const Offset(120, 100), 30);
+      expect(h.machine.state, IosCanvasGestureState.singlePan);
+      h.down(2, const Offset(140, 100), 50);
+      expect(h.target.ofType('panCancel'), hasLength(1));
+      expect(h.target.ofType('panEnd'), isEmpty);
+
+      h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.move(1, const Offset(120, 100), 30);
+      h.cancel(1, const Offset(120, 100), 50);
+      expect(h.target.ofType('panCancel'), hasLength(1));
+      expect(h.target.ofType('panEnd'), isEmpty);
+
+      h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.machine.handleLongPressTimeout();
+      expect(h.machine.state, IosCanvasGestureState.longPressDrag);
+      h.machine.dispose();
+      expect(h.target.ofType('longPressCancel'), hasLength(1));
+      expect(h.target.ofType('longPressEnd'), isEmpty);
+      expect(h.target.ofType('twoFingerEnd'), isEmpty);
+    });
+  });
+
+  group('iOS canvas click group and ordered sender', () {
+    test('single tap sends anchored move then down/up', () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(
+          const Offset(10.4, 20.6), const Offset(10.4, 200.6), ms(100));
+      await executor.idle;
+      // remotePixelFor divides by 2 and is rounded to an integer pixel.
+      expect(bridge.events, ['pixel 5,10', 'down left', 'up left']);
+    });
+
+    test('double and triple clicks reuse the first anchor', () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(
+          const Offset(10.4, 20.6), const Offset(10.4, 200.6), ms(100));
+      executor.onTap(const Offset(12, 21), const Offset(12, 201), ms(200));
+      executor.onTap(const Offset(9, 19), const Offset(9, 199), ms(300));
+      await executor.idle;
+      expect(executor.clickGroup!.count, 3);
+      expect(bridge.events, [
+        'pixel 5,10',
+        'down left',
+        'up left',
+        'pixel 5,10',
+        'down left',
+        'up left',
+        'pixel 5,10',
+        'down left',
+        'up left',
+      ]);
+    });
+
+    test('far fast tap starts a new group with a new anchor', () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      executor.onTap(const Offset(40, 20), const Offset(40, 200), ms(50));
+      await executor.idle;
+      expect(executor.clickGroup!.count, 1);
+      expect(bridge.events, [
+        'pixel 5,10',
+        'down left',
+        'up left',
+        'pixel 20,10',
+        'down left',
+        'up left',
+      ]);
+    });
+
+    test('click group ends after 300ms gap', () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(301));
+      await executor.idle;
+      expect(executor.clickGroup!.count, 1);
+    });
+
+    test('fourth click is sent immediately without throttling', () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      for (var i = 0; i < 4; i++) {
+        executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(i * 40));
+      }
+      expect(executor.clickGroup!.count, 4);
+      await executor.idle;
+      expect(bridge.events.where((e) => e == 'down left'), hasLength(4));
+      expect(bridge.events.where((e) => e == 'up left'), hasLength(4));
+    });
+
+    test('mouse mode clicks at the current cursor without moving', () async {
+      final bridge = FakeBridge()..touch = false;
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      executor.onTap(const Offset(12, 20), const Offset(12, 200), ms(100));
+      await executor.idle;
+      expect(executor.clickGroup!.count, 2);
+      expect(executor.clickGroup!.firstRemotePixel, isNull);
+      expect(bridge.events, [
+        'down left',
+        'up left',
+        'down left',
+        'up left',
+      ]);
+    });
+
+    test('relative mouse mode only sends buttons', () async {
+      final bridge = FakeBridge()..relative = true;
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      await executor.idle;
+      expect(bridge.events, ['down left', 'up left']);
+    });
+
+    test('transform change or physical input ends the click group', () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      bridge.transform = 'v2';
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(50));
+      await executor.idle;
+      expect(executor.clickGroup!.count, 1);
+
+      IosCanvasClickEpoch.invalidate();
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(100));
+      await executor.idle;
+      expect(executor.clickGroup!.count, 1);
+    });
+
+    test('blocked tap or right click does not enqueue input', () async {
+      final bridge = FakeBridge()
+        ..blockedAt = (local, global) => global.dy > 150;
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      expect(executor.onRightClick(const Offset(10, 20), const Offset(10, 200)),
+          isFalse);
+      await executor.idle;
+      expect(bridge.events, isEmpty);
+    });
+
+    test('pan serializes move -> down -> drag -> up exactly once', () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onPanStart(const Offset(100, 100), const Offset(100, 200));
+      executor.onPanUpdate(
+          const Offset(105, 102), const Offset(105, 202), const Offset(5, 2));
+      executor.onPanEnd(const Offset(105, 102), const Offset(105, 202));
+      // A stray duplicate end must not send another up.
+      executor.onPanEnd(const Offset(105, 102), const Offset(105, 202));
+      await executor.idle;
+      expect(bridge.events, [
+        'move 100.0,100.0',
+        'down left',
+        'pan 5.0,2.0 touch=true',
+        'up left',
+      ]);
+      expect(executor.hasActiveDrag, isFalse);
+    });
+
+    test('quick release before await still releases once', () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onPanStart(const Offset(100, 100), const Offset(100, 200));
+      executor.onPanEnd(const Offset(100, 100), const Offset(100, 200));
+      await executor.idle;
+      expect(bridge.events, [
+        'move 100.0,100.0',
+        'down left',
+        'up left',
+      ]);
+    });
+
+    test('long press drag uses ButtonLease exactly once', () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      expect(
+          executor.onLongPressStart(
+              const Offset(50, 60), const Offset(50, 160)),
+          isTrue);
+      executor.onLongPressUpdate(
+          const Offset(52, 61), const Offset(52, 161), const Offset(2, 1));
+      executor.onLongPressEnd(const Offset(52, 61), const Offset(52, 161));
+      await executor.idle;
+      expect(bridge.events, [
+        'move 50.0,60.0',
+        'down left',
+        'pan 2.0,1.0 touch=true',
+        'up left',
+      ]);
+    });
+
+    test('viewOnly or keyboard permission change releases drag and blocks taps',
+        () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onPanStart(const Offset(100, 100), const Offset(100, 200));
+      await executor.idle;
+      expect(bridge.events, ['move 100.0,100.0', 'down left']);
+      bridge.control = false;
+      executor.onPanUpdate(
+          const Offset(110, 100), const Offset(110, 200), const Offset(10, 0));
+      executor.onPanUpdate(
+          const Offset(120, 100), const Offset(120, 200), const Offset(10, 0));
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(500));
+      await executor.idle;
+      // The pending down is released once; no further moves or clicks.
+      expect(bridge.events, ['move 100.0,100.0', 'down left', 'up left']);
+    });
+
+    test('stale round actions never leak into a new session', () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      // Session round changes before the queued action runs.
+      bridge.round = const IosInputRound(
+        sessionId: 'session-2',
+        sessionGeneration: 2,
+        iosReconnectEpoch: 1,
+        rustConnectionRound: 2,
+      );
+      await executor.idle;
+      expect(bridge.events, isEmpty);
+    });
+
+    test('down sent then session dies does not send up into the new session',
+        () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onPanStart(const Offset(100, 100), const Offset(100, 200));
+      await executor.idle;
+      expect(bridge.events, ['move 100.0,100.0', 'down left']);
+      bridge.round = const IosInputRound(
+        sessionId: 'session-2',
+        sessionGeneration: 2,
+        iosReconnectEpoch: 1,
+        rustConnectionRound: 2,
+      );
+      executor.onPanEnd(const Offset(100, 100), const Offset(100, 200));
+      await executor.idle;
+      expect(bridge.events, ['move 100.0,100.0', 'down left']);
+    });
+
+    test('right click moves to midpoint in touch mode, not in mouse mode',
+        () async {
+      var bridge = FakeBridge();
+      var executor = IosCanvasGestureExecutor(bridge: bridge);
+      expect(
+          executor.onRightClick(const Offset(120, 100), const Offset(120, 200)),
+          isTrue);
+      await executor.idle;
+      expect(bridge.events, [
+        'pixel 60,50',
+        'down right',
+        'up right',
+      ]);
+
+      bridge = FakeBridge()..touch = false;
+      executor = IosCanvasGestureExecutor(bridge: bridge);
+      expect(
+          executor.onRightClick(const Offset(120, 100), const Offset(120, 200)),
+          isTrue);
+      await executor.idle;
+      expect(bridge.events, ['down right', 'up right']);
+    });
+
+    test('actions are strictly serialized, no interleaving across gestures',
+        () async {
+      final bridge = FakeBridge()..moveGate = Completer<void>();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      executor.onTap(const Offset(12, 20), const Offset(12, 200), ms(100));
+      executor.onRightClick(const Offset(120, 100), const Offset(120, 200));
+      await Future<void>.delayed(Duration.zero);
+      // The first action is still suspended in its move; nothing else ran.
+      expect(bridge.events, isEmpty);
+      bridge.moveGate!.complete();
+      bridge.moveGate = null;
+      await executor.idle;
+      expect(bridge.events, [
+        'pixel 5,10',
+        'down left',
+        'up left',
+        'pixel 5,10',
+        'down left',
+        'up left',
+        'pixel 60,50',
+        'down right',
+        'up right',
+      ]);
+    });
+
+    test('right-click blocked by viewOnly or not-ready session', () async {
+      final bridge = FakeBridge()..control = false;
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      expect(
+          executor.onRightClick(const Offset(120, 100), const Offset(120, 200)),
+          isFalse);
+      bridge.control = true;
+      bridge.ready = false;
+      expect(
+          executor.onRightClick(const Offset(120, 100), const Offset(120, 200)),
+          isFalse);
+      bridge.ready = true;
+      bridge.touch = true;
+      bridge.pixelFor = (_) => null;
+      expect(
+          executor.onRightClick(const Offset(120, 100), const Offset(120, 200)),
+          isFalse);
+      await executor.idle;
+      expect(bridge.events, isEmpty);
+    });
+
+    test('late revoke before down stops the drag from pressing', () async {
+      final bridge = FakeBridge()..moveGate = Completer<void>();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onPanStart(const Offset(100, 100), const Offset(100, 200));
+      executor.invalidate();
+      bridge.moveGate!.complete();
+      await executor.idle;
+      expect(bridge.events.where((e) => e.startsWith('down')), isEmpty);
+      expect(bridge.events.where((e) => e.startsWith('up')), isEmpty);
+      expect(executor.hasActiveDrag, isFalse);
+    });
+
+    test('tap suspended in move never sends down after revoke', () async {
+      final bridge = FakeBridge()..moveGate = Completer<void>();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      await Future<void>.delayed(Duration.zero);
+      expect(bridge.events, isEmpty);
+      bridge.control = false;
+      bridge.moveGate!.complete();
+      await executor.idle;
+      expect(bridge.events.where((e) => e.startsWith('down')), isEmpty);
+      expect(bridge.events.where((e) => e.startsWith('up')), isEmpty);
+    });
+
+    test('invalidate during pending move cancels queued taps', () async {
+      final bridge = FakeBridge()..moveGate = Completer<void>();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      executor.onTap(const Offset(12, 20), const Offset(12, 200), ms(100));
+      await Future<void>.delayed(Duration.zero);
+      executor.invalidate();
+      bridge.moveGate!.complete();
+      await executor.idle;
+      expect(bridge.events.where((e) => e.startsWith('down')), isEmpty);
+      expect(bridge.events.where((e) => e.startsWith('up')), isEmpty);
+    });
+
+    test('invalidate cancels a right click suspended in move', () async {
+      final bridge = FakeBridge()..moveGate = Completer<void>();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      expect(
+          executor.onRightClick(const Offset(120, 100), const Offset(120, 200)),
+          isTrue);
+      await Future<void>.delayed(Duration.zero);
+      executor.invalidate();
+      bridge.moveGate!.complete();
+      await executor.idle;
+      expect(bridge.events.where((e) => e.startsWith('down')), isEmpty);
+      expect(bridge.events.where((e) => e.startsWith('up')), isEmpty);
+    });
+
+    test('tap suspended in move never sends down after mode switch', () async {
+      final bridge = FakeBridge()..moveGate = Completer<void>();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      await Future<void>.delayed(Duration.zero);
+      bridge.touch = false;
+      bridge.moveGate!.complete();
+      await executor.idle;
+      expect(bridge.events.where((e) => e.startsWith('down')), isEmpty);
+      expect(bridge.events.where((e) => e.startsWith('up')), isEmpty);
+    });
+
+    test('tap suspended in move never sends down after same-UUID round bump',
+        () async {
+      final bridge = FakeBridge()..moveGate = Completer<void>();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      await Future<void>.delayed(Duration.zero);
+      bridge.round = const IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 2,
+        iosReconnectEpoch: 1,
+        rustConnectionRound: 2,
+      );
+      bridge.moveGate!.complete();
+      await executor.idle;
+      expect(bridge.events, isEmpty);
+    });
+
+    test('tap suspended in move never sends down after dispose', () async {
+      final bridge = FakeBridge()..moveGate = Completer<void>();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      await Future<void>.delayed(Duration.zero);
+      executor.dispose();
+      bridge.moveGate!.complete();
+      await executor.idle;
+      expect(bridge.events.where((e) => e.startsWith('down')), isEmpty);
+      expect(bridge.events.where((e) => e.startsWith('up')), isEmpty);
+    });
+
+    test('down sent then control revoked still releases the lease up',
+        () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onPanStart(const Offset(100, 100), const Offset(100, 200));
+      await executor.idle;
+      expect(bridge.events, ['move 100.0,100.0', 'down left']);
+
+      bridge.control = false;
+      executor.onPanEnd(const Offset(100, 100), const Offset(100, 200));
+      await executor.idle;
+      expect(bridge.events, ['move 100.0,100.0', 'down left', 'up left']);
+      expect(executor.hasActiveDrag, isFalse);
+    });
+
+    test('down sent then canvas occluded still releases the lease up',
+        () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onPanStart(const Offset(100, 100), const Offset(100, 200));
+      await executor.idle;
+      expect(bridge.events, ['move 100.0,100.0', 'down left']);
+
+      bridge.blockedAt = (_, __) => true;
+      executor.onPanUpdate(
+          const Offset(110, 100), const Offset(110, 200), const Offset(10, 0));
+      executor.onPanEnd(const Offset(110, 100), const Offset(110, 200));
+      await executor.idle;
+      expect(bridge.events, ['move 100.0,100.0', 'down left', 'up left']);
+    });
+
+    test('down sent then same-UUID round bump never sends up into new round',
+        () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onPanStart(const Offset(100, 100), const Offset(100, 200));
+      await executor.idle;
+      expect(bridge.events, ['move 100.0,100.0', 'down left']);
+      expect(bridge.roundEvents, ['down left@1']);
+
+      bridge.round = const IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 2,
+        iosReconnectEpoch: 1,
+        rustConnectionRound: 2,
+      );
+      executor.onPanEnd(const Offset(100, 100), const Offset(100, 200));
+      await executor.idle;
+      expect(bridge.events, ['move 100.0,100.0', 'down left']);
+      expect(bridge.roundEvents, ['down left@1']);
+    });
+
+    test('mouse-mode plain pan moves cursor and never presses left', () async {
+      final bridge = FakeBridge()..touch = false;
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onPanStart(const Offset(100, 100), const Offset(100, 200));
+      executor.onPanUpdate(
+          const Offset(105, 100), const Offset(105, 200), const Offset(5, 0));
+      executor.onPanEnd(const Offset(105, 100), const Offset(105, 200));
+      await executor.idle;
+      expect(bridge.events, ['ensureVisible', 'pan 5.0,0.0 touch=false']);
+    });
+
+    test('mouse-mode long press keeps hold-drag left button semantics',
+        () async {
+      final bridge = FakeBridge()..touch = false;
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      expect(
+          executor.onLongPressStart(
+              const Offset(50, 60), const Offset(50, 160)),
+          isTrue);
+      executor.onLongPressUpdate(
+          const Offset(52, 61), const Offset(52, 161), const Offset(2, 1));
+      executor.onLongPressEnd(const Offset(52, 61), const Offset(52, 161));
+      await executor.idle;
+      expect(bridge.events, [
+        'down left',
+        'pan 2.0,1.0 touch=false',
+        'up left',
+      ]);
+    });
+
+    test('floating special hold suppresses canvas button events', () async {
+      final bridge = FakeBridge()
+        ..touch = false
+        ..specialHold = true;
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onPanStart(const Offset(100, 100), const Offset(100, 200));
+      executor.onPanUpdate(
+          const Offset(105, 100), const Offset(105, 200), const Offset(5, 0));
+      executor.onPanEnd(const Offset(105, 100), const Offset(105, 200));
+      await executor.idle;
+      expect(bridge.events, ['pan 5.0,0.0 touch=false']);
+    });
+
+    test('repeated tap re-validates the locked anchor before pressing',
+        () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(0));
+      await executor.idle;
+      expect(bridge.events, ['pixel 5,10', 'down left', 'up left']);
+
+      // The anchor pixel maps back to global (10, 200); cover that point while
+      // keeping the finger position itself uncovered.
+      bridge.blockedAt = (local, global) => global.dx == 10 && global.dy == 200;
+      executor.onTap(const Offset(12, 20), const Offset(12, 200), ms(100));
+      await executor.idle;
+      expect(bridge.events, ['pixel 5,10', 'down left', 'up left']);
+    });
+
+    test('clamped tap pixels use the half-open display range', () {
+      const display = Rect.fromLTWH(0, 0, 1280, 720);
+      const visible = Rect.fromLTWH(0, 0, 1280, 720);
+      expect(
+          clampIosRemotePixelToRect(
+              const Offset(1279.6, 719.9), display, visible),
+          const Offset(1279, 719));
+      expect(
+          clampIosRemotePixelToRect(const Offset(1280, 720), display, visible),
+          const Offset(1279, 719));
+      expect(
+          clampIosRemotePixelToRect(const Offset(-0.5, -0.5), display, visible),
+          const Offset(0, 0));
+    });
+
+    test('fractional display and visible bounds share integer pixel intersection',
+        () {
+      const display = Rect.fromLTWH(0, 0, 1280, 720);
+      const visible = Rect.fromLTWH(0.5, 0.5, 100.2, 50.2);
+      final bounds = iosRemotePixelBounds(display, visible);
+      expect(bounds, isNotNull);
+      expect(bounds!.left, 1);
+      expect(bounds.top, 1);
+      expect(bounds.right, 99);
+      expect(bounds.bottom, 49);
+      expect(
+          clampIosRemotePixelToRect(
+              const Offset(0.4, 0.4), display, visible),
+          const Offset(1, 1));
+      expect(
+          clampIosRemotePixelToRect(
+              const Offset(200, 200), display, visible),
+          const Offset(99, 49));
+      expect(
+          iosRemotePixelBounds(
+              const Rect.fromLTWH(0, 0, 1280, 720),
+              const Rect.fromLTWH(10, 10, 0, 20)),
+          isNull);
+    });
+
+    test('right click rechecks occlusion with the final integer pixel', () async {
+      final bridge = FakeBridge()
+        ..pixelFor = ((_) => const Offset(1279, 719))
+        ..blockedAt = (local, global) =>
+            global.dx == 2558 && global.dy == 1618;
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      expect(
+          executor.onRightClick(
+              const Offset(10, 20), const Offset(10, 200)),
+          isTrue);
+      await executor.idle;
+      expect(bridge.events, isEmpty);
+    });
+
+    test('lifted touch tap is cancelled when physical down confirms duplicate',
+        () async {
+      final bridge = FakeBridge();
+      final queue = IosInputSerialQueue();
+      final executor = IosCanvasGestureExecutor(bridge: bridge, queue: queue);
+      final dedup = IosMouseTouchDedup();
+      final physicalDownGate = Completer<void>();
+
+      // Synthesized touch down is forwarded first.
+      dedup.recordForwardedTouchDown(
+        pointer: 5,
+        position: const Offset(40, 40),
+        timeStamp: ms(200),
+      );
+
+      // The physical mouse down is queued first and waits for its FFI send.
+      queue.enqueue(() async {
+        await physicalDownGate.future;
+        final touch = dedup.matchTouchForMouseDown(
+            position: const Offset(40, 40), timeStamp: ms(210));
+        if (touch != null) {
+          executor.cancelQueuedClickForPointer(touch);
+        }
+      });
+
+      // The synthesized touch lifts while the physical down is still pending,
+      // queueing the touch tap behind it.
+      dedup.releaseTouch(5);
+      executor.onTap(const Offset(40, 40), const Offset(40, 140), ms(220),
+          pointer: 5);
+
+      physicalDownGate.complete();
+      await queue.idle;
+
+      expect(bridge.events.where((e) => e.startsWith('down')), isEmpty);
+      expect(bridge.events.where((e) => e.startsWith('up')), isEmpty);
+    });
+
+    test(
+        'single touch tap waits outside the send queue and mouse-first '
+        'confirmation cancels it before any cursor move', () async {
+      expect(
+        IosCanvasGestureConfig.touchTapDedupWindow,
+        const Duration(milliseconds: 40),
+      );
+      final queue = IosInputSerialQueue();
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(
+        bridge: bridge,
+        queue: queue,
+        touchTapDedupWindow: const Duration(seconds: 5),
+      );
+      final dedup = IosMouseTouchDedup();
+      dedup.recordForwardedTouchDown(
+        pointer: 5,
+        position: const Offset(40, 40),
+        timeStamp: ms(200),
+      );
+
+      executor.onTap(
+        const Offset(40, 40),
+        const Offset(40, 140),
+        ms(220),
+        pointer: 5,
+      );
+      final queueOrder = <String>[];
+      queue.enqueue(() async {
+        queueOrder.add('probe');
+      });
+      await queue.idle;
+      expect(queueOrder, ['probe']);
+      expect(bridge.events, isEmpty);
+
+      final touch = dedup.matchTouchForMouseDown(
+        position: const Offset(40, 40),
+        timeStamp: ms(230),
+      );
+      expect(touch, 5);
+      executor.cancelQueuedClickForPointer(touch!);
+      await executor.idle.timeout(const Duration(milliseconds: 100));
+      expect(bridge.events, isEmpty);
+    });
+
+    test('second and third touch taps commit immediately at the first anchor',
+        () async {
+      final bridge = FakeBridge();
+      final executor = IosCanvasGestureExecutor(
+        bridge: bridge,
+        touchTapDedupWindow: const Duration(seconds: 5),
+      );
+      executor.onTap(const Offset(10, 20), const Offset(10, 200), ms(100),
+          pointer: 1);
+      executor.onTap(const Offset(12, 21), const Offset(12, 201), ms(110),
+          pointer: 2);
+      executor.onTap(const Offset(9, 19), const Offset(9, 199), ms(120),
+          pointer: 3);
+
+      await executor.idle.timeout(const Duration(milliseconds: 100));
+      expect(executor.clickGroup!.count, 3);
+      expect(bridge.events, [
+        'pixel 5,10',
+        'down left',
+        'up left',
+        'pixel 5,10',
+        'down left',
+        'up left',
+        'pixel 5,10',
+        'down left',
+        'up left',
+      ]);
+    });
+
+    test('invalidate and dispose cancel delayed touch taps', () async {
+      final invalidatedBridge = FakeBridge();
+      final invalidated = IosCanvasGestureExecutor(
+        bridge: invalidatedBridge,
+        touchTapDedupWindow: const Duration(seconds: 5),
+      );
+      invalidated.onTap(
+        const Offset(10, 20),
+        const Offset(10, 200),
+        ms(0),
+        pointer: 1,
+      );
+      invalidated.invalidate();
+      await invalidated.idle.timeout(const Duration(milliseconds: 100));
+      expect(invalidatedBridge.events, isEmpty);
+
+      final disposedBridge = FakeBridge();
+      final disposed = IosCanvasGestureExecutor(
+        bridge: disposedBridge,
+        touchTapDedupWindow: const Duration(seconds: 5),
+      );
+      disposed.onTap(
+        const Offset(10, 20),
+        const Offset(10, 200),
+        ms(0),
+        pointer: 2,
+      );
+      disposed.dispose();
+      await disposed.idle.timeout(const Duration(milliseconds: 100));
+      expect(disposedBridge.events, isEmpty);
+    });
+  });
+
+  group('iOS physical mouse planning', () {
+    test('hover A, touch tap B, press at A commits A before down', () async {
+      const a = Offset(30, 40);
+      const b = Offset(300, 400);
+      // A touch tap moved the remote cursor to B while the physical pointer
+      // still hovered at A.
+      var remoteCursor = b;
+      Offset? pressedAt;
+      final sent = <String>[];
+      final steps = planIosMouseDownSteps(
+        position: a,
+        relativeMouseMode: false,
+        previousButtons: 0,
+        buttons: kPrimaryMouseButton,
+      );
+      final ok = await runIosMouseSteps(
+        steps,
+        isRoundAlive: () => true,
+        send: (step) async {
+          if (step.kind == IosMouseStepKind.move) {
+            remoteCursor = step.position!;
+            sent.add('move');
+          } else if (step.kind == IosMouseStepKind.down) {
+            pressedAt = remoteCursor;
+            sent.add('down ${step.button}');
+          }
+          return true;
+        },
+      );
+      expect(ok, isTrue);
+      expect(sent, ['move', 'down left']);
+      expect(pressedAt, a);
+    });
+
+    test('non-canvas pointer move never presses a new button but can release',
+        () {
+      final pressedSteps = planIosMouseMoveSteps(
+        position: const Offset(10, 10),
+        relativeMouseMode: false,
+        previousButtons: kPrimaryMouseButton,
+        buttons: kPrimaryMouseButton | kSecondaryMouseButton,
+        canvasStarted: false,
+        isCommitted: (button) => button == 'left',
+      );
+      expect(pressedSteps.where((s) => s.kind == IosMouseStepKind.down),
+          isEmpty);
+
+      final releasedSteps = planIosMouseMoveSteps(
+        position: const Offset(10, 10),
+        relativeMouseMode: false,
+        previousButtons: kPrimaryMouseButton | kSecondaryMouseButton,
+        buttons: kPrimaryMouseButton,
+        canvasStarted: false,
+        isCommitted: (button) => button == 'right',
+      );
+      expect(releasedSteps.map((s) => s.kind),
+          [IosMouseStepKind.move, IosMouseStepKind.up]);
+      expect(releasedSteps.last.button, 'right');
+    });
+
+    test('relative move reports second-button changes per bit', () {
+      final pressedSteps = planIosMouseMoveSteps(
+        position: const Offset(10, 10),
+        relativeMouseMode: true,
+        previousButtons: kPrimaryMouseButton,
+        buttons: kPrimaryMouseButton | kSecondaryMouseButton,
+        canvasStarted: true,
+        isCommitted: (button) => button == 'left',
+      );
+      expect(pressedSteps.map((s) => s.kind), [IosMouseStepKind.down]);
+      expect(pressedSteps.single.button, 'right');
+
+      final releasedSteps = planIosMouseMoveSteps(
+        position: const Offset(10, 10),
+        relativeMouseMode: true,
+        previousButtons: kPrimaryMouseButton | kSecondaryMouseButton,
+        buttons: kPrimaryMouseButton,
+        canvasStarted: true,
+        isCommitted: (button) => button == 'right',
+      );
+      expect(releasedSteps.map((s) => s.kind), [IosMouseStepKind.up]);
+      expect(releasedSteps.single.button, 'right');
+    });
+
+    test(
+        'relative second button keeps the canvas-started snapshot across a '
+        'synchronous pointer unregister', () async {
+      final queue = IosInputSerialQueue();
+      final gate = Completer<void>();
+      final startedPointers = <int>{7};
+      final canvasStarted = startedPointers.contains(7);
+      List<IosMouseStep>? steps;
+
+      queue.enqueue(() async {
+        await gate.future;
+        steps = planIosMouseMoveSteps(
+          position: const Offset(10, 20),
+          relativeMouseMode: true,
+          previousButtons: kPrimaryMouseButton,
+          buttons: kPrimaryMouseButton | kSecondaryMouseButton,
+          canvasStarted: canvasStarted,
+          isCommitted: (button) => button == 'left',
+        );
+      });
+      startedPointers.remove(7);
+      gate.complete();
+      await queue.idle;
+
+      expect(steps!.map((step) => step.kind), [IosMouseStepKind.down]);
+      expect(steps!.single.button, 'right');
+    });
+
+    test('move failure still releases a committed button and blocks new downs',
+        () async {
+      final steps = planIosMouseMoveSteps(
+        position: const Offset(-10, 20),
+        relativeMouseMode: false,
+        previousButtons: kPrimaryMouseButton,
+        buttons: kSecondaryMouseButton,
+        canvasStarted: true,
+        isCommitted: (button) => button == 'left',
+      );
+      final sent = <String>[];
+      final ok = await runIosMouseSteps(
+        steps,
+        isRoundAlive: () => true,
+        send: (step) async {
+          if (step.kind == IosMouseStepKind.move) return false;
+          sent.add('${step.kind.name} ${step.button}');
+          return true;
+        },
+      );
+
+      expect(ok, isFalse);
+      expect(sent, ['up left']);
+    });
+  });
+
+  group('iOS canvas gesture recognizer arena behavior', () {
+    testWidgets('single tap is recognized as soon as the pointer lifts',
+        (tester) async {
+      final target = RecordingTarget();
+      final recognizer = IosCanvasGestureRecognizer(
+        target: target,
+        isAllowed: (_, __) => true,
+      );
+      await tester.pumpWidget(Directionality(
+        textDirection: TextDirection.ltr,
+        child: RawGestureDetector(
+          behavior: HitTestBehavior.opaque,
+          gestures: <Type, GestureRecognizerFactory>{
+            IosCanvasGestureRecognizer: GestureRecognizerFactoryWithHandlers<
+                IosCanvasGestureRecognizer>(
+              () => recognizer,
+              (_) {},
+            ),
+          },
+          child: const SizedBox(width: 400, height: 400),
+        ),
+      ));
+      final gesture = await tester.startGesture(const Offset(100, 100),
+          kind: PointerDeviceKind.touch);
+      await tester.pump();
+      expect(target.ofType('tap'), isEmpty);
+      await gesture.up();
+      await tester.pump();
+      expect(target.ofType('tap'), hasLength(1));
+      recognizer.dispose();
+    });
+
+    testWidgets('long press timer fires after 500ms', (tester) async {
+      final target = RecordingTarget();
+      final recognizer = IosCanvasGestureRecognizer(
+        target: target,
+        isAllowed: (_, __) => true,
+      );
+      await tester.pumpWidget(Directionality(
+        textDirection: TextDirection.ltr,
+        child: RawGestureDetector(
+          behavior: HitTestBehavior.opaque,
+          gestures: <Type, GestureRecognizerFactory>{
+            IosCanvasGestureRecognizer: GestureRecognizerFactoryWithHandlers<
+                IosCanvasGestureRecognizer>(
+              () => recognizer,
+              (_) {},
+            ),
+          },
+          child: const SizedBox(width: 400, height: 400),
+        ),
+      ));
+      final gesture = await tester.startGesture(const Offset(100, 100));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(recognizer.machine.state, IosCanvasGestureState.longPressDrag);
+      expect(target.ofType('longPressStart'), hasLength(1));
+      expect(target.ofType('hapticLongPress'), hasLength(1));
+      await gesture.up();
+      await tester.pump();
+      expect(target.ofType('longPressEnd'), hasLength(1));
+      recognizer.dispose();
+    });
+
+    testWidgets(
+        'arena loss cleans up and the next tap/right click recover immediately',
+        (tester) async {
+      final target = RecordingTarget();
+      final competitor = _TogglingRecognizer()..eager = true;
+      final recognizer = IosCanvasGestureRecognizer(
+        target: target,
+        isAllowed: (_, __) => true,
+      );
+      await tester.pumpWidget(Directionality(
+        textDirection: TextDirection.ltr,
+        child: RawGestureDetector(
+          behavior: HitTestBehavior.opaque,
+          gestures: <Type, GestureRecognizerFactory>{
+            IosCanvasGestureRecognizer: GestureRecognizerFactoryWithHandlers<
+                IosCanvasGestureRecognizer>(
+              () => recognizer,
+              (_) {},
+            ),
+            _TogglingRecognizer:
+                GestureRecognizerFactoryWithHandlers<_TogglingRecognizer>(
+              () => competitor,
+              (_) {},
+            ),
+          },
+          child: const SizedBox(width: 400, height: 400),
+        ),
+      ));
+
+      // First round: the competitor wins the arena. Our recognizer must drop
+      // the rejected pointer (it will never see that pointer's up) and stay
+      // usable for the next round without a manual up.
+      final lost = await tester.startGesture(const Offset(100, 100),
+          kind: PointerDeviceKind.touch);
+      await tester.pump();
+      expect(recognizer.machine.contactCount, 0);
+      expect(recognizer.machine.state, IosCanvasGestureState.idle);
+      await lost.moveBy(const Offset(30, 0));
+      await lost.up();
+      await tester.pump();
+      expect(target.ofType('tap'), isEmpty);
+      expect(target.ofType('panStart'), isEmpty);
+
+      // Second round: same arena, competitor no longer claims it. An immediate
+      // single tap must work.
+      competitor.eager = false;
+      final tap = await tester.startGesture(const Offset(100, 100),
+          kind: PointerDeviceKind.touch);
+      await tap.up();
+      await tester.pump();
+      expect(target.ofType('tap'), hasLength(1));
+
+      // And an immediate two-finger right click must also work.
+      final f1 = await tester.startGesture(const Offset(100, 100),
+          kind: PointerDeviceKind.touch, pointer: 21);
+      final f2 = await tester.startGesture(const Offset(150, 100),
+          kind: PointerDeviceKind.touch, pointer: 22);
+      await tester.pump();
+      await f2.up();
+      await f1.up();
+      await tester.pump();
+      expect(target.ofType('rightClick'), hasLength(1));
+      expect(recognizer.machine.state, IosCanvasGestureState.idle);
+      expect(recognizer.machine.contactCount, 0);
+      recognizer.dispose();
+    });
+
+    testWidgets('losing the arena during a pan emits no pan side effects',
+        (tester) async {
+      final target = RecordingTarget();
+      final competitor = _TogglingRecognizer()..eager = true;
+      final recognizer = IosCanvasGestureRecognizer(
+        target: target,
+        isAllowed: (_, __) => true,
+      );
+      await tester.pumpWidget(Directionality(
+        textDirection: TextDirection.ltr,
+        child: RawGestureDetector(
+          behavior: HitTestBehavior.opaque,
+          gestures: <Type, GestureRecognizerFactory>{
+            IosCanvasGestureRecognizer: GestureRecognizerFactoryWithHandlers<
+                IosCanvasGestureRecognizer>(
+              () => recognizer,
+              (_) {},
+            ),
+            _TogglingRecognizer:
+                GestureRecognizerFactoryWithHandlers<_TogglingRecognizer>(
+              () => competitor,
+              (_) {},
+            ),
+          },
+          child: const SizedBox(width: 400, height: 400),
+        ),
+      ));
+
+      final lost = await tester.startGesture(const Offset(100, 100),
+          kind: PointerDeviceKind.touch);
+      await lost.moveBy(const Offset(40, 0));
+      await tester.pump();
+      expect(target.ofType('panStart'), isEmpty);
+      expect(target.ofType('panUpdate'), isEmpty);
+      await lost.up();
+      await tester.pump();
+
+      competitor.eager = false;
+      final pan = await tester.startGesture(const Offset(100, 100),
+          kind: PointerDeviceKind.touch);
+      await pan.moveBy(const Offset(40, 0));
+      await tester.pump();
+      expect(target.ofType('panStart'), hasLength(1));
+      expect(target.ofType('panUpdate'), isNotEmpty);
+      await pan.up();
+      await tester.pump();
+      expect(target.ofType('panEnd'), hasLength(1));
+      recognizer.dispose();
+    });
+
+    testWidgets('revokePointer cancels a touch candidate before its up',
+        (tester) async {
+      final target = RecordingTarget();
+      final recognizer = IosCanvasGestureRecognizer(
+        target: target,
+        isAllowed: (_, __) => true,
+      );
+      await tester.pumpWidget(Directionality(
+        textDirection: TextDirection.ltr,
+        child: RawGestureDetector(
+          behavior: HitTestBehavior.opaque,
+          gestures: <Type, GestureRecognizerFactory>{
+            IosCanvasGestureRecognizer: GestureRecognizerFactoryWithHandlers<
+                IosCanvasGestureRecognizer>(
+              () => recognizer,
+              (_) {},
+            ),
+          },
+          child: const SizedBox(width: 400, height: 400),
+        ),
+      ));
+      final gesture = await tester.startGesture(const Offset(100, 100),
+          kind: PointerDeviceKind.touch, pointer: 31);
+      await tester.pump();
+      expect(recognizer.machine.contactCount, 1);
+      expect(recognizer.machine.state, IosCanvasGestureState.singlePending);
+
+      recognizer.revokePointer(31);
+      expect(recognizer.machine.contactCount, 0);
+      expect(recognizer.machine.state, IosCanvasGestureState.idle);
+      await gesture.up();
+      await tester.pump();
+      expect(target.ofType('tap'), isEmpty);
+      recognizer.dispose();
+    });
+
+    testWidgets(
+        'partial lift then remaining rejection recovers tap and right click',
+        (tester) async {
+      final target = RecordingTarget();
+      final competitor = _TogglingRecognizer()..eager = false;
+      final recognizer = IosCanvasGestureRecognizer(
+        target: target,
+        isAllowed: (_, __) => true,
+      );
+      await tester.pumpWidget(Directionality(
+        textDirection: TextDirection.ltr,
+        child: RawGestureDetector(
+          behavior: HitTestBehavior.opaque,
+          gestures: <Type, GestureRecognizerFactory>{
+            IosCanvasGestureRecognizer: GestureRecognizerFactoryWithHandlers<
+                IosCanvasGestureRecognizer>(
+              () => recognizer,
+              (_) {},
+            ),
+            _TogglingRecognizer:
+                GestureRecognizerFactoryWithHandlers<_TogglingRecognizer>(
+              () => competitor,
+              (_) {},
+            ),
+          },
+          child: const SizedBox(width: 400, height: 400),
+        ),
+      ));
+
+      final f1 = await tester.startGesture(const Offset(100, 100),
+          kind: PointerDeviceKind.touch, pointer: 21);
+      final f2 = await tester.startGesture(const Offset(150, 100),
+          kind: PointerDeviceKind.touch, pointer: 22);
+      await tester.pump();
+      await f1.up();
+      await tester.pump();
+      expect(recognizer.machine.rightClickCommitted, isTrue);
+
+      competitor.acceptPointer(22);
+      await tester.pump();
+      expect(recognizer.machine.state, IosCanvasGestureState.idle);
+      expect(recognizer.machine.contactCount, 0);
+      await f2.up();
+      await tester.pump();
+      expect(target.ofType('rightClick'), isEmpty);
+
+      final tap = await tester.startGesture(const Offset(100, 100),
+          kind: PointerDeviceKind.touch, pointer: 31);
+      await tap.up();
+      await tester.pump();
+      expect(target.ofType('tap'), hasLength(1));
+
+      final r1 = await tester.startGesture(const Offset(100, 100),
+          kind: PointerDeviceKind.touch, pointer: 41);
+      final r2 = await tester.startGesture(const Offset(150, 100),
+          kind: PointerDeviceKind.touch, pointer: 42);
+      await tester.pump();
+      await r2.up();
+      await r1.up();
+      await tester.pump();
+      expect(target.ofType('rightClick'), hasLength(1));
+      recognizer.dispose();
+    });
+
+    testWidgets(
+        'two-finger action waits until every pointer has been accepted',
+        (tester) async {
+      final target = RecordingTarget();
+      final recognizer = _ManualArenaRecognizer(
+        target: target,
+        isAllowed: (_, __) => true,
+      );
+      await tester.pumpWidget(const SizedBox());
+      recognizer.addDown(PointerDownEvent(
+        pointer: 1,
+        position: const Offset(100, 100),
+        kind: PointerDeviceKind.touch,
+        timeStamp: ms(0),
+      ));
+      recognizer.addDown(PointerDownEvent(
+        pointer: 2,
+        position: const Offset(150, 100),
+        kind: PointerDeviceKind.touch,
+        timeStamp: ms(40),
+      ));
+      recognizer.acceptPointer(1);
+      recognizer.feed(PointerUpEvent(
+        pointer: 2,
+        position: const Offset(150, 100),
+        kind: PointerDeviceKind.touch,
+        timeStamp: ms(100),
+      ));
+      recognizer.feed(PointerUpEvent(
+        pointer: 1,
+        position: const Offset(100, 100),
+        kind: PointerDeviceKind.touch,
+        timeStamp: ms(150),
+      ));
+      await tester.pump();
+      expect(target.ofType('rightClick'), isEmpty);
+
+      recognizer.acceptPointer(2);
+      await tester.pump();
+      expect(target.ofType('rightClick'), hasLength(1));
+      recognizer.dispose();
+    });
+  });
+
+  group('iOS Magic Mouse touch dedup', () {
+    test('mouse-first matches one synthesized touch once', () {
+      final dedup = IosMouseTouchDedup();
+      dedup.recordForwardedMouseDown(
+        pointer: 7,
+        position: const Offset(100, 100),
+        timeStamp: ms(1000),
+      );
+      expect(
+          dedup.isDuplicateTouch(
+              pointer: 3,
+              position: const Offset(108, 100),
+              timeStamp: ms(1010)),
+          isTrue);
+      // The mouse candidate was consumed: a nearby genuine touch is kept.
+      expect(
+          dedup.isDuplicateTouch(
+              pointer: 4,
+              position: const Offset(108, 100),
+              timeStamp: ms(1012)),
+          isFalse);
+    });
+
+    test('mouse-first ignores far or late touches and is time based', () {
+      final dedup = IosMouseTouchDedup();
+      dedup.recordForwardedMouseDown(
+        pointer: 7,
+        position: const Offset(100, 100),
+        timeStamp: ms(1000),
+      );
+      // Outside the 16pt radius.
+      expect(
+          dedup.isDuplicateTouch(
+              position: const Offset(120, 100), timeStamp: ms(1010)),
+          isFalse);
+      // A real touch far away is never swallowed.
+      expect(
+          dedup.isDuplicateTouch(
+              position: const Offset(300, 300), timeStamp: ms(1010)),
+          isFalse);
+      // Out-of-order event timestamps within the window still match.
+      expect(
+          dedup.isDuplicateTouch(
+              position: const Offset(100, 100), timeStamp: ms(990)),
+          isTrue);
+      dedup.recordForwardedMouseDown(
+        pointer: 7,
+        position: const Offset(100, 100),
+        timeStamp: ms(1000),
+      );
+      // Outside the 40ms window (event timestamps, not wall clock).
+      expect(
+          dedup.isDuplicateTouch(
+              position: const Offset(100, 100), timeStamp: ms(1041)),
+          isFalse);
+    });
+
+    test('synthesized touch only needs the short time window', () {
+      final dedup = IosMouseTouchDedup();
+      dedup.recordForwardedMouseDown(
+        pointer: 1,
+        position: const Offset(10, 10),
+        timeStamp: ms(500),
+      );
+      expect(
+          dedup.isDuplicateTouch(
+              position: const Offset(350, 350),
+              timeStamp: ms(510),
+              synthesized: true),
+          isTrue);
+      expect(
+          dedup.isDuplicateTouch(
+              position: const Offset(350, 350),
+              timeStamp: ms(560),
+              synthesized: true),
+          isFalse);
+    });
+
+    test('touch-first mouse down consumes and revokes the touch candidate', () {
+      final dedup = IosMouseTouchDedup();
+      dedup.recordForwardedTouchDown(
+        pointer: 9,
+        position: const Offset(100, 100),
+        timeStamp: ms(200),
+      );
+      expect(
+        dedup.matchTouchForMouseDown(
+            position: const Offset(104, 100), timeStamp: ms(210)),
+        9,
+      );
+      // One-shot: a subsequent real mouse click is not swallowed.
+      expect(
+        dedup.matchTouchForMouseDown(
+            position: const Offset(104, 100), timeStamp: ms(212)),
+        isNull,
+      );
+    });
+
+    test('touch-first only matches nearby and recent touches', () {
+      final dedup = IosMouseTouchDedup();
+      dedup.recordForwardedTouchDown(
+        pointer: 9,
+        position: const Offset(100, 100),
+        timeStamp: ms(200),
+      );
+      expect(
+        dedup.matchTouchForMouseDown(
+            position: const Offset(140, 100), timeStamp: ms(210)),
+        isNull,
+      );
+      expect(
+        dedup.matchTouchForMouseDown(
+            position: const Offset(100, 100), timeStamp: ms(300)),
+        isNull,
+      );
+    });
+
+    test('mouse up and cancel clear per-pointer pairing state', () {
+      final dedup = IosMouseTouchDedup();
+      expect(dedup.hasForwardedMouseDown, isFalse);
+      dedup.recordForwardedMouseDown(
+        pointer: 3,
+        position: const Offset(1, 1),
+        timeStamp: ms(0),
+      );
+      expect(dedup.hasForwardedMouseDown, isTrue);
+      expect(dedup.consumeMouseUp(4), isFalse);
+      expect(dedup.consumeMouseUp(3), isTrue);
+      expect(dedup.consumeMouseUp(3), isFalse);
+      expect(dedup.hasForwardedMouseDown, isFalse);
+
+      dedup.recordForwardedTouchDown(
+        pointer: 5,
+        position: const Offset(2, 2),
+        timeStamp: ms(10),
+      );
+      dedup.releaseTouch(5);
+      // The touch-first candidate survives the lift so a physical down that
+      // arrives right after can still confirm the duplicate.
+      expect(
+        dedup.matchTouchForMouseDown(
+            position: const Offset(2, 2), timeStamp: ms(12)),
+        5,
+      );
+    });
+
+    test('touch-first candidate expires after the window', () {
+      final dedup = IosMouseTouchDedup();
+      dedup.recordForwardedTouchDown(
+        pointer: 6,
+        position: const Offset(3, 3),
+        timeStamp: ms(100),
+      );
+      dedup.releaseTouch(6);
+      expect(
+        dedup.matchTouchForMouseDown(
+            position: const Offset(3, 3), timeStamp: ms(200)),
+        isNull,
+      );
+    });
+  });
+
+  group('iOS floating button hold', () {
+    test('fast release while syncing the cursor never sends up before down',
+        () async {
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final syncGate = Completer<void>();
+      const round = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 0,
+        rustConnectionRound: 1,
+      );
+      final controller = IosFloatingHoldController(
+        queue: queue,
+        captureRound: () => round,
+        isRoundAlive: (value) => value == round,
+        syncCursorPosition: (value) async {
+          events.add('sync@${value.rustConnectionRound}');
+          await syncGate.future;
+        },
+        tapDown: (value) async {
+          events.add('down@${value.rustConnectionRound}');
+        },
+        tapUp: (value) async {
+          events.add('up@${value.rustConnectionRound}');
+        },
+      );
+
+      controller.startHold();
+      await pumpEventQueue();
+      expect(events, ['sync@1']);
+
+      controller.release();
+      syncGate.complete();
+      await queue.idle;
+
+      expect(events, ['sync@1']);
+      expect(controller.holdActive, isFalse);
+    });
+
+    test('committed hold releases after its down in the serial queue',
+        () async {
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final gate = Completer<void>();
+      const round = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 0,
+        rustConnectionRound: 1,
+      );
+      final controller = IosFloatingHoldController(
+        queue: queue,
+        captureRound: () => round,
+        isRoundAlive: (value) => value == round,
+        syncCursorPosition: (value) async {
+          events.add('sync@${value.rustConnectionRound}');
+          await gate.future;
+        },
+        tapDown: (value) async {
+          events.add('down@${value.rustConnectionRound}');
+        },
+        tapUp: (value) async {
+          events.add('up@${value.rustConnectionRound}');
+        },
+      );
+
+      controller.startHold();
+      await pumpEventQueue();
+      gate.complete();
+      await pumpEventQueue();
+      expect(events, ['sync@1', 'down@1']);
+      expect(controller.holdActive, isTrue);
+
+      controller.release();
+      await queue.idle;
+      expect(events, ['sync@1', 'down@1', 'up@1']);
+      expect(controller.holdActive, isFalse);
+    });
+
+    test('hold rechecks the captured round before sending down', () async {
+      const original = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 0,
+        rustConnectionRound: 1,
+      );
+      const reconnect = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 1,
+        rustConnectionRound: 2,
+      );
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final syncGate = Completer<void>();
+      var current = original;
+      final controller = IosFloatingHoldController(
+        queue: queue,
+        captureRound: () => current,
+        isRoundAlive: (round) => round == current,
+        syncCursorPosition: (round) async {
+          events.add('sync@${round.rustConnectionRound}');
+          await syncGate.future;
+        },
+        tapDown: (round) async {
+          events.add('down@${round.rustConnectionRound}');
+        },
+        tapUp: (round) async {
+          events.add('up@${round.rustConnectionRound}');
+        },
+      );
+
+      controller.startHold();
+      await pumpEventQueue();
+      current = reconnect;
+      syncGate.complete();
+      await queue.idle;
+
+      expect(events, ['sync@1']);
+      expect(controller.holdActive, isFalse);
+    });
+
+    test('committed hold never releases up into a replacement round',
+        () async {
+      const original = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 0,
+        rustConnectionRound: 1,
+      );
+      const reconnect = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 1,
+        rustConnectionRound: 2,
+      );
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      var current = original;
+      final controller = IosFloatingHoldController(
+        queue: queue,
+        captureRound: () => current,
+        isRoundAlive: (round) => round == current,
+        syncCursorPosition: (round) async {
+          events.add('sync@${round.rustConnectionRound}');
+        },
+        tapDown: (round) async {
+          events.add('down@${round.rustConnectionRound}');
+        },
+        tapUp: (round) async {
+          events.add('up@${round.rustConnectionRound}');
+        },
+      );
+
+      controller.startHold();
+      await queue.idle;
+      expect(events, ['sync@1', 'down@1']);
+
+      current = reconnect;
+      controller.release();
+      await queue.idle;
+
+      expect(events, ['sync@1', 'down@1']);
+      expect(controller.holdActive, isFalse);
+    });
+
+    test('quick tap captures its round before the serial queue action',
+        () async {
+      const original = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 0,
+        rustConnectionRound: 1,
+      );
+      const reconnect = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 1,
+        rustConnectionRound: 2,
+      );
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final syncGate = Completer<void>();
+      var current = original;
+      final controller = IosFloatingHoldController(
+        queue: queue,
+        captureRound: () => current,
+        isRoundAlive: (round) => round == current,
+        syncCursorPosition: (round) async {
+          events.add('sync@${round.rustConnectionRound}');
+          await syncGate.future;
+        },
+        tapDown: (round) async {
+          events.add('down@${round.rustConnectionRound}');
+        },
+        tapUp: (round) async {
+          events.add('up@${round.rustConnectionRound}');
+        },
+      );
+
+      final quickTap = controller.quickTap();
+      await pumpEventQueue();
+      current = reconnect;
+      syncGate.complete();
+      await quickTap;
+
+      expect(events, ['sync@1']);
+    });
+
+    test('committed quick tap never releases up into a replacement round',
+        () async {
+      const original = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 0,
+        rustConnectionRound: 1,
+      );
+      const reconnect = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 1,
+        rustConnectionRound: 2,
+      );
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      var current = original;
+      final controller = IosFloatingHoldController(
+        queue: queue,
+        captureRound: () => current,
+        isRoundAlive: (round) => round == current,
+        syncCursorPosition: (round) async {
+          events.add('sync@${round.rustConnectionRound}');
+        },
+        tapDown: (round) async {
+          events.add('down@${round.rustConnectionRound}');
+          current = reconnect;
+        },
+        tapUp: (round) async {
+          events.add('up@${round.rustConnectionRound}');
+        },
+      );
+
+      await controller.quickTap();
+
+      expect(events, ['sync@1', 'down@1']);
+    });
+  });
+}
+
+class _TogglingRecognizer extends OneSequenceGestureRecognizer {
+  bool eager = true;
+
+  void acceptPointer(int pointer) {
+    resolvePointer(pointer, GestureDisposition.accepted);
+  }
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    super.addAllowedPointer(event);
+    if (eager) {
+      resolve(GestureDisposition.accepted);
+    }
+  }
+
+  @override
+  void handleEvent(PointerEvent event) {}
+
+  @override
+  void didStopTrackingLastPointer(int pointer) {}
+
+  @override
+  String get debugDescription => 'toggling';
+
+  @override
+  void acceptGesture(int pointer) {}
+
+  @override
+  void rejectGesture(int pointer) {
+    stopTrackingPointer(pointer);
+  }
+}
+
+class _ManualArenaRecognizer extends IosCanvasGestureRecognizer {
+  _ManualArenaRecognizer({
+    required super.target,
+    required super.isAllowed,
+  });
+
+  void addDown(PointerDownEvent event) => addAllowedPointer(event);
+
+  void feed(PointerEvent event) => handleEvent(event);
+
+  void acceptPointer(int pointer) => acceptGesture(pointer);
+}

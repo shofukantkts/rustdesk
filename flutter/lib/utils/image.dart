@@ -96,12 +96,19 @@ class ImagePainter extends CustomPainter {
     required this.x,
     required this.y,
     required this.scale,
+    this.subpixel = false,
   });
 
   ui.Image? image;
   double x;
   double y;
   double scale;
+  bool subpixel;
+
+  Offset resolveDrawOffset() {
+    if (subpixel) return Offset(x, y);
+    return Offset(x.toInt().toDouble(), y.toInt().toDouble());
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -122,8 +129,7 @@ class ImagePainter extends CustomPainter {
     if (isWeb) {
       paint.filterQuality = FilterQuality.high;
     }
-    canvas.drawImage(
-        image!, Offset(x.toInt().toDouble(), y.toInt().toDouble()), paint);
+    canvas.drawImage(image!, resolveDrawOffset(), paint);
   }
 
   @override
