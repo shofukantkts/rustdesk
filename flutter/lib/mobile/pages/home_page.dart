@@ -64,13 +64,22 @@ class HomePageState extends State<HomePage> {
         bind.mainSetOption(key: 'key', value: _defaultIosHbbsKey);
         bind.mainSetOption(key: 'relay-server', value: '');
       }
-      // One-time migration: mainGetLocalOption returns 'N' (not '') for private
-      // servers, so gate on a dedicated local migration key instead of isEmpty.
-      const migratedKey = 'ios-p2p-defaults-v1';
-      if (bind.mainGetLocalOption(key: migratedKey) != 'Y') {
+      final effectiveServer =
+          (currentServer.isEmpty && currentKey.isEmpty)
+              ? _defaultIosHbbsHost
+              : currentServer;
+      // One-time migration for the built-in OSS hbbs on sgp: it does not run
+      // the TCP KeyExchange required by WebRTC signalling (causing an 18s
+      // READ_TIMEOUT stall before falling back to IPv6 UDP), and the pure TCP
+      // punch branch omits IPv6 candidates. Keep IPv6/UDP punching enabled and
+      // disable WebRTC + TCP punch so the first attempt dials IPv6 directly.
+      const migratedKey = 'ios-p2p-defaults-v2';
+      if (effectiveServer == _defaultIosHbbsHost &&
+          bind.mainGetLocalOption(key: migratedKey) != 'Y') {
         bind.mainSetLocalOption(key: kOptionEnableUdpPunch, value: 'Y');
         bind.mainSetLocalOption(key: kOptionEnableIpv6Punch, value: 'Y');
-        bind.mainSetLocalOption(key: kOptionEnableWebrtc, value: 'Y');
+        bind.mainSetLocalOption(key: kOptionEnableWebrtc, value: 'N');
+        bind.mainSetLocalOption(key: kOptionEnableTcpPunch, value: 'N');
         bind.mainSetLocalOption(key: migratedKey, value: 'Y');
       }
     } catch (_) {}
