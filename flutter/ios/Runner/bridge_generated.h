@@ -379,6 +379,17 @@ void wire_session_send_files(int64_t port_,
                              bool is_remote,
                              bool _is_dir);
 
+void wire_session_send_files_for_round(int64_t port_,
+                                       struct wire_uint_8_list *session_id,
+                                       int32_t act_id,
+                                       struct wire_uint_8_list *path,
+                                       struct wire_uint_8_list *to,
+                                       int32_t file_num,
+                                       bool include_hidden,
+                                       bool is_remote,
+                                       uint64_t expected_round,
+                                       int64_t max_bytes);
+
 void wire_session_set_confirm_override_file(int64_t port_,
                                             struct wire_uint_8_list *session_id,
                                             int32_t act_id,
@@ -560,6 +571,8 @@ void wire_main_http_request(int64_t port_,
                             struct wire_uint_8_list *header);
 
 WireSyncReturn wire_main_get_local_option(struct wire_uint_8_list *key);
+
+void wire_main_get_local_option_raw(int64_t port_, struct wire_uint_8_list *key);
 
 WireSyncReturn wire_main_get_use_texture_render(void);
 
@@ -1124,6 +1137,7 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_session_input_os_password);
     dummy_var ^= ((int64_t) (void*) wire_session_read_remote_dir);
     dummy_var ^= ((int64_t) (void*) wire_session_send_files);
+    dummy_var ^= ((int64_t) (void*) wire_session_send_files_for_round);
     dummy_var ^= ((int64_t) (void*) wire_session_set_confirm_override_file);
     dummy_var ^= ((int64_t) (void*) wire_session_remove_file);
     dummy_var ^= ((int64_t) (void*) wire_session_read_dir_to_remove_recursive);
@@ -1178,6 +1192,7 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_main_resolve_avatar_url);
     dummy_var ^= ((int64_t) (void*) wire_main_http_request);
     dummy_var ^= ((int64_t) (void*) wire_main_get_local_option);
+    dummy_var ^= ((int64_t) (void*) wire_main_get_local_option_raw);
     dummy_var ^= ((int64_t) (void*) wire_main_get_use_texture_render);
     dummy_var ^= ((int64_t) (void*) wire_main_get_env);
     dummy_var ^= ((int64_t) (void*) wire_main_set_env);

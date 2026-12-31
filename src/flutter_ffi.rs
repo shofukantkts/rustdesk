@@ -19,7 +19,7 @@ use hbb_common::{
     ResultType,
 };
 use base::{
-    config::keys,
+    config::{get_local_option_raw, keys},
     fs,
 };
 use std::{
@@ -271,6 +271,7 @@ pub fn session_close(session_id: SessionID) {
         crate::keyboard::release_remote_keys("map");
         session.close_event_stream(session_id);
         session.close();
+        session.release_closing_event_streams();
     }
 }
 
@@ -766,6 +767,7 @@ pub fn session_send_files(
             file_num,
             include_hidden,
             is_remote,
+            None,
         ));
         if !session.send_file_action_for_round(expected_round, data) {
             log::warn!(
@@ -777,6 +779,65 @@ pub fn session_send_files(
             return;
         }
     }
+}
+
+fn send_files_for_round_on_session<T: crate::ui_session_interface::InvokeUiSession>(
+    session: &crate::ui_session_interface::Session<T>,
+    act_id: i32,
+    path: String,
+    to: String,
+    file_num: i32,
+    include_hidden: bool,
+    is_remote: bool,
+    expected_round: u64,
+    max_bytes: i64,
+) -> bool {
+    let Ok(expected_round) = u32::try_from(expected_round) else {
+        return false;
+    };
+    let max_bytes = if max_bytes <= 0 {
+        None
+    } else {
+        Some(max_bytes as u64)
+    };
+    let data = Data::SendFiles((
+        act_id,
+        fs::JobType::Generic.into(),
+        path,
+        to,
+        file_num,
+        include_hidden,
+        is_remote,
+        max_bytes,
+    ));
+    session.send_file_action_for_round(expected_round, data)
+}
+
+pub fn session_send_files_for_round(
+    session_id: SessionID,
+    act_id: i32,
+    path: String,
+    to: String,
+    file_num: i32,
+    include_hidden: bool,
+    is_remote: bool,
+    expected_round: u64,
+    max_bytes: i64,
+) -> bool {
+    sessions::with_session_by_session_id(&session_id, |session| {
+        send_files_for_round_on_session(
+            session,
+            act_id,
+            path,
+            to,
+            file_num,
+            include_hidden,
+            is_remote,
+            expected_round,
+            max_bytes,
+        )
+    })
+    .unwrap_or(false)
 }
 
 pub fn session_set_confirm_override_file(
@@ -1227,6 +1288,10 @@ pub fn main_http_request(url: String, method: String, body: Option<String>, head
 
 pub fn main_get_local_option(key: String) -> SyncReturn<String> {
     SyncReturn(get_local_option(key))
+}
+
+pub fn main_get_local_option_raw(key: String) -> Option<String> {
+    get_local_option_raw(&key)
 }
 
 pub fn main_get_use_texture_render() -> SyncReturn<bool> {
@@ -3191,5 +3256,149 @@ pub mod server_side {
         _class: JClass,
     ) -> jboolean {
         jboolean::from(crate::server::is_clipboard_service_ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flutter::FlutterHandler;
+    use crate::ui_session_interface::Session;
+    use hbb_common::tokio::sync::mpsc;
+
+    #[test]
+    fn session_send_files_for_round_rejects_wrong_round() {
+        let session = Session::<FlutterHandler>::default();
+        *session.server_file_transfer_enabled.write().unwrap() = true;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        *session.sender.write().unwrap() = Some(sender);
+        let round = {
+            let mut state = session.connection_round_state.lock().unwrap();
+            let round = state.new_round();
+            assert!(state.set_connected(round));
+            round
+        };
+
+        assert!(!send_files_for_round_on_session(
+            &session,
+            71,
+            "/local/file".to_owned(),
+            "/remote/file".to_owned(),
+            0,
+            false,
+            true,
+            round as u64 + 1,
+            64,
+        ));
+        assert!(receiver.try_recv().is_err());
+
+        assert!(send_files_for_round_on_session(
+            &session,
+            71,
+            "/local/file".to_owned(),
+            "/remote/file".to_owned(),
+            0,
+            false,
+            true,
+            round as u64,
+            64,
+        ));
+        match receiver.try_recv().expect("accepted data") {
+            Data::SendFiles((id, _, _, _, _, _, _, max_bytes)) => {
+                assert_eq!(id, 71);
+                assert_eq!(max_bytes, Some(64));
+            }
+            _ => panic!("expected SendFiles"),
+        }
+    }
+
+    #[test]
+    fn test_delay_quality_status_uses_explicit_round() {
+        let t = base::message_proto::TestDelay {
+            last_delay: 42,
+            target_bitrate: 1234,
+            from_client: false,
+            ..Default::default()
+        };
+
+        let status = Session::<FlutterHandler>::test_delay_quality_status(&t, 7);
+
+        assert_eq!(status.round, Some(7));
+        assert_eq!(status.delay, Some(42));
+        assert_eq!(status.target_bitrate, Some(1234));
+    }
+
+    #[test]
+    fn session_send_files_for_round_returns_false_after_session_removed() {
+        let session_id = uuid::Uuid::new_v4();
+        let session = Session::<FlutterHandler>::default();
+        session.lc.write().unwrap().initialize(
+            format!("round-gate-peer-{}", session_id),
+            ConnType::DEFAULT_CONN,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        *session.server_file_transfer_enabled.write().unwrap() = true;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        *session.sender.write().unwrap() = Some(sender);
+        let round = {
+            let mut state = session.connection_round_state.lock().unwrap();
+            let round = state.new_round();
+            assert!(state.set_connected(round));
+            round
+        };
+        let session = std::sync::Arc::new(session);
+        sessions::insert_session(session_id, ConnType::DEFAULT_CONN, session);
+
+        assert!(session_send_files_for_round(
+            session_id,
+            72,
+            "/local/file".to_owned(),
+            "/remote/file".to_owned(),
+            0,
+            false,
+            true,
+            round as u64,
+            64,
+        ));
+        assert!(receiver.try_recv().is_ok());
+
+        let _ = sessions::remove_session_by_session_id(&session_id);
+
+        assert!(!session_send_files_for_round(
+            session_id,
+            73,
+            "/local/file".to_owned(),
+            "/remote/file".to_owned(),
+            0,
+            false,
+            true,
+            round as u64,
+            64,
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn main_get_local_option_raw_distinguishes_missing_empty_and_explicit_n() {
+        let key = "wave3a-main-get-local-option-raw-test";
+        let mut options = HashMap::new();
+
+        assert_eq!(base::config::raw_local_option(key, &options), None);
+
+        options.insert(key.to_owned(), String::new());
+        assert_eq!(
+            base::config::raw_local_option(key, &options),
+            Some(String::new())
+        );
+
+        options.insert(key.to_owned(), "N".to_owned());
+        assert_eq!(
+            base::config::raw_local_option(key, &options).as_deref(),
+            Some("N")
+        );
     }
 }

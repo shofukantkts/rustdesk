@@ -432,7 +432,20 @@ class _IosTransferJobState {
   bool dispatchEntered = false;
   bool dispatchInFlight = false;
   bool dispatched = false;
+  bool dispatchUnknown = false;
   bool cancelSubmitted = false;
+}
+
+/// Thrown after an FFI dispatch was entered and failed before its receipt
+/// arrived, so Rust may still have accepted the job.
+class IosTransferDispatchUnknownException implements Exception {
+  const IosTransferDispatchUnknownException(this.cause, [this.stackTrace]);
+
+  final Object cause;
+  final StackTrace? stackTrace;
+
+  @override
+  String toString() => 'IosTransferDispatchUnknownException: $cause';
 }
 
 /// Serializes dispatch and cancellation per
@@ -460,6 +473,17 @@ class IosTransferJobCoordinator {
 
   bool isDispatched(int sessionGeneration, int rustRound, int jobId) =>
       _states[_key(sessionGeneration, rustRound, jobId)]?.dispatched ?? false;
+
+  bool isDispatchUnknown(int sessionGeneration, int rustRound, int jobId) =>
+      _states[_key(sessionGeneration, rustRound, jobId)]?.dispatchUnknown ??
+      false;
+
+  void resolveRejected(int sessionGeneration, int rustRound, int jobId) {
+    final state = _states[_key(sessionGeneration, rustRound, jobId)];
+    if (state != null) {
+      state.dispatchUnknown = false;
+    }
+  }
 
   bool isCancelInFlight(int sessionGeneration, int rustRound, int jobId) =>
       (_pendingCancelKeys[_key(sessionGeneration, rustRound, jobId)] ?? 0) > 0;
@@ -505,6 +529,9 @@ class IosTransferJobCoordinator {
         final dispatched = await send();
         state.dispatched = dispatched;
         return dispatched;
+      } catch (error, stackTrace) {
+        state.dispatchUnknown = true;
+        throw IosTransferDispatchUnknownException(error, stackTrace);
       } finally {
         state.dispatchInFlight = false;
       }
@@ -691,6 +718,32 @@ class IosTransferQueue extends ChangeNotifier
         (record != null && record.cancelRequested);
   }
 
+  @override
+  bool onTransferCancelAck(int jobId, int round) {
+    final record = _records[jobId];
+    if (record == null ||
+        record.rustRound != round ||
+        record.status != IosTransferStatus.inProgress ||
+        record.finalizing ||
+        _queuedDownloadCommits.contains(jobId)) {
+      return false;
+    }
+    final settled = record.copyWith(
+      status: IosTransferStatus.cancelled,
+      finalizing: false,
+      cancelRequested: false,
+    );
+    _records[jobId] = settled;
+    IosDownloadJobRegistry.unregister(jobId, ownerToken: this);
+    _notify();
+    _cleanupTerminalStaging(settled);
+    _syncLiveQueueRegistration();
+    return true;
+  }
+
+  @override
+  bool tracksTransferCancelAck(int jobId) => _records.containsKey(jobId);
+
   bool _isLiveRoundCurrent(IosTransferRecord record) {
     final controller = _jobController;
     final liveGeneration = controller?.currentSessionGeneration;
@@ -705,6 +758,40 @@ class IosTransferQueue extends ChangeNotifier
     required int rustRound,
     required int jobId,
     required Future<void> Function() send,
+  }) {
+    return _dispatchJob(
+      sessionGeneration: sessionGeneration,
+      rustRound: rustRound,
+      jobId: jobId,
+      send: () async {
+        await send();
+        return true;
+      },
+      settleOnRejected: false,
+    );
+  }
+
+  Future<bool> dispatchJobAccepted({
+    required int sessionGeneration,
+    required int rustRound,
+    required int jobId,
+    required Future<bool> Function() send,
+  }) {
+    return _dispatchJob(
+      sessionGeneration: sessionGeneration,
+      rustRound: rustRound,
+      jobId: jobId,
+      send: send,
+      settleOnRejected: true,
+    );
+  }
+
+  Future<bool> _dispatchJob({
+    required int sessionGeneration,
+    required int rustRound,
+    required int jobId,
+    required Future<bool> Function() send,
+    required bool settleOnRejected,
   }) async {
     final record = _records[jobId];
     if (isClosing ||
@@ -739,8 +826,7 @@ class IosTransferQueue extends ChangeNotifier
                 (_dispatchingStagingPaths[stagingPath] ?? 0) + 1;
           }
           try {
-            await send();
-            return true;
+            return await send();
           } finally {
             if (stagingPath != null) {
               _releaseStagingPath(_dispatchingStagingPaths, stagingPath);
@@ -759,7 +845,12 @@ class IosTransferQueue extends ChangeNotifier
       );
       return dispatched;
     } finally {
-      if (!dispatched && isClosing) {
+      final unresolved = _jobCoordinator.isDispatchUnknown(
+        sessionGeneration,
+        rustRound,
+        jobId,
+      );
+      if (!dispatched && !unresolved && (isClosing || settleOnRejected)) {
         _settleUndispatchedJob(jobId, sessionGeneration, rustRound);
         _syncLiveQueueRegistration();
       }
@@ -776,7 +867,35 @@ class IosTransferQueue extends ChangeNotifier
         record.sessionGeneration,
         record.rustRound,
         record.jobId,
-      );
+      ) ||
+      (record.status == IosTransferStatus.inProgress &&
+          _jobCoordinator.isDispatchUnknown(
+            record.sessionGeneration,
+            record.rustRound,
+            record.jobId,
+          ));
+
+  /// Resolves a dispatch that definitely did not reach FFI.
+  void markDispatchRejected(int sessionGeneration, int rustRound, int jobId) {
+    _jobCoordinator.resolveRejected(sessionGeneration, rustRound, jobId);
+    _settleUndispatchedJob(jobId, sessionGeneration, rustRound);
+    _syncLiveQueueRegistration();
+  }
+
+  void _settleRejectedJobProgress(int jobId) {
+    final controller = _jobController;
+    if (controller == null) return;
+    final jobIndex = controller.getJob(jobId);
+    if (jobIndex >= 0) {
+      final job = controller.jobTable[jobIndex];
+      if (job.type == JobType.transfer &&
+          job.state != JobState.done &&
+          job.state != JobState.error) {
+        controller.updateJobStatus(jobId, error: 'cancel', state: JobState.done);
+      }
+    }
+    controller.unregisterTransferConflictJob(jobId);
+  }
 
   bool _isProtectedInFlight(IosTransferRecord record) =>
       _hasEnteredDispatch(record) ||
@@ -803,6 +922,7 @@ class IosTransferQueue extends ChangeNotifier
     );
     _records[jobId] = settled;
     IosDownloadJobRegistry.unregister(jobId, ownerToken: this);
+    _settleRejectedJobProgress(jobId);
     _notify();
     _cleanupTerminalStaging(settled);
   }
@@ -1158,6 +1278,11 @@ class IosTransferQueue extends ChangeNotifier
               record.sessionGeneration,
               record.rustRound,
               record.jobId,
+            ) ||
+            _jobCoordinator.isDispatchUnknown(
+              record.sessionGeneration,
+              record.rustRound,
+              record.jobId,
             )) {
           return true;
         }
@@ -1199,6 +1324,9 @@ class IosTransferQueue extends ChangeNotifier
 
   void _syncLiveQueueRegistration() {
     if (!_disposed && !_sessionClosed) return;
+    if (!_hasPendingInFlightTransfers) {
+      _jobController?.unregisterIosTransferCancelCoordinator(this);
+    }
     if (_hasPendingInFlightTransfers) return;
     if (_hasProtectedUploadStaging) return;
     unawaited(_jobSubscription?.cancel());
@@ -1524,7 +1652,6 @@ class IosTransferQueue extends ChangeNotifier
     if (_sessionClosed) return;
     _sessionClosed = true;
     _closing = true;
-    _jobController?.unregisterIosTransferCancelCoordinator(this);
     var changed = false;
     for (final record in _records.values.toList(growable: false)) {
       if (record.status != IosTransferStatus.inProgress) continue;
@@ -1555,7 +1682,6 @@ class IosTransferQueue extends ChangeNotifier
     if (_disposed) return;
     _disposed = true;
     _closing = true;
-    _jobController?.unregisterIosTransferCancelCoordinator(this);
     final protectedRecords =
         _records.values.where(_isProtectedInFlight).toList(growable: false);
     if (protectedRecords.isEmpty) {
@@ -2566,10 +2692,14 @@ Future<int> dispatchIosDownloadBatch<T>(
   required List<T> jobs,
   required int Function(T job) jobIdOf,
   required String Function(T job) temporaryPathOf,
-  required Future<void> Function(
+  Future<void> Function(
     T job,
     void Function() markSubmitted,
-  ) send,
+  )? send,
+  Future<bool> Function(
+    T job,
+    void Function() markSubmitted,
+  )? sendAccepted,
   required void Function(T job, Object error) onError,
   int Function(T job)? sessionGenerationOf,
   int Function(T job)? rustRoundOf,
@@ -2589,6 +2719,7 @@ Future<int> dispatchIosDownloadBatch<T>(
             jobIdOf(pending),
             error: '下载队列已关闭；已取消本次下载',
           );
+          jobController.unregisterTransferConflictJob(jobIdOf(pending));
           await IosTransferStorage.discardDownloadStaging(
             temporaryPathOf(pending),
           );
@@ -2596,26 +2727,43 @@ Future<int> dispatchIosDownloadBatch<T>(
       }
       continue;
     }
+    final record = queue.recordFor(jobId);
+    final sessionGeneration =
+        sessionGenerationOf?.call(job) ?? record?.sessionGeneration ?? 0;
+    final rustRound = rustRoundOf?.call(job) ?? record?.rustRound ?? 0;
     var submitted = false;
     try {
-      final record = queue.recordFor(jobId);
-      final dispatched = await queue.dispatchJob(
-        sessionGeneration:
-            sessionGenerationOf?.call(job) ?? record?.sessionGeneration ?? 0,
-        rustRound: rustRoundOf?.call(job) ?? record?.rustRound ?? 0,
-        jobId: jobId,
-        send: () => send(job, () {
-          submitted = true;
-        }),
-      );
+      final dispatched = sendAccepted != null
+          ? await queue.dispatchJobAccepted(
+              sessionGeneration: sessionGeneration,
+              rustRound: rustRound,
+              jobId: jobId,
+              send: () => sendAccepted(job, () {
+                submitted = true;
+              }),
+            )
+          : await queue.dispatchJob(
+              sessionGeneration: sessionGeneration,
+              rustRound: rustRound,
+              jobId: jobId,
+              send: () => send!(job, () {
+                submitted = true;
+              }),
+            );
       if (dispatched) started++;
     } catch (error) {
-      onError(job, error);
-      if (!submitted) {
-        IosDownloadJobRegistry.unregister(
-          jobId,
-          ownerToken: queue,
+      if (submitted) {
+        debugPrint(
+          'Download dispatch outcome unknown for job $jobId; keeping staging: $error',
         );
+      } else {
+        final cause = error is IosTransferDispatchUnknownException
+            ? error.cause
+            : error;
+        onError(job, cause);
+        queue.markDispatchRejected(sessionGeneration, rustRound, jobId);
+        jobController.unregisterTransferConflictJob(jobId);
+        IosDownloadJobRegistry.unregister(jobId, ownerToken: queue);
         await IosTransferStorage.discardDownloadStaging(
           temporaryPathOf(job),
         );

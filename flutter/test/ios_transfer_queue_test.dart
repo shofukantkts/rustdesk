@@ -6,11 +6,85 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_transfer_queue.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/ios_download_jobs.dart';
+import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 final _sessionId = UuidValue('00000000-0000-0000-0000-000000000000');
+
+class _ClosedSessionFFI implements FFI {
+  @override
+  bool closed = true;
+  @override
+  int get sessionGeneration => 1;
+  @override
+  final UuidValue sessionId = _sessionId;
+  @override
+  late final FfiModel ffiModel = FfiModel(WeakReference(this));
+  @override
+  late final QualityMonitorModel qualityMonitorModel =
+      QualityMonitorModel(WeakReference(this));
+  @override
+  late final FileModel fileModel = FileModel(WeakReference(this));
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _ReusedSessionFFI implements FFI {
+  @override
+  bool closed = false;
+  @override
+  int sessionGeneration = 1;
+  @override
+  final UuidValue sessionId = _sessionId;
+  @override
+  late final FfiModel ffiModel = FfiModel(WeakReference(this));
+  @override
+  late final QualityMonitorModel qualityMonitorModel =
+      QualityMonitorModel(WeakReference(this));
+  @override
+  late FileModel fileModel = FileModel(WeakReference(this));
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _AckTestCoordinator implements IosTransferCancelCoordinator {
+  _AckTestCoordinator(this.controller, this.jobId, this.round);
+
+  final JobController controller;
+  final int jobId;
+  final int round;
+  int? acknowledgedRound;
+  bool _settled = false;
+
+  @override
+  bool handlesTransferCancel(int jobId) => !_settled && jobId == this.jobId;
+
+  @override
+  Future<void> cancelTransferJob(int jobId) async {}
+
+  @override
+  IosTransferCancelTarget? lockTransferCancel(int jobId) => null;
+
+  @override
+  Future<void> cancelTransferTarget(IosTransferCancelTarget target) async {}
+
+  @override
+  bool isCancelInFlightForJob(int jobId) => false;
+
+  @override
+  bool onTransferCancelAck(int jobId, int round) {
+    if (_settled || jobId != this.jobId || round != this.round) return false;
+    acknowledgedRound = round;
+    _settled = true;
+    controller.unregisterIosTransferCancelCoordinator(this);
+    return true;
+  }
+
+  @override
+  bool tracksTransferCancelAck(int jobId) => !_settled && jobId == this.jobId;
+}
 
 JobController _controller() {
   return JobController(() => _sessionId, () => null);
@@ -1802,10 +1876,91 @@ void main() {
       expect(await staged.exists(), isTrue);
       expect(IosDownloadJobRegistry.lookup(jobId), isNotNull);
       expect(
-        controller.jobTable.firstWhere((item) => item.id == jobId).err,
-        '下载失败：Bad state: transfer start failed',
+        controller.jobTable.firstWhere((item) => item.id == jobId).state,
+        JobState.inProgress,
       );
-      expect(queue.recordFor(jobId)?.status, IosTransferStatus.failed);
+      expect(queue.recordFor(jobId)?.status, IosTransferStatus.inProgress);
+
+      controller.handleJobCancelAck({
+        'name': 'job_cancel_ack',
+        'id': '$jobId',
+        'round': '0',
+      });
+      expect(queue.recordFor(jobId)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(destination.temporaryPath);
+      expect(await staged.exists(), isFalse);
+      expect(IosDownloadJobRegistry.lookup(jobId), isNull);
+    } finally {
+      queue.dispose();
+      messenger.setMockMethodCallHandler(channel, null);
+      await root.delete(recursive: true);
+    }
+  });
+
+  test('batch download false settles JobProgress and conflict batch', () async {
+    final root = await Directory.systemTemp.createTemp('ios_batch_false_');
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final support = Directory(p.join(root.path, 'support'));
+    final documents = Directory(p.join(root.path, 'documents'));
+    await support.create(recursive: true);
+    await documents.create(recursive: true);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'getApplicationDocumentsDirectory':
+          return documents.path;
+        case 'getApplicationSupportDirectory':
+          return support.path;
+      }
+      return null;
+    });
+    final controller = _controller();
+    final queue = IosTransferQueue(jobController: controller);
+    try {
+      const jobId = 302;
+      controller.jobTable.add(
+        _transferJob(id: jobId, totalSize: 10, finishedSize: 0),
+      );
+      controller.registerTransferConflictBatch([jobId]);
+      final destination = await IosTransferStorage.prepareDownload(
+        jobId,
+        'rejected.bin',
+      );
+      final staged = File(destination.temporaryPath);
+      await staged.writeAsString('pending');
+      expect(
+        queue.registerJob(
+          jobId: jobId,
+          direction: IosTransferDirection.download,
+          fileName: destination.fileName,
+          source: '/remote/rejected.bin',
+          target: destination.targetPath,
+          batchId: 12,
+          totalBytes: 10,
+          temporaryPath: destination.temporaryPath,
+        ),
+        isTrue,
+      );
+
+      final started = await dispatchIosDownloadBatch(
+        queue,
+        jobController: controller,
+        jobs: [(jobId: jobId, temporaryPath: destination.temporaryPath)],
+        jobIdOf: (job) => job.jobId,
+        temporaryPathOf: (job) => job.temporaryPath,
+        sendAccepted: (job, markSubmitted) async => false,
+        onError: (_, __) => fail('rejected dispatch must not report unknown'),
+      );
+
+      expect(started, 0);
+      final job = controller.jobTable.firstWhere((item) => item.id == jobId);
+      expect(job.state, JobState.done);
+      expect(job.err, 'cancel');
+      expect(controller.transferConflictBatchId(jobId), isNull);
+      expect(queue.recordFor(jobId)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(destination.temporaryPath);
+      expect(await staged.exists(), isFalse);
     } finally {
       queue.dispose();
       messenger.setMockMethodCallHandler(channel, null);
@@ -3433,6 +3588,428 @@ void main() {
       expect(await File(staged).exists(), isFalse);
       expect(IosTransferQueue.isUploadStagingProtected(staged), isFalse);
       queue.dispose();
+    });
+  });
+
+  group('Wave 3A round-gated dispatch and cancel ack', () {
+    test('rejected dispatch settles immediately and removes upload staging',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final staged = await _stageUploadFixture('dispatch-rejected.bin');
+      final queue = IosTransferQueue(jobController: controller);
+      controller.jobTable.add(_transferJob(id: 981, totalSize: 4));
+      queue.registerJob(
+        jobId: 981,
+        direction: IosTransferDirection.upload,
+        fileName: 'dispatch-rejected.bin',
+        source: staged,
+        target: '/remote/dispatch-rejected.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 3,
+      );
+
+      final dispatched = await queue.dispatchJobAccepted(
+        sessionGeneration: 1,
+        rustRound: 3,
+        jobId: 981,
+        send: () async => false,
+      );
+
+      expect(dispatched, isFalse);
+      expect(queue.recordFor(981)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isFalse);
+      queue.dispose();
+    });
+
+    test('job_cancel_ack with matching id and round releases staging',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final staged = await _stageUploadFixture('cancel-ack.bin');
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (_) async {},
+      );
+      controller.jobTable.add(_transferJob(id: 982, totalSize: 4));
+      controller.registerTransferConflictBatch([982]);
+      queue.registerJob(
+        jobId: 982,
+        direction: IosTransferDirection.upload,
+        fileName: 'cancel-ack.bin',
+        source: staged,
+        target: '/remote/cancel-ack.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 4,
+      );
+      expect(
+        await queue.dispatchJob(
+          sessionGeneration: 1,
+          rustRound: 4,
+          jobId: 982,
+          send: () async {},
+        ),
+        isTrue,
+      );
+
+      await queue.cancelJobById(982);
+      expect(queue.recordFor(982)?.cancelRequested, isTrue);
+      expect(await File(staged).exists(), isTrue);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isTrue);
+
+      controller.handleJobCancelAck({
+        'name': 'job_cancel_ack',
+        'id': '982',
+        'round': '3',
+      });
+      expect(queue.recordFor(982)?.status, IosTransferStatus.inProgress);
+      expect(await File(staged).exists(), isTrue);
+
+      controller.handleJobCancelAck({
+        'name': 'job_cancel_ack',
+        'id': '982',
+        'round': '4',
+      });
+      expect(queue.recordFor(982)?.status, IosTransferStatus.cancelled);
+      expect(queue.recordFor(982)?.cancelRequested, isFalse);
+      final job = controller.jobTable.firstWhere((item) => item.id == 982);
+      expect(job.state, JobState.done);
+      expect(job.err, 'cancel');
+      expect(controller.transferConflictBatchId(982), isNull);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isFalse);
+      queue.dispose();
+    });
+
+    test('old-round cancel ack settles job progress after reconnect', () async {
+      await _enableStagingDirectories();
+      final controller = JobController(
+        () => _sessionId,
+        () => null,
+        currentSessionGeneration: () => 1,
+        currentRustRound: () => 5,
+      );
+      final staged = await _stageUploadFixture('old-round-ack.bin');
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (_) async {},
+      );
+      controller.jobTable.add(_transferJob(id: 983, totalSize: 4));
+      controller.registerTransferConflictBatch([983]);
+      queue.registerJob(
+        jobId: 983,
+        direction: IosTransferDirection.upload,
+        fileName: 'old-round-ack.bin',
+        source: staged,
+        target: '/remote/old-round-ack.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 4,
+      );
+      expect(
+        await queue.dispatchJob(
+          sessionGeneration: 1,
+          rustRound: 4,
+          jobId: 983,
+          send: () async {},
+        ),
+        isTrue,
+      );
+      await queue.cancelJobById(983);
+
+      controller.handleJobCancelAck({
+        'name': 'job_cancel_ack',
+        'id': '983',
+        'round': '4',
+      });
+
+      expect(queue.recordFor(983)?.status, IosTransferStatus.cancelled);
+      final job = controller.jobTable.firstWhere((item) => item.id == 983);
+      expect(job.state, JobState.done);
+      expect(job.err, 'cancel');
+      expect(controller.transferConflictBatchId(983), isNull);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      queue.dispose();
+    });
+
+    test('closed page keeps ack receiver for protected in-flight jobs',
+        () async {
+      await _enableStagingDirectories();
+      var liveRound = 1;
+      final controller = JobController(
+        () => _sessionId,
+        () => null,
+        currentSessionGeneration: () => 1,
+        currentRustRound: () => liveRound,
+      );
+      final staged = await _stageUploadFixture('closed-ack.bin');
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (_) async {},
+      );
+      controller.jobTable.add(_transferJob(id: 984, totalSize: 4));
+      controller.registerTransferConflictBatch([984]);
+      queue.registerJob(
+        jobId: 984,
+        direction: IosTransferDirection.upload,
+        fileName: 'closed-ack.bin',
+        source: staged,
+        target: '/remote/closed-ack.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      expect(
+        await queue.dispatchJob(
+          sessionGeneration: 1,
+          rustRound: 1,
+          jobId: 984,
+          send: () async {},
+        ),
+        isTrue,
+      );
+      await queue.cancelJobById(984);
+      expect(queue.recordFor(984)?.cancelRequested, isTrue);
+
+      queue.dispose();
+      queue.onSessionClosed();
+      expect(queue.recordFor(984)?.status, IosTransferStatus.inProgress);
+      expect(await File(staged).exists(), isTrue);
+      expect(controller.hasIosTransferCancelInFlight(984), isTrue);
+
+      liveRound = 2;
+      controller.handleJobCancelAck({
+        'name': 'job_cancel_ack',
+        'id': '984',
+        'round': '1',
+      });
+
+      expect(queue.recordFor(984)?.status, IosTransferStatus.cancelled);
+      final job = controller.jobTable.firstWhere((item) => item.id == 984);
+      expect(job.state, JobState.done);
+      expect(job.err, 'cancel');
+      expect(controller.transferConflictBatchId(984), isNull);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      expect(controller.hasIosTransferCancelInFlight(984), isFalse);
+    });
+
+    test('closed page defers jobTable clear until the cancel ack settles',
+        () async {
+      await _enableStagingDirectories();
+      var liveRound = 1;
+      final controller = JobController(
+        () => _sessionId,
+        () => null,
+        currentSessionGeneration: () => 1,
+        currentRustRound: () => liveRound,
+      );
+      final staged = await _stageUploadFixture('deferred-clear.bin');
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (_) async {},
+      );
+      controller.jobTable.add(_transferJob(id: 985, totalSize: 4));
+      controller.registerTransferConflictBatch([985]);
+      queue.registerJob(
+        jobId: 985,
+        direction: IosTransferDirection.upload,
+        fileName: 'deferred-clear.bin',
+        source: staged,
+        target: '/remote/deferred-clear.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      expect(
+        await queue.dispatchJob(
+          sessionGeneration: 1,
+          rustRound: 1,
+          jobId: 985,
+          send: () async {},
+        ),
+        isTrue,
+      );
+      await queue.cancelJobById(985);
+
+      queue.dispose();
+      queue.onSessionClosed();
+      controller.clearAfterIosTransferSettlement();
+      expect(controller.jobTable.any((job) => job.id == 985), isTrue);
+      expect(await File(staged).exists(), isTrue);
+
+      liveRound = 2;
+      controller.handleJobCancelAck({
+        'name': 'job_cancel_ack',
+        'id': '985',
+        'round': '1',
+      });
+
+      expect(queue.recordFor(985)?.status, IosTransferStatus.cancelled);
+      expect(controller.jobTable, isEmpty);
+      expect(controller.transferConflictBatchId(985), isNull);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      expect(controller.hasIosTransferCancelInFlight(985), isFalse);
+    });
+
+    test('closed session listener settles unstarted job on exit ack', () async {
+      final ffi = _ClosedSessionFFI();
+      final controller = ffi.fileModel.jobController;
+      final jobId = controller.addTransferJob(
+        Entry()
+          ..name = 'queued.bin'
+          ..path = '/remote/queued.bin'
+          ..entryType = 4
+          ..size = 4,
+        true,
+      );
+      final coordinator = _AckTestCoordinator(controller, jobId, 4);
+      controller.registerIosTransferCancelCoordinator(coordinator);
+
+      // The page has closed and the FFI model is marked closed while the
+      // exiting Rust round still emits the ack for the never-started job.
+      controller.clearAfterIosTransferSettlement();
+      expect(controller.jobTable.any((job) => job.id == jobId), isTrue);
+      expect(ffi.closed, isTrue);
+
+      final listener = ffi.ffiModel.startEventListener(_sessionId, 'peer',
+          generation: 1);
+      await listener({
+        'name': 'job_cancel_ack',
+        'id': '$jobId',
+        'round': '4',
+      });
+
+      expect(coordinator.acknowledgedRound, 4);
+      expect(controller.hasIosTransferCancelInFlight(jobId), isFalse);
+      expect(controller.jobTable, isEmpty);
+    });
+
+    test('closed session listener keeps applying job terminal events',
+        () async {
+      final ffi = _ClosedSessionFFI();
+      final controller = ffi.fileModel.jobController;
+      final doneId = controller.addTransferJob(
+        Entry()
+          ..name = 'done.bin'
+          ..path = '/remote/done.bin'
+          ..entryType = 4
+          ..size = 4,
+        true,
+      );
+      final errorId = controller.addTransferJob(
+        Entry()
+          ..name = 'error.bin'
+          ..path = '/remote/error.bin'
+          ..entryType = 4
+          ..size = 4,
+        true,
+      );
+      final listener = ffi.ffiModel.startEventListener(_sessionId, 'peer',
+          generation: 1);
+
+      await listener({
+        'name': 'job_done',
+        'id': '$doneId',
+        'file_num': '0',
+      });
+      await listener({
+        'name': 'job_error',
+        'id': '$errorId',
+        'err': 'corrupt',
+        'file_num': '0',
+      });
+
+      expect(
+        controller.jobTable.firstWhere((job) => job.id == doneId).state,
+        JobState.done,
+      );
+      expect(
+        controller.jobTable.firstWhere((job) => job.id == errorId).state,
+        JobState.error,
+      );
+    });
+
+    test(
+        'old session stream settles its coordinator after a new generation starts',
+        () async {
+      final ffi = _ReusedSessionFFI();
+      final fileModel = ffi.fileModel;
+      final oldController = fileModel.jobController;
+      final oldJobId = oldController.addTransferJob(
+        Entry()
+          ..name = 'old.bin'
+          ..path = '/remote/old.bin'
+          ..entryType = 4
+          ..size = 4,
+        true,
+      );
+      final oldCoordinator = _AckTestCoordinator(oldController, oldJobId, 4);
+      oldController.registerIosTransferCancelCoordinator(oldCoordinator);
+      oldController.clearAfterIosTransferSettlement();
+      final oldListener = ffi.ffiModel.startEventListener(
+        _sessionId,
+        'peer',
+        generation: 1,
+        jobController: oldController,
+      );
+
+      // A new session starts on the same FFI and FileModel: the production
+      // new-session path binds a fresh JobController for the new generation.
+      ffi.sessionGeneration = 2;
+      fileModel.beginNewSession();
+      expect(identical(ffi.fileModel, fileModel), isTrue);
+      expect(identical(fileModel.jobController, oldController), isFalse);
+      expect(identical(fileModel.localController.jobController, oldController),
+          isFalse);
+      expect(identical(fileModel.remoteController.jobController, oldController),
+          isFalse);
+      final newController = fileModel.jobController;
+      expect(identical(fileModel.localController.jobController, newController),
+          isTrue);
+      expect(identical(fileModel.remoteController.jobController, newController),
+          isTrue);
+      final newJobId = newController.addTransferJob(
+        Entry()
+          ..name = 'new.bin'
+          ..path = '/remote/new.bin'
+          ..entryType = 4
+          ..size = 4,
+        true,
+      );
+
+      // The old stream delivers the exit ACK after the new generation exists.
+      await oldListener({
+        'name': 'job_cancel_ack',
+        'id': '$oldJobId',
+        'round': '4',
+      });
+
+      expect(oldCoordinator.acknowledgedRound, 4);
+      expect(oldController.jobTable, isEmpty);
+      expect(newController.jobTable.map((job) => job.id), [newJobId]);
+      expect(
+        newController.jobTable.first.state,
+        JobState.inProgress,
+        reason: 'the old stream must not settle the new session JobController',
+      );
     });
   });
 }

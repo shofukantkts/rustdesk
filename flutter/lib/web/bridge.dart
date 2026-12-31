@@ -557,6 +557,20 @@ class RustdeskImpl {
         ]));
   }
 
+  Future<bool> sessionSendFilesForRound(
+      {required UuidValue sessionId,
+      required int actId,
+      required String path,
+      required String to,
+      required int fileNum,
+      required bool includeHidden,
+      required bool isRemote,
+      required int expectedRound,
+      required int maxBytes,
+      dynamic hint}) {
+    return Future.value(false);
+  }
+
   Future<void> sessionSetConfirmOverrideFile(
       {required UuidValue sessionId,
       required int actId,
@@ -914,6 +928,10 @@ class RustdeskImpl {
 
   String mainGetLocalOption({required String key, dynamic hint}) {
     return js.context.callMethod('getByName', ['option:local', key]);
+  }
+
+  Future<String?> mainGetLocalOptionRaw({required String key, dynamic hint}) {
+    return Future.value(null);
   }
 
   // Do not return the real environment variables.

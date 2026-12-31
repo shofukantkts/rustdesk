@@ -156,6 +156,82 @@ void main() {
     expect(model.data.loss, '0.0%');
   });
 
+  test('stale same-round ready keeps awaiting the reconnected Rust round', () {
+    final ffi = _FakeFFI();
+    final model = ffi.qualityMonitorModel;
+    final ffiModel = ffi.ffiModel;
+    expect(ffiModel.sessionId, isNotNull);
+
+    ffiModel.handleConnectionReadyEvent({
+      'round': '2',
+      'secure': 'true',
+      'direct': 'true',
+      'stream_type': 'tcp',
+    }, 'peer');
+    expect(ffiModel.rustConnectionRound, 2);
+
+    ffiModel.onSessionReconnectRequested();
+    expect(ffiModel.isIosAwaitingRustReady, isTrue);
+
+    ffiModel.handleConnectionReadyEvent({
+      'round': '2',
+      'secure': 'false',
+      'direct': 'false',
+      'stream_type': 'rdp',
+    }, 'peer');
+    expect(ffiModel.isIosAwaitingRustReady, isTrue);
+    expect(ffiModel.cachedPeerData.streamType, 'tcp');
+
+    model.updateQualityStatus({'round': '2', 'delay': '77'});
+    expect(model.data.delay, isNull);
+
+    ffiModel.handleConnectionReadyEvent({
+      'round': '3',
+      'secure': 'true',
+      'direct': 'false',
+      'stream_type': 'relay',
+    }, 'peer');
+    expect(ffiModel.rustConnectionRound, 3);
+    expect(ffiModel.isIosAwaitingRustReady, isFalse);
+
+    model.updateQualityStatus({'round': '3', 'delay': '18', 'loss': '0.0%'});
+    expect(model.data.delay, '18');
+    expect(model.data.loss, '0.0%');
+  });
+
+  test('quality samples older than the Rust connection round are rejected', () {
+    final ffi = _FakeFFI();
+    final model = ffi.qualityMonitorModel;
+    final ffiModel = ffi.ffiModel;
+    expect(ffiModel.sessionId, isNotNull);
+
+    ffiModel.handleConnectionReadyEvent({
+      'round': '2',
+      'secure': 'true',
+      'direct': 'true',
+      'stream_type': 'tcp',
+    }, 'peer');
+    model.updateQualityStatus({
+      'round': '1',
+      'delay': '99',
+      'loss': '50%',
+      'speed': '9.9Mbps',
+    });
+    expect(model.data.delay, isNull);
+    expect(model.data.loss, isNull);
+    expect(model.data.speed, isNull);
+
+    model.updateQualityStatus({
+      'round': '2',
+      'delay': '18',
+      'loss': '0.0%',
+      'speed': '1.0Mbps',
+    });
+    expect(model.data.delay, '18');
+    expect(model.data.loss, '0.0%');
+    expect(model.data.speed, '1.0Mbps');
+  });
+
   testWidgets('HUD shows a dash when delay and loss samples expired',
       (tester) async {
     final ffi = _FakeFFI();

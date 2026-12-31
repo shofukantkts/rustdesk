@@ -507,6 +507,28 @@ void main() {
       );
     });
 
+    test('migration awaits an async raw local option reader', () async {
+      final store = _FakeServerConfigStore();
+      final migration = IosServerConfigMigration(
+        readOption: (key) => store.options[key] ?? '',
+        readLocalOption: (key) => key == kOptionEnableWebrtc
+            ? (store.localOptions[key] ?? 'N')
+            : (store.localOptions[key] ?? ''),
+        readLocalOptionRaw: (key) async => store.localOptions[key],
+        writeOption: store.writeOption,
+        writeLocalOption: store.writeLocal,
+      );
+
+      final migrated = await migration.ensureDefaultServer();
+
+      expect(migrated, isTrue);
+      expect(store.localOptions[kOptionEnableWebrtc], 'N');
+      expect(
+        store.localOptions[IosServerConfigMigration.p2pMigrationMarkerKey],
+        'Y',
+      );
+    });
+
     test('migration stops when server config changes during a p2p write',
         () async {
       final store = _FakeServerConfigStore();

@@ -132,6 +132,7 @@ pub trait FileManager: Interface {
             file_num,
             include_hidden,
             is_remote,
+            None,
         )));
     }
 

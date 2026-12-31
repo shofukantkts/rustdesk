@@ -5363,7 +5363,7 @@ pub enum Data {
     RejectInsecureConnection,
     Login((String, String, String, bool)),
     Message(Message),
-    SendFiles((i32, JobType, String, String, i32, bool, bool)),
+    SendFiles((i32, JobType, String, String, i32, bool, bool, Option<u64>)),
     RemoveDirAll((i32, String, bool, bool)),
     ConfirmDeleteFiles((i32, i32)),
     SetNoConfirm(i32),

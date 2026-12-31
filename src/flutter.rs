@@ -25,7 +25,7 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
 };
 
@@ -224,17 +224,30 @@ enum RenderType {
 pub struct FlutterHandler {
     // ui session id -> display handler data
     session_handlers: Arc<RwLock<HashMap<SessionID, SessionHandler>>>,
+    // event streams of closed ui sessions kept until the connection round
+    // has finished its local jobs and delivered the final events
+    closing_event_streams: Arc<RwLock<HashMap<SessionID, StreamSink<EventToUI>>>>,
+    // connection rounds of this session that have not finished settling their
+    // local jobs yet; the last one releases closing_event_streams
+    active_io_rounds: Arc<Mutex<HashSet<u32>>>,
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
     connection_round: Arc<AtomicU32>,
     connection_type: Arc<RwLock<Option<(u32, bool, bool, String)>>>,
+    connection_ready_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    recorded_events: Arc<RwLock<Vec<String>>>,
+    #[cfg(test)]
+    closing_event_deliveries: Arc<RwLock<Vec<String>>>,
 }
 
 impl Default for FlutterHandler {
     fn default() -> Self {
         Self {
             session_handlers: Default::default(),
+            closing_event_streams: Default::default(),
+            active_io_rounds: Default::default(),
             display_rgbas: Default::default(),
             peer_info: Default::default(),
             use_texture_render: Arc::new(
@@ -242,6 +255,11 @@ impl Default for FlutterHandler {
             ),
             connection_round: Arc::new(AtomicU32::new(0)),
             connection_type: Default::default(),
+            connection_ready_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            recorded_events: Default::default(),
+            #[cfg(test)]
+            closing_event_deliveries: Default::default(),
         }
     }
 }
@@ -545,6 +563,54 @@ impl SessionHandler {
 }
 
 impl FlutterHandler {
+    fn quality_status_event_fields(status: &QualityStatus) -> Vec<(&'static str, String)> {
+        let mut fields = vec![
+            (
+                "speed",
+                status.speed.as_deref().unwrap_or_default().to_owned(),
+            ),
+            (
+                "fps",
+                serde_json::ser::to_string(&status.fps).unwrap_or_default(),
+            ),
+            (
+                "delay",
+                status.delay.map(|it| it.to_string()).unwrap_or_default(),
+            ),
+            (
+                "target_bitrate",
+                status
+                    .target_bitrate
+                    .map(|it| it.to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                "codec_format",
+                status
+                    .codec_format
+                    .as_ref()
+                    .map(|it| it.to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                "chroma",
+                status.chroma.clone().unwrap_or_default(),
+            ),
+            (
+                "loss",
+                status.loss.clone().unwrap_or_default(),
+            ),
+            (
+                "rx_bytes",
+                status.rx_bytes.map(|it| it.to_string()).unwrap_or_default(),
+            ),
+        ];
+        if let Some(round) = status.round {
+            fields.push(("round", round.to_string()));
+        }
+        fields
+    }
+
     /// Push an event to all the event queues.
     /// An event is stored as json in the event queues.
     ///
@@ -580,7 +646,10 @@ impl FlutterHandler {
         debug_assert!(h.get("name").is_none());
         h.insert("name", json!(name));
         let out = serde_json::ser::to_string(&h).unwrap_or("".to_owned());
-        for (sid, session) in self.session_handlers.read().unwrap().iter() {
+        #[cfg(test)]
+        self.recorded_events.write().unwrap().push(out.clone());
+        let session_handlers = self.session_handlers.read().unwrap();
+        for (sid, session) in session_handlers.iter() {
             let mut push = false;
             if includes.is_empty() {
                 if !excludes.contains(&sid) {
@@ -597,6 +666,97 @@ impl FlutterHandler {
                 }
             }
         }
+        self.push_event_to_closing_streams(&out, includes, excludes);
+    }
+
+    fn push_event_to_closing_streams(
+        &self,
+        out: &str,
+        includes: &[&SessionID],
+        excludes: &[&SessionID],
+    ) {
+        for (sid, stream) in self.closing_event_streams.read().unwrap().iter() {
+            let mut push = false;
+            if includes.is_empty() {
+                if !excludes.contains(&sid) {
+                    push = true;
+                }
+            } else if includes.contains(&sid) {
+                push = true;
+            }
+            if push {
+                stream.add(EventToUI::Event(out.to_owned()));
+                #[cfg(test)]
+                self.closing_event_deliveries
+                    .write()
+                    .unwrap()
+                    .push(out.to_owned());
+            }
+        }
+    }
+
+    /// Drops the event sinks retained for ui sessions closed while the
+    /// connection round was still finishing its local jobs.
+    pub(crate) fn release_closing_event_streams(&self) {
+        let streams: Vec<StreamSink<EventToUI>> = {
+            let rounds = self.active_io_rounds.lock().unwrap();
+            if !rounds.is_empty() {
+                return;
+            }
+            self.closing_event_streams
+                .write()
+                .unwrap()
+                .drain()
+                .map(|(_, stream)| stream)
+                .collect()
+        };
+        for stream in streams {
+            try_send_close_event(&Some(stream));
+        }
+    }
+
+    pub(crate) fn register_active_io_round(&self, round: u32) {
+        self.active_io_rounds.lock().unwrap().insert(round);
+    }
+
+    pub(crate) fn unregister_active_io_round(&self, round: u32) {
+        let is_empty = {
+            let mut rounds = self.active_io_rounds.lock().unwrap();
+            rounds.remove(&round);
+            rounds.is_empty()
+        };
+        if is_empty {
+            self.release_closing_event_streams();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_recorded_events(&self) -> Vec<String> {
+        std::mem::take(&mut *self.recorded_events.write().unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_closing_event_deliveries(&self) -> Vec<String> {
+        std::mem::take(&mut *self.closing_event_deliveries.write().unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_closing_event_stream(&self, session_id: &SessionID) -> bool {
+        self.closing_event_streams
+            .read()
+            .unwrap()
+            .contains_key(session_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_event_stream(
+        &self,
+        session_id: &SessionID,
+        stream: StreamSink<EventToUI>,
+    ) {
+        if let Some(handler) = self.session_handlers.write().unwrap().get_mut(session_id) {
+            handler.event_stream = Some(stream);
+        }
     }
 
     pub(crate) fn close_event_stream(&self, session_id: SessionID) {
@@ -608,6 +768,7 @@ impl FlutterHandler {
     }
 
     fn resend_connection_ready(&self, session_id: &SessionID) {
+        let _guard = self.connection_ready_lock.lock().unwrap();
         let current_round = self.connection_round.load(Ordering::SeqCst);
         let (round, secure, direct, stream_type) =
             match self.connection_type.read().unwrap().clone() {
@@ -733,41 +894,49 @@ impl InvokeUiSession for FlutterHandler {
     fn close_success(&self) {}
 
     fn update_quality_status(&self, status: QualityStatus) {
-        const NULL: String = String::new();
-        self.push_event(
-            "update_quality_status",
-            &[
-                ("speed", &status.speed.map_or(NULL, |it| it)),
-                (
-                    "fps",
-                    &serde_json::ser::to_string(&status.fps).unwrap_or(NULL.to_owned()),
-                ),
-                ("delay", &status.delay.map_or(NULL, |it| it.to_string())),
-                (
-                    "target_bitrate",
-                    &status.target_bitrate.map_or(NULL, |it| it.to_string()),
-                ),
-                (
-                    "codec_format",
-                    &status.codec_format.map_or(NULL, |it| it.to_string()),
-                ),
-                ("chroma", &status.chroma.map_or(NULL, |it| it.to_string())),
-                ("loss", &status.loss.map_or(NULL, |it| it)),
-                (
-                    "rx_bytes",
-                    &status.rx_bytes.map_or(NULL, |it| it.to_string()),
-                ),
-            ],
-            &[],
-        );
+        let fields = Self::quality_status_event_fields(&status);
+        let fields: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
+        self.push_event("update_quality_status", &fields, &[]);
     }
 
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str) {
         let round = self.connection_round.load(Ordering::SeqCst);
+        self.set_connection_type_for_round(
+            round as u64,
+            is_secured,
+            direct,
+            stream_type,
+        );
+    }
+
+    fn set_connection_type_for_round(
+        &self,
+        round: u64,
+        is_secured: bool,
+        direct: bool,
+        stream_type: &str,
+    ) {
+        let Ok(round) = u32::try_from(round) else {
+            return;
+        };
+        let _guard = self.connection_ready_lock.lock().unwrap();
+        let current_round = self.connection_round.load(Ordering::SeqCst);
+        if current_round != round {
+            log::info!(
+                "Flutter drop stale connection_ready: round={} current={}",
+                round,
+                current_round
+            );
+            return;
+        }
         *self.connection_type.write().unwrap() =
             Some((round, is_secured, direct, stream_type.to_owned()));
         log::info!(
-            "Flutter connection_ready: secure={}, direct={}, stream_type={}",
+            "Flutter connection_ready: round={}, secure={}, direct={}, stream_type={}",
+            round,
             is_secured,
             direct,
             stream_type
@@ -785,7 +954,10 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn set_connection_round(&self, round: u32) {
-        self.connection_round.store(round, Ordering::SeqCst);
+        let _guard = self.connection_ready_lock.lock().unwrap();
+        if round > self.connection_round.load(Ordering::SeqCst) {
+            self.connection_round.store(round, Ordering::SeqCst);
+        }
     }
 
     fn set_fingerprint(&self, fingerprint: String) {
@@ -810,6 +982,29 @@ impl InvokeUiSession for FlutterHandler {
             &[("id", &id.to_string()), ("file_num", &file_num.to_string())],
             &[],
         );
+    }
+
+    fn job_cancel_ack(&self, id: i32, round: u32) {
+        self.push_event(
+            "job_cancel_ack",
+            &[
+                ("id", &id.to_string()),
+                ("round", &round.to_string()),
+            ],
+            &[],
+        );
+    }
+
+    fn finish_closing_event_streams(&self) {
+        self.release_closing_event_streams();
+    }
+
+    fn register_io_round(&self, round: u32) {
+        self.register_active_io_round(round);
+    }
+
+    fn unregister_io_round(&self, round: u32) {
+        self.unregister_active_io_round(round);
     }
 
     // unused in flutter
@@ -1545,13 +1740,11 @@ pub fn session_start_(
             } else {
                 log::info!("Session {} start ignored after close", log_session_id);
             }
-        } else if session
-            .connection_round_state
-            .lock()
-            .unwrap()
-            .is_connected()
-        {
-            session.ui_handler.resend_connection_ready(session_id);
+        } else {
+            let connection_round_state = session.connection_round_state.lock().unwrap();
+            if connection_round_state.is_connected() {
+                session.ui_handler.resend_connection_ready(session_id);
+            }
         }
         Ok(())
     } else {
@@ -2218,6 +2411,24 @@ pub mod sessions {
             .cloned()
     }
 
+    /// Runs `f` while the registry lock protects the session registration, so
+    /// concurrent UI session removal cannot interleave with delivery.
+    #[inline]
+    pub fn with_session_by_session_id<R>(
+        id: &SessionID,
+        f: impl FnOnce(&FlutterSession) -> R,
+    ) -> Option<R> {
+        let sessions = SESSIONS.read().unwrap();
+        let session = sessions.values().find(|s| {
+            s.ui_handler
+                .session_handlers
+                .read()
+                .unwrap()
+                .contains_key(id)
+        })?;
+        Some(f(session))
+    }
+
     #[inline]
     pub fn get_session_by_peer_id(peer_id: String, conn_type: ConnType) -> Option<FlutterSession> {
         SESSIONS.read().unwrap().get(&(peer_id, conn_type)).cloned()
@@ -2230,8 +2441,15 @@ pub mod sessions {
             let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
             let remove_ret = write_lock.remove(id);
             match remove_ret {
-                Some(_) => {
+                Some(handler) => {
                     if write_lock.is_empty() {
+                        if let Some(stream) = handler.event_stream {
+                            s.ui_handler
+                                .closing_event_streams
+                                .write()
+                                .unwrap()
+                                .insert(*id, stream);
+                        }
                         remove_peer_key = Some(peer_key.clone());
                     } else {
                         check_remove_unused_displays(None, id, s, &write_lock);
@@ -2466,8 +2684,11 @@ pub mod sessions {
     #[cfg(not(target_os = "ios"))]
     pub fn has_connected_sessions_running(conn_type: ConnType) -> bool {
         SESSIONS.read().unwrap().iter().any(|((_, r#type), s)| {
-            *r#type == conn_type
-                && s.session_handlers.read().unwrap().len() != 0
+            if *r#type != conn_type {
+                return false;
+            }
+            let has_handlers = s.session_handlers.read().unwrap().len() != 0;
+            has_handlers
                 && s.connection_round_state.lock().unwrap().is_connected()
         })
     }
@@ -2536,6 +2757,111 @@ pub(super) mod async_tasks {
         let _res = super::push_global_event(
             super::APP_TYPE_MAIN,
             serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_ready_for_stale_round_is_dropped() {
+        let handler = FlutterHandler::default();
+        handler.set_connection_round(2);
+
+        handler.set_connection_type_for_round(1, true, true, "tcp");
+
+        assert!(handler.connection_type.read().unwrap().is_none());
+
+        handler.set_connection_type_for_round(2, true, false, "relay");
+        assert_eq!(
+            handler.connection_type.read().unwrap().as_ref(),
+            Some(&(2, true, false, "relay".to_owned()))
+        );
+    }
+
+    #[test]
+    fn quality_status_event_fields_include_producer_round() {
+        let status = QualityStatus {
+            round: Some(7),
+            speed: Some("1.0Mbps".to_owned()),
+            ..Default::default()
+        };
+
+        let fields = FlutterHandler::quality_status_event_fields(&status);
+
+        assert!(fields
+            .iter()
+            .any(|(key, value)| *key == "round" && value == "7"));
+        assert!(fields
+            .iter()
+            .any(|(key, value)| *key == "speed" && value == "1.0Mbps"));
+    }
+
+    #[test]
+    fn with_session_by_session_id_holds_registration_lock_until_closure_ends() {
+        let session_id = uuid::Uuid::new_v4();
+        let session: FlutterSession = Arc::new(Session::default());
+        session.lc.write().unwrap().initialize(
+            format!("with-session-peer-{}", session_id),
+            ConnType::DEFAULT_CONN,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        sessions::insert_session(session_id, ConnType::DEFAULT_CONN, session);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let guarded = sessions::with_session_by_session_id(&session_id, |_| {
+            let remove = std::thread::spawn(move || {
+                started_tx.send(()).ok();
+                let _ = sessions::remove_session_by_session_id(&session_id);
+                done_tx.send(()).ok();
+            });
+            started_rx.recv().expect("removal thread started");
+            let removed_while_locked = done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_ok();
+            (removed_while_locked, remove)
+        });
+
+        let (removed_while_locked, remove) = guarded.expect("session present");
+        assert!(!removed_while_locked);
+        remove.join().expect("join removal thread");
+        assert!(sessions::get_session_by_session_id(&session_id).is_none());
+    }
+
+    #[test]
+    fn publish_connection_ready_checks_round_state_not_only_flutter_round() {
+        let session = Session::<FlutterHandler>::default();
+        let round = {
+            let mut state = session.connection_round_state.lock().unwrap();
+            let round = state.new_round();
+            session.ui_handler.set_connection_round(round);
+            round
+        };
+        session.publish_connection_ready_for_round(round, true, true, "tcp");
+        assert_eq!(
+            session.ui_handler.connection_type.read().unwrap().as_ref(),
+            Some(&(round, true, true, "tcp".to_owned()))
+        );
+
+        // Simulate a reconnect that already advanced ConnectionRoundState but
+        // has not yet updated FlutterHandler's round.
+        let next_round = session
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .new_round();
+        assert_eq!(next_round, round + 1);
+        session.publish_connection_ready_for_round(round, true, false, "relay");
+        assert_eq!(
+            session.ui_handler.connection_type.read().unwrap().as_ref(),
+            Some(&(round, true, true, "tcp".to_owned()))
         );
     }
 }

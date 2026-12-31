@@ -677,6 +677,33 @@ pub extern "C" fn wire_session_send_files(
 }
 
 #[no_mangle]
+pub extern "C" fn wire_session_send_files_for_round(
+    port_: i64,
+    session_id: *mut wire_uint_8_list,
+    act_id: i32,
+    path: *mut wire_uint_8_list,
+    to: *mut wire_uint_8_list,
+    file_num: i32,
+    include_hidden: bool,
+    is_remote: bool,
+    expected_round: u64,
+    max_bytes: i64,
+) {
+    wire_session_send_files_for_round_impl(
+        port_,
+        session_id,
+        act_id,
+        path,
+        to,
+        file_num,
+        include_hidden,
+        is_remote,
+        expected_round,
+        max_bytes,
+    )
+}
+
+#[no_mangle]
 pub extern "C" fn wire_session_set_confirm_override_file(
     port_: i64,
     session_id: *mut wire_uint_8_list,
@@ -1097,6 +1124,11 @@ pub extern "C" fn wire_main_get_local_option(
     key: *mut wire_uint_8_list,
 ) -> support::WireSyncReturn {
     wire_main_get_local_option_impl(key)
+}
+
+#[no_mangle]
+pub extern "C" fn wire_main_get_local_option_raw(port_: i64, key: *mut wire_uint_8_list) {
+    wire_main_get_local_option_raw_impl(port_, key)
 }
 
 #[no_mangle]

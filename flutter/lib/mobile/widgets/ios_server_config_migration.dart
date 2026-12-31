@@ -45,7 +45,7 @@ class IosServerConfigMigration {
   IosServerConfigMigration({
     required String Function(String key) readOption,
     required String Function(String key) readLocalOption,
-    String Function(String key)? readLocalOptionRaw,
+    FutureOr<String?> Function(String key)? readLocalOptionRaw,
     required Future<void> Function(String key, String value) writeOption,
     required Future<void> Function(String key, String value) writeLocalOption,
   })  : _readOption = readOption,
@@ -63,7 +63,7 @@ class IosServerConfigMigration {
 
   final String Function(String key) _readOption;
   final String Function(String key) _readLocalOption;
-  final String Function(String key)? _readLocalOptionRaw;
+  final FutureOr<String?> Function(String key)? _readLocalOptionRaw;
   final Future<void> Function(String key, String value) _writeOption;
   final Future<void> Function(String key, String value) _writeLocalOption;
 
@@ -104,11 +104,11 @@ class IosServerConfigMigration {
     return _isExactDefault(config);
   }
 
-  bool _verifyLocalOption(String key, String value) {
+  Future<bool> _verifyLocalOption(String key, String value) async {
     if (!_stillDefault()) return false;
     final rawReader = _readLocalOptionRaw;
     if (rawReader != null) {
-      return rawReader(key) == value;
+      return await rawReader(key) == value;
     }
     if (value == 'N' && _defaultNFallbackKeys.contains(key)) {
       return false;
@@ -179,10 +179,10 @@ class IosServerConfigMigration {
     await _writeLocalOption(kOptionEnableWebrtc, 'N');
     if (!_stillDefault()) return false;
     await _writeLocalOption(kOptionEnableTcpPunch, 'N');
-    if (!_verifyLocalOption(kOptionEnableUdpPunch, 'Y') ||
-        !_verifyLocalOption(kOptionEnableIpv6Punch, 'Y') ||
-        !_verifyLocalOption(kOptionEnableWebrtc, 'N') ||
-        !_verifyLocalOption(kOptionEnableTcpPunch, 'N')) {
+    if (!await _verifyLocalOption(kOptionEnableUdpPunch, 'Y') ||
+        !await _verifyLocalOption(kOptionEnableIpv6Punch, 'Y') ||
+        !await _verifyLocalOption(kOptionEnableWebrtc, 'N') ||
+        !await _verifyLocalOption(kOptionEnableTcpPunch, 'N')) {
       return false;
     }
     await _writeLocalOption(p2pMigrationMarkerKey, 'Y');

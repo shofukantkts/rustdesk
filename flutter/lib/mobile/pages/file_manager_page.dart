@@ -90,6 +90,7 @@ class _FileManagerPageState extends State<FileManagerPage>
   final model = gFFI.fileModel;
   final selectMode = SelectMode.none.obs;
   IosTransferQueue? _iosTransferQueue;
+  late final JobController _jobController;
 
   var showLocal = true;
   bool _sessionRegistered = false;
@@ -123,8 +124,8 @@ class _FileManagerPageState extends State<FileManagerPage>
   DirectoryOptions get currentOptions => currentFileController.options.value;
   final _uniqueKey = UniqueKey();
 
-  IosTransferQueue get iosTransferQueue => _iosTransferQueue ??=
-      IosTransferQueue(jobController: model.jobController);
+  IosTransferQueue get iosTransferQueue =>
+      _iosTransferQueue ??= IosTransferQueue(jobController: _jobController);
 
   Future<T> _runAndroidDocumentPicker<T>(Future<T> Function() action) async {
     gFFI.ffiModel.beginAndroidDocumentPicker();
@@ -299,6 +300,29 @@ class _FileManagerPageState extends State<FileManagerPage>
     if (isIOS) {
       unawaited(_loadIosSortPreferences());
       unawaited(_loadIosFileCapabilities());
+    }
+    widget.sessionToken?.attachPage();
+    _sessionRegistered = gFFI.start(widget.id,
+        isFileTransfer: true,
+        password: widget.password,
+        isSharedPassword: widget.isSharedPassword,
+        forceRelay: widget.forceRelay);
+    _sessionGeneration = gFFI.sessionGeneration;
+    _jobController = model.jobController;
+    if (!_sessionRegistered) {
+      widget.sessionToken?.settleFromPage();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        showToast(translate('Failed'));
+        closeOwnerConnection(
+          isOwnerValid: _ownsCurrentSession,
+          owner: gFFI,
+          id: widget.id,
+        );
+      });
+      return;
+    }
+    if (isIOS) {
       _managedFileChanges =
           IosManagedFileCoordinator.shared.changes.listen((_) {
         if (!mounted) return;
@@ -313,26 +337,6 @@ class _FileManagerPageState extends State<FileManagerPage>
         unawaited(_reconcileIosManagedDownloads());
       });
       unawaited(_reconcileIosManagedDownloads());
-    }
-    widget.sessionToken?.attachPage();
-    _sessionRegistered = gFFI.start(widget.id,
-        isFileTransfer: true,
-        password: widget.password,
-        isSharedPassword: widget.isSharedPassword,
-        forceRelay: widget.forceRelay);
-    _sessionGeneration = gFFI.sessionGeneration;
-    if (!_sessionRegistered) {
-      widget.sessionToken?.settleFromPage();
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        showToast(translate('Failed'));
-        closeOwnerConnection(
-          isOwnerValid: _ownsCurrentSession,
-          owner: gFFI,
-          id: widget.id,
-        );
-      });
-      return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       gFFI.dialogManager.showLoading(translate('Connecting...'),
@@ -390,6 +394,7 @@ class _FileManagerPageState extends State<FileManagerPage>
     _iosTransferQueue?.onSessionClosed();
     final closingSessionId = gFFI.sessionId;
     final closingGeneration = _sessionGeneration;
+    final closingJobController = _jobController;
     final registered = _sessionRegistered;
     final uniqueKey = _uniqueKey;
     final sessionToken = widget.sessionToken;
@@ -399,7 +404,7 @@ class _FileManagerPageState extends State<FileManagerPage>
         if (registered && ownsSession()) {
           try {
             await model.close();
-            model.jobController.clear();
+            closingJobController.clearAfterIosTransferSettlement();
           } catch (error, stack) {
             debugPrint('File model close failed: $error\n$stack');
           }
@@ -961,7 +966,7 @@ class _FileManagerPageState extends State<FileManagerPage>
         ..size = source.size
         ..entryType = source.isDirectory ? 0 : 4;
       final target = PathUtil.join(destination, source.name, isWindows);
-      final jobId = model.jobController.addTransferJob(entry, false);
+      final jobId = _jobController.addTransferJob(entry, false);
       if (replaceJobId != null && index == 0) {
         queue.removeRecord(replaceJobId);
       }
@@ -980,7 +985,7 @@ class _FileManagerPageState extends State<FileManagerPage>
       );
       jobs.add((source: source, jobId: jobId, target: target));
     }
-    model.jobController
+    _jobController
         .registerTransferConflictBatch(jobs.map((item) => item.jobId));
     var started = 0;
     for (final job in jobs) {
@@ -991,11 +996,11 @@ class _FileManagerPageState extends State<FileManagerPage>
             gFFI.ffiModel.rustConnectionRound != startRustRound) {
           throw StateError('会话或连接已变更');
         }
-        final dispatched = await queue.dispatchJob(
+        final dispatched = await queue.dispatchJobAccepted(
           sessionGeneration: sessionGen,
           rustRound: startRustRound,
           jobId: job.jobId,
-          send: () => bind.sessionSendFiles(
+          send: () => bind.sessionSendFilesForRound(
             sessionId: gFFI.sessionId,
             actId: job.jobId,
             path: job.source.path,
@@ -1003,13 +1008,19 @@ class _FileManagerPageState extends State<FileManagerPage>
             fileNum: 0,
             includeHidden: showHidden,
             isRemote: false,
-            isDir: job.source.isDirectory,
+            expectedRound: startRustRound,
+            maxBytes: -1,
           ),
         );
         if (dispatched) started++;
+      } on IosTransferDispatchUnknownException catch (error) {
+        debugPrint(
+          'Upload dispatch outcome unknown for ${job.jobId}; keeping staging: $error',
+        );
       } catch (error) {
         debugPrint('Failed to send ${job.source.name}: $error');
-        model.jobController.updateJobStatus(
+        _jobController.unregisterTransferConflictJob(job.jobId);
+        _jobController.updateJobStatus(
           job.jobId,
           error: '发送失败：$error',
         );
@@ -1044,7 +1055,7 @@ class _FileManagerPageState extends State<FileManagerPage>
         ..path = source.path
         ..size = source.size
         ..entryType = source.isDirectory ? 0 : 4;
-      final jobId = model.jobController.addTransferJob(entry, true);
+      final jobId = _jobController.addTransferJob(entry, true);
       try {
         if (source.isDirectory) {
           throw UnsupportedError('目录下载暂不可用');
@@ -1072,7 +1083,7 @@ class _FileManagerPageState extends State<FileManagerPage>
         );
         if (!registered) {
           await IosTransferStorage.discardDownloadStaging(temporaryPath);
-          model.jobController.updateJobStatus(
+          _jobController.updateJobStatus(
             jobId,
             error: '下载队列已关闭；已取消本次下载',
           );
@@ -1081,7 +1092,7 @@ class _FileManagerPageState extends State<FileManagerPage>
               await IosTransferStorage.discardDownloadStaging(
                 pending.temporaryPath,
               );
-              model.jobController.updateJobStatus(
+              _jobController.updateJobStatus(
                 pending.jobId,
                 error: '下载队列已关闭；已取消本次下载',
               );
@@ -1101,7 +1112,7 @@ class _FileManagerPageState extends State<FileManagerPage>
       } catch (error) {
         prepareFailed++;
         debugPrint('Failed to prepare download ${source.name}: $error');
-        model.jobController.updateJobStatus(
+        _jobController.updateJobStatus(
           jobId,
           error: source.isDirectory
               ? '目录下载暂不可用；将在下一阶段通过独立暂存与原子发布接入'
@@ -1109,17 +1120,17 @@ class _FileManagerPageState extends State<FileManagerPage>
         );
       }
     }
-    model.jobController
+    _jobController
         .registerTransferConflictBatch(jobs.map((item) => item.jobId));
     final started = await dispatchIosDownloadBatch(
       queue,
-      jobController: model.jobController,
+      jobController: _jobController,
       jobs: jobs,
       jobIdOf: (job) => job.jobId,
       temporaryPathOf: (job) => job.temporaryPath,
       sessionGenerationOf: (_) => sessionGen,
       rustRoundOf: (_) => startRustRound,
-      send: (job, markSubmitted) async {
+      sendAccepted: (job, markSubmitted) async {
         if (gFFI.closed ||
             gFFI.sessionGeneration != sessionGen ||
             gFFI.ffiModel.iosReconnectEpoch != epoch ||
@@ -1127,7 +1138,7 @@ class _FileManagerPageState extends State<FileManagerPage>
           throw StateError('会话或连接已变更');
         }
         markSubmitted();
-        await bind.sessionSendFiles(
+        return await bind.sessionSendFilesForRound(
           sessionId: gFFI.sessionId,
           actId: job.jobId,
           path: job.source.path,
@@ -1135,12 +1146,13 @@ class _FileManagerPageState extends State<FileManagerPage>
           fileNum: 0,
           includeHidden: false,
           isRemote: true,
-          isDir: job.source.isDirectory,
+          expectedRound: startRustRound,
+          maxBytes: -1,
         );
       },
       onError: (job, error) {
         debugPrint('Failed to download ${job.source.name}: $error');
-        model.jobController.updateJobStatus(
+        _jobController.updateJobStatus(
           job.jobId,
           error: '下载失败：$error',
         );
@@ -1602,7 +1614,7 @@ class _FileManagerPageState extends State<FileManagerPage>
   Widget? bottomSheet() {
     return Obx(() {
       final selectedItems = getActiveSelectedItems();
-      final jobTable = model.jobController.jobTable;
+      final jobTable = _jobController.jobTable;
 
       final localLabel = selectedItems?.isLocal == null
           ? ""
@@ -1742,7 +1754,7 @@ class _FileManagerPageState extends State<FileManagerPage>
             title: translate("Waiting"),
             text: "${readableFileSize(activeJob.speed)}/s",
             onCanceled: () {
-              model.jobController.cancelJob(activeJob.id);
+              _jobController.cancelJob(activeJob.id);
               jobTable.clear();
             },
           );

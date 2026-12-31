@@ -25,6 +25,8 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+// Do not let a stalled peer stream hold up local transfer cleanup or the cancel ack.
+const CANCEL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -61,7 +63,7 @@ use hbb_common::{
 use hbb_common::{tokio::sync::Mutex as TokioMutex, ResultType};
 use scrap::CodecFormat;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     num::NonZeroI64,
     path::PathBuf,
@@ -98,6 +100,9 @@ pub struct Remote<T: InvokeUiSession> {
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
     sent_close_reason: bool,
+    stream_aborted: bool,
+    terminated_jobs: HashSet<i32>,
+    exit_acked_jobs: HashSet<i32>,
 }
 
 #[derive(Default)]
@@ -154,11 +159,30 @@ impl<T: InvokeUiSession> Remote<T> {
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
+            stream_aborted: false,
+            terminated_jobs: HashSet::new(),
+            exit_acked_jobs: HashSet::new(),
         }
     }
 
     pub(crate) fn is_round_current(&self) -> bool {
         self.handler.is_round_current(self.round)
+    }
+
+    fn is_terminated_job(&self, id: i32) -> bool {
+        self.terminated_jobs.contains(&id)
+    }
+
+    fn ack_exiting_job_ids(&mut self, ids: impl IntoIterator<Item = i32>) {
+        let mut ids: Vec<i32> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            if self.is_terminated_job(id) || !self.exit_acked_jobs.insert(id) {
+                continue;
+            }
+            self.handler.job_cancel_ack(id, self.round);
+        }
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
@@ -201,6 +225,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.handler.get_id(),
                 round
             );
+            self.finish_local_jobs_on_exit().await;
             return;
         }
         match Client::start(
@@ -228,6 +253,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.handler.lc.read().unwrap().session_id,
                         round
                     );
+                    self.finish_local_jobs_on_exit().await;
                     self.handle_disconnected(round);
                     return;
                 }
@@ -239,11 +265,16 @@ impl<T: InvokeUiSession> Remote<T> {
                     .unwrap()
                     .set_connected(round)
                 {
+                    self.finish_local_jobs_on_exit().await;
                     self.handle_disconnected(round);
                     return;
                 }
-                self.handler
-                    .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
+                self.handler.publish_connection_ready_for_round(
+                    self.round,
+                    is_secured,
+                    direct,
+                    stream_type,
+                ); // flutter -> connection_ready
                 log::info!(
                     "P2P connection established: peer={}, round={}, stream_type={}, direct={}, secure={}, server_signed_pk_verified={}",
                     self.handler.get_id(),
@@ -267,10 +298,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     if kcp.is_some() {
                         tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
                     }
+                    self.finish_local_jobs_on_exit().await;
                     self.handle_disconnected(round);
                     return;
                 }
                 if !self.is_round_current() {
+                    self.finish_local_jobs_on_exit().await;
                     self.handle_disconnected(round);
                     return;
                 }
@@ -475,6 +508,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 chroma,
                                 codec_format,
                                 loss,
+                                round: Some(self.round),
                                 ..Default::default()
                             });
                         }
@@ -485,7 +519,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 if let Some(s) = self.stop_voice_call_sender.take() {
                     s.send(()).ok();
                 }
-                if !self.sent_close_reason {
+                if !self.sent_close_reason && !self.stream_aborted {
                     let send_ui_close = {
                         let state = self.handler.connection_round_state.lock().unwrap();
                         self.established && state.is_round_gt(round)
@@ -494,7 +528,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.send_close_reason(&mut peer, "ui_data_close").await;
                     }
                 }
-                if kcp.is_some() {
+                if kcp.is_some() && !self.stream_aborted {
                     // Attempted rather than skipped even here: if the loss was one-way the peer
                     // does get it, and drops its side instead of waiting out its own timeout.
                     if peer_gone {
@@ -513,8 +547,60 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
         }
+        self.finish_local_jobs_on_exit().await;
         let _ = self.sync_jobs_status_to_local().await;
         self.handle_disconnected(round);
+    }
+
+    /// Drains and closes the remaining write streams before announcing that
+    /// every local job tracked by this round has stopped.
+    async fn finish_local_jobs_on_exit(&mut self) {
+        self.receiver.close();
+        for job in self.write_jobs.iter_mut() {
+            if let Err(err) = job.close_write_stream().await {
+                log::warn!(
+                    "Failed to close write stream for job {} on exit: {}",
+                    job.id(),
+                    err
+                );
+            }
+        }
+        let mut ids: Vec<i32> = self
+            .write_jobs
+            .iter()
+            .chain(self.read_jobs.iter())
+            .map(|job| job.id())
+            .collect();
+        ids.extend(self.remove_jobs.keys().copied());
+        while let Some(data) = self.receiver.recv().await {
+            if let Data::SendFiles((id, ..)) = data {
+                ids.push(id);
+            }
+        }
+        self.ack_exiting_job_ids(ids);
+        self.handler.ui_handler.finish_closing_event_streams();
+    }
+
+    /// Returns false after terminating a bounded job whose pending writes could
+    /// not be drained, so partial files are never published as successful.
+    async fn close_bounded_write_job_for_done(&mut self, id: i32, file_num: i32) -> bool {
+        let Some(job) = fs::get_job(id, &mut self.write_jobs) else {
+            return true;
+        };
+        if job.max_bytes.is_none() {
+            return true;
+        }
+        let Err(err) = job.close_write_stream().await else {
+            return true;
+        };
+        let error = err.to_string();
+        log::warn!(
+            "Failed to close bounded write job {} on Done: {}",
+            id,
+            error
+        );
+        let _ = self.terminate_write_job(id, file_num, error).await;
+        false
     }
 
     fn handle_disconnected(&self, round: u32) {
@@ -728,6 +814,9 @@ impl<T: InvokeUiSession> Remote<T> {
         round: u32,
     ) -> bool {
         if !matches!(data, Data::Close) && !self.is_round_current() {
+            if let Data::SendFiles((id, ..)) = data {
+                self.ack_exiting_job_ids([id]);
+            }
             return false;
         }
         match data {
@@ -774,7 +863,16 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 allow_err!(peer.send(&msg).await);
             }
-            Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
+            Data::SendFiles((
+                id,
+                r#type,
+                path,
+                to,
+                file_num,
+                include_hidden,
+                is_remote,
+                max_bytes,
+            )) => {
                 log::info!("send files, is remote {}", is_remote);
                 let od = can_enable_overwrite_detection(self.handler.lc.read().unwrap().version);
                 if is_remote {
@@ -785,7 +883,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             fs::DataSource::MemoryCursor(std::io::Cursor::new(Vec::new()))
                         }
                     };
-                    self.write_jobs.push(fs::TransferJob::new_write(
+                    let mut job = fs::TransferJob::new_write(
                         id,
                         r#type,
                         path.clone(),
@@ -794,7 +892,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         include_hidden,
                         is_remote,
                         od,
-                    ));
+                    );
+                    job.max_bytes = max_bytes;
+                    self.write_jobs.push(job);
                     allow_err!(
                         peer.send(&fs::new_send(id, r#type, path, file_num, include_hidden))
                             .await
@@ -1053,7 +1153,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::CancelJob(id) => {
-                self.cancel_transfer_job(id, peer).await;
+                let cancel_sent = self.cancel_transfer_job(id, peer).await;
+                self.handler.job_cancel_ack(id, self.round);
+                if !cancel_sent {
+                    return false;
+                }
             }
             Data::RemoveDir((id, path)) => {
                 let mut msg_out = Message::new();
@@ -1252,7 +1356,29 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    async fn cancel_transfer_job(&mut self, id: i32, peer: &mut Stream) {
+    async fn cancel_transfer_job(&mut self, id: i32, peer: &mut Stream) -> bool {
+        if let Some(mut job) = fs::remove_job(id, &mut self.write_jobs) {
+            if let Err(err) = job.close_write_stream().await {
+                log::warn!(
+                    "Failed to close write stream for cancelled job {}: {}",
+                    id,
+                    err
+                );
+            }
+            job.remove_download_file();
+        }
+        let _ = fs::remove_job(id, &mut self.read_jobs);
+        self.remove_jobs.remove(&id);
+        let sent = Self::send_cancel_job(peer, id).await;
+        if !sent {
+            self.stream_aborted = true;
+        }
+        sent
+    }
+
+    /// Returns false when the send was cancelled by the timeout; the transport
+    /// stream is then in an unknown state and the caller must exit the I/O loop.
+    async fn send_cancel_job(peer: &mut Stream, id: i32) -> bool {
         let mut msg_out = Message::new();
         let mut file_action = FileAction::new();
         file_action.set_cancel(FileTransferCancel {
@@ -1260,12 +1386,58 @@ impl<T: InvokeUiSession> Remote<T> {
             ..Default::default()
         });
         msg_out.set_file_action(file_action);
-        allow_err!(peer.send(&msg_out).await);
-        if let Some(job) = fs::remove_job(id, &mut self.write_jobs) {
+        match time::timeout(CANCEL_SEND_TIMEOUT, peer.send(&msg_out)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                log::warn!("Failed to send cancel for job {}: {}", id, err);
+                true
+            }
+            Err(_) => {
+                log::warn!(
+                    "Timed out sending cancel for job {}; closing connection",
+                    id
+                );
+                false
+            }
+        }
+    }
+
+    /// Drops a job whose stream can no longer be trusted, removes its partial
+    /// download, blocks late Done/Error events and reports the error once.
+    async fn terminate_write_job(&mut self, id: i32, file_num: i32, error: String) -> bool {
+        if let Some(mut job) = fs::remove_job(id, &mut self.write_jobs) {
+            if let Err(err) = job.close_write_stream().await {
+                log::warn!(
+                    "Failed to close write stream for terminated job {}: {}",
+                    id,
+                    err
+                );
+            }
             job.remove_download_file();
         }
         let _ = fs::remove_job(id, &mut self.read_jobs);
         self.remove_jobs.remove(&id);
+        if self.terminated_jobs.insert(id) {
+            self.handler.job_error(id, error, file_num);
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn handle_file_transfer_terminated(
+        &mut self,
+        id: i32,
+        file_num: i32,
+        error: String,
+        peer: &mut Stream,
+    ) -> bool {
+        let _ = self.terminate_write_job(id, file_num, error).await;
+        let sent = Self::send_cancel_job(peer, id).await;
+        if !sent {
+            self.stream_aborted = true;
+        }
+        sent
     }
 
     pub async fn sync_jobs_status_to_local(&mut self) -> bool {
@@ -1837,8 +2009,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                     fd.id,
                                     err
                                 );
-                                self.cancel_transfer_job(fd.id, peer).await;
+                                let cancel_sent = self.cancel_transfer_job(fd.id, peer).await;
                                 self.handle_job_status(fd.id, -1, Some(err));
+                                if !cancel_sent {
+                                    return false;
+                                }
                             }
                         }
                         Some(file_response::Union::Digest(digest)) => {
@@ -1973,16 +2148,47 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Block(block)) => {
-                            if let Some(job) = fs::get_job(block.id, &mut self.write_jobs) {
-                                if let Err(_err) = job.write(block).await {
-                                    // to-do: add "skip" for writing job
+                            let id = block.id;
+                            let file_num = block.file_num;
+                            let mut terminal_error: Option<String> = None;
+                            if let Some(job) = fs::get_job(id, &mut self.write_jobs) {
+                                match job.write(block).await {
+                                    Ok(()) => {
+                                        if job.r#type == fs::JobType::Generic {
+                                            self.update_jobs_status();
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let message = err.to_string();
+                                        if job.max_bytes.is_some()
+                                            || message == "size_limit_exceeded"
+                                        {
+                                            terminal_error = Some(message);
+                                        } else if job.r#type == fs::JobType::Generic {
+                                            self.update_jobs_status();
+                                        }
+                                    }
                                 }
-                                if job.r#type == fs::JobType::Generic {
-                                    self.update_jobs_status();
+                            }
+                            if let Some(error) = terminal_error {
+                                if !self
+                                    .handle_file_transfer_terminated(id, file_num, error, peer)
+                                    .await
+                                {
+                                    return false;
                                 }
                             }
                         }
                         Some(file_response::Union::Done(d)) => {
+                            if self.is_terminated_job(d.id) {
+                                return true;
+                            }
+                            if !self
+                                .close_bounded_write_job_for_done(d.id, d.file_num)
+                                .await
+                            {
+                                return true;
+                            }
                             let mut err: Option<String> = None;
                             let mut job_type = fs::JobType::Generic;
                             let mut printer_data = None;
@@ -2036,6 +2242,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Error(e)) => {
+                            if self.is_terminated_job(e.id) {
+                                return true;
+                            }
                             let job_type = fs::remove_job(e.id, &mut self.write_jobs)
                                 .or_else(|| fs::remove_job(e.id, &mut self.read_jobs))
                                 .map(|j| j.r#type)
@@ -2291,7 +2500,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
-                    self.handler.handle_test_delay(t, peer).await;
+                    self.handler
+                        .handle_test_delay_for_round(t, peer, self.round)
+                        .await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {
                     if !self.handler.lc.read().unwrap().disable_audio.v {
@@ -2817,5 +3028,464 @@ impl Drop for VideoThread {
     fn drop(&mut self) {
         // since channels are buffered, messages sent before the disconnect will still be properly received.
         *self.discard_queue.write().unwrap() = true;
+    }
+}
+
+#[cfg(all(test, feature = "flutter"))]
+mod tests {
+    use super::*;
+    use crate::flutter::FlutterHandler;
+    use crate::ui_session_interface::Session;
+
+    fn new_terminated_test_remote() -> Remote<FlutterHandler> {
+        let (_ui_sender, receiver) = mpsc::unbounded_channel();
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        Remote::new(Session::default(), receiver, sender, 1)
+    }
+
+    fn new_test_write_job(
+        id: i32,
+        dir: &std::path::Path,
+        name: &str,
+        max_bytes: Option<u64>,
+    ) -> fs::TransferJob {
+        let mut job = fs::TransferJob::new_write(
+            id,
+            fs::JobType::Generic,
+            "/remote".to_owned(),
+            fs::DataSource::FilePath(dir.to_path_buf()),
+            0,
+            false,
+            true,
+            false,
+        )
+        .with_files(vec![FileEntry {
+            name: name.to_owned(),
+            ..Default::default()
+        }])
+        .expect("create write job");
+        job.max_bytes = max_bytes;
+        job
+    }
+
+    fn recorded_events(remote: &Remote<FlutterHandler>) -> Vec<serde_json::Value> {
+        remote
+            .handler
+            .ui_handler
+            .take_recorded_events()
+            .iter()
+            .filter_map(|event| serde_json::from_str::<serde_json::Value>(event).ok())
+            .filter(|event| event["name"] == "job_cancel_ack" || event["name"] == "job_error")
+            .collect()
+    }
+
+    fn send_files_data(id: i32, is_remote: bool) -> Data {
+        Data::SendFiles((
+            id,
+            fs::JobType::Generic,
+            "/local/source".to_owned(),
+            "/remote/target".to_owned(),
+            0,
+            false,
+            is_remote,
+            Some(64),
+        ))
+    }
+
+    #[tokio::test]
+    async fn terminated_jobs_block_repeated_and_late_terminal_events() {
+        let mut remote = new_terminated_test_remote();
+        const JOB_ID: i32 = 4242;
+
+        assert!(!remote.is_terminated_job(JOB_ID));
+        assert!(remote.terminated_jobs.insert(JOB_ID));
+        assert!(!remote.terminated_jobs.insert(JOB_ID));
+
+        assert!(remote.is_terminated_job(JOB_ID));
+        assert!(remote.is_terminated_job(JOB_ID));
+        assert!(remote.terminated_jobs.contains(&JOB_ID));
+        assert!(!remote.is_terminated_job(JOB_ID + 1));
+    }
+
+    #[tokio::test]
+    async fn terminated_write_job_cleans_partial_files_and_reports_error_once() {
+        let mut remote = new_terminated_test_remote();
+        const JOB_ID: i32 = 4243;
+        let dir = std::env::temp_dir().join(format!(
+            "rustdesk_io_loop_terminate_{}_{}",
+            std::process::id(),
+            JOB_ID
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let download = dir.join("corrupt.bin.download");
+        let digest = dir.join("corrupt.bin.digest");
+        std::fs::write(&download, b"partial").expect("create partial download");
+        std::fs::write(&digest, b"{}").expect("create digest");
+
+        let mut job = fs::TransferJob::new_write(
+            JOB_ID,
+            fs::JobType::Generic,
+            "/remote".to_owned(),
+            fs::DataSource::FilePath(dir.clone()),
+            0,
+            false,
+            true,
+            false,
+        )
+        .with_files(vec![FileEntry {
+            name: "corrupt.bin".to_owned(),
+            ..Default::default()
+        }])
+        .expect("create write job");
+        job.max_bytes = Some(64);
+        remote.write_jobs.push(job);
+
+        assert!(remote
+            .terminate_write_job(JOB_ID, 0, "corrupt".to_owned())
+            .await);
+        assert!(remote.is_terminated_job(JOB_ID));
+        assert!(remote.write_jobs.is_empty());
+        assert!(!download.exists());
+        assert!(!digest.exists());
+
+        assert!(!remote
+            .terminate_write_job(JOB_ID, 0, "corrupt".to_owned())
+            .await);
+        assert!(remote.is_terminated_job(JOB_ID));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_done_drains_write_stream_before_publish() {
+        let mut remote = new_terminated_test_remote();
+        const JOB_ID: i32 = 4244;
+        let dir = std::env::temp_dir().join(format!(
+            "rustdesk_io_loop_bounded_done_{}_{}",
+            std::process::id(),
+            JOB_ID
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let payload = vec![b'k'; 3 * 1024 * 1024];
+        let mut job = new_test_write_job(JOB_ID, &dir, "bounded.bin", Some(payload.len() as u64));
+        job.write(FileTransferBlock {
+            id: JOB_ID,
+            file_num: 0,
+            data: payload.clone().into(),
+            compressed: false,
+            ..Default::default()
+        })
+        .await
+        .expect("write bounded block");
+        remote.write_jobs.push(job);
+
+        assert!(
+            remote
+                .close_bounded_write_job_for_done(JOB_ID, 0)
+                .await,
+            "a job that drains cleanly must not be terminated"
+        );
+        assert!(!remote.is_terminated_job(JOB_ID));
+        assert!(remote.write_jobs.iter().any(|job| job.id() == JOB_ID));
+        assert_eq!(
+            std::fs::read(dir.join("bounded.bin.download")).expect("read drained download"),
+            payload
+        );
+        assert!(recorded_events(&remote).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn io_loop_exit_sends_cancel_ack_for_remaining_local_jobs() {
+        let mut remote = new_terminated_test_remote();
+        let dir = std::env::temp_dir().join(format!(
+            "rustdesk_io_loop_exit_ack_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let payload = b"pending download";
+        let mut write_job = new_test_write_job(4251, &dir, "pending.bin", Some(64));
+        write_job
+            .write(FileTransferBlock {
+                id: 4251,
+                file_num: 0,
+                data: payload.to_vec().into(),
+                compressed: false,
+                ..Default::default()
+            })
+            .await
+            .expect("write pending block");
+        remote.write_jobs.push(write_job);
+        remote.write_jobs.push(new_test_write_job(4253, &dir, "done.bin", Some(64)));
+        remote.terminated_jobs.insert(4253);
+        remote
+            .read_jobs
+            .push(fs::TransferJob::new_write(
+                4252,
+                fs::JobType::Generic,
+                "/remote".to_owned(),
+                fs::DataSource::FilePath(dir.clone()),
+                0,
+                false,
+                false,
+                false,
+            ));
+
+        remote.finish_local_jobs_on_exit().await;
+
+        assert_eq!(
+            std::fs::read(dir.join("pending.bin.download")).expect("flushed download"),
+            payload
+        );
+        let events = recorded_events(&remote);
+        let mut acked: Vec<i32> = events
+            .iter()
+            .filter(|event| event["name"] == "job_cancel_ack")
+            .filter(|event| event["round"] == remote.round.to_string())
+            .filter_map(|event| event["id"].as_str()?.parse::<i32>().ok())
+            .collect();
+        acked.sort_unstable();
+        assert_eq!(acked, vec![4251, 4252]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_close_retains_event_stream_and_acks_unstarted_send_files_on_exit() {
+        use crate::flutter::sessions;
+        use flutter_rust_bridge::{rust2dart::Rust2Dart, StreamSink};
+        use hbb_common::rendezvous_proto::ConnType;
+
+        let session_id = uuid::Uuid::new_v4();
+        let (ui_sender, receiver) = mpsc::unbounded_channel();
+        let (peer_sender, _peer_receiver) = mpsc::unbounded_channel();
+        let session: Session<FlutterHandler> = Session::default();
+        session.lc.write().unwrap().initialize(
+            format!("close-retain-peer-{}", session_id),
+            ConnType::DEFAULT_CONN,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        *session.sender.write().unwrap() = Some(ui_sender.clone());
+        {
+            let mut state = session.connection_round_state.lock().unwrap();
+            let round = state.new_round();
+            assert_eq!(round, 1);
+            assert!(state.set_connected(round));
+        }
+        let session = std::sync::Arc::new(session);
+        sessions::insert_session(session_id, ConnType::DEFAULT_CONN, session.clone());
+        session
+            .ui_handler
+            .set_test_event_stream(&session_id, StreamSink::new(Rust2Dart::new(0)));
+        session.ui_handler.register_io_round(1);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let mut remote = {
+            let _guard = runtime.enter();
+            Remote::new((*session).clone(), receiver, peer_sender, 1)
+        };
+        const QUEUED_ACT_ID: i32 = 4301;
+        ui_sender
+            .send(Data::SendFiles((
+                QUEUED_ACT_ID,
+                fs::JobType::Generic,
+                "/local/source".to_owned(),
+                "/remote/target".to_owned(),
+                0,
+                false,
+                true,
+                Some(64),
+            )))
+            .expect("queue send files");
+
+        crate::flutter_ffi::session_close(session_id);
+        assert!(remote
+            .handler
+            .ui_handler
+            .has_closing_event_stream(&session_id));
+        assert!(recorded_events(&remote).is_empty());
+
+        runtime.block_on(remote.finish_local_jobs_on_exit());
+
+        let events = recorded_events(&remote);
+        let mut acked: Vec<i32> = events
+            .iter()
+            .filter(|event| event["name"] == "job_cancel_ack")
+            .filter(|event| event["round"] == remote.round.to_string())
+            .filter_map(|event| event["id"].as_str()?.parse::<i32>().ok())
+            .collect();
+        acked.sort_unstable();
+        assert_eq!(acked, vec![QUEUED_ACT_ID]);
+        let delivered = remote
+            .handler
+            .ui_handler
+            .take_closing_event_deliveries();
+        assert_eq!(
+            delivered.len(),
+            1,
+            "the exit ack must reach the retained event stream: {delivered:?}"
+        );
+        assert!(delivered[0].contains("job_cancel_ack"));
+        assert!(delivered[0].contains(&QUEUED_ACT_ID.to_string()));
+        assert!(remote
+            .handler
+            .ui_handler
+            .has_closing_event_stream(&session_id));
+
+        remote.handler.ui_handler.unregister_io_round(1);
+        assert!(!remote
+            .handler
+            .ui_handler
+            .has_closing_event_stream(&session_id));
+    }
+
+    #[tokio::test]
+    async fn stale_round_send_files_from_ui_gets_cancel_ack_once() {
+        let mut remote = new_terminated_test_remote();
+        {
+            let mut state = remote.handler.connection_round_state.lock().unwrap();
+            assert_eq!(state.new_round(), 1);
+            assert_eq!(state.new_round(), 2);
+        }
+        let (stream, _peer) = tokio::io::duplex(64);
+        let mut peer = Stream::Tcp(hbb_common::tcp::FramedStream::from(
+            stream,
+            "127.0.0.1:21118".parse().unwrap(),
+        ));
+        const ACT_ID: i32 = 4401;
+
+        assert!(!remote
+            .handle_msg_from_ui(send_files_data(ACT_ID, true), &mut peer, 1)
+            .await);
+
+        let events = recorded_events(&remote);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["name"] == "job_cancel_ack"
+                    && event["id"] == ACT_ID.to_string()
+                    && event["round"] == "1")
+                .count(),
+            1,
+            "a SendFiles dequeued for a stale round must be acked: {events:?}"
+        );
+
+        remote.finish_local_jobs_on_exit().await;
+        let events = recorded_events(&remote);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["name"] == "job_cancel_ack"
+                    && event["id"] == ACT_ID.to_string())
+                .count(),
+            0,
+            "the exit settlement must not ack the dequeued job twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_local_jobs_closes_receiver_before_draining() {
+        let (ui_sender, receiver) = mpsc::unbounded_channel();
+        let (peer_sender, _peer_receiver) = mpsc::unbounded_channel();
+        let mut remote = Remote::new(Session::default(), receiver, peer_sender, 1);
+        const QUEUED_ID: i32 = 4501;
+        const LATE_ID: i32 = 4502;
+        ui_sender
+            .send(send_files_data(QUEUED_ID, true))
+            .expect("queue send files before exit");
+
+        remote.finish_local_jobs_on_exit().await;
+
+        let events = recorded_events(&remote);
+        assert!(events.iter().any(|event| event["name"] == "job_cancel_ack"
+            && event["id"] == QUEUED_ID.to_string()));
+        assert!(
+            ui_sender.send(send_files_data(LATE_ID, true)).is_err(),
+            "a delivery after the exit drain must be rejected"
+        );
+        assert!(recorded_events(&remote)
+            .iter()
+            .all(|event| event["id"] != LATE_ID.to_string()));
+    }
+
+    #[test]
+    fn overlapping_rounds_release_closing_stream_after_last_round_exits() {
+        use crate::flutter::sessions;
+        use flutter_rust_bridge::{rust2dart::Rust2Dart, StreamSink};
+        use hbb_common::rendezvous_proto::ConnType;
+
+        let session_id = uuid::Uuid::new_v4();
+        let session: Session<FlutterHandler> = Session::default();
+        session.lc.write().unwrap().initialize(
+            format!("overlap-peer-{}", session_id),
+            ConnType::DEFAULT_CONN,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        {
+            let mut state = session.connection_round_state.lock().unwrap();
+            assert_eq!(state.new_round(), 1);
+            assert_eq!(state.new_round(), 2);
+        }
+        let session = std::sync::Arc::new(session);
+        sessions::insert_session(session_id, ConnType::DEFAULT_CONN, session.clone());
+        session
+            .ui_handler
+            .set_test_event_stream(&session_id, StreamSink::new(Rust2Dart::new(0)));
+        session.ui_handler.register_io_round(1);
+        session.ui_handler.register_io_round(2);
+
+        let (ui_sender1, receiver1) = mpsc::unbounded_channel();
+        let (ui_sender2, receiver2) = mpsc::unbounded_channel();
+        let (peer_sender1, _peer_receiver1) = mpsc::unbounded_channel();
+        let (peer_sender2, _peer_receiver2) = mpsc::unbounded_channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let (mut remote1, mut remote2) = {
+            let _guard = runtime.enter();
+            (
+                Remote::new((*session).clone(), receiver1, peer_sender1, 1),
+                Remote::new((*session).clone(), receiver2, peer_sender2, 2),
+            )
+        };
+        const ROUND1_ID: i32 = 4601;
+        const ROUND2_ID: i32 = 4602;
+        ui_sender1
+            .send(send_files_data(ROUND1_ID, true))
+            .expect("queue round 1 send files");
+        ui_sender2
+            .send(send_files_data(ROUND2_ID, true))
+            .expect("queue round 2 send files");
+
+        crate::flutter_ffi::session_close(session_id);
+        assert!(session.ui_handler.has_closing_event_stream(&session_id));
+
+        runtime.block_on(remote1.finish_local_jobs_on_exit());
+        session.ui_handler.unregister_io_round(1);
+        assert!(
+            session.ui_handler.has_closing_event_stream(&session_id),
+            "round 2 is still active and must keep the event stream"
+        );
+
+        runtime.block_on(remote2.finish_local_jobs_on_exit());
+        let delivered = session.ui_handler.take_closing_event_deliveries();
+        assert!(delivered.iter().any(|event| event.contains("job_cancel_ack")
+            && event.contains(&ROUND2_ID.to_string())));
+        assert!(session.ui_handler.has_closing_event_stream(&session_id));
+
+        session.ui_handler.unregister_io_round(2);
+        assert!(!session.ui_handler.has_closing_event_stream(&session_id));
     }
 }

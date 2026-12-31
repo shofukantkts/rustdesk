@@ -467,6 +467,20 @@ abstract class Rustdesk {
 
   FlutterRustBridgeTaskConstMeta get kSessionSendFilesConstMeta;
 
+  Future<bool> sessionSendFilesForRound(
+      {required UuidValue sessionId,
+      required int actId,
+      required String path,
+      required String to,
+      required int fileNum,
+      required bool includeHidden,
+      required bool isRemote,
+      required int expectedRound,
+      required int maxBytes,
+      dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kSessionSendFilesForRoundConstMeta;
+
   Future<void> sessionSetConfirmOverrideFile(
       {required UuidValue sessionId,
       required int actId,
@@ -774,6 +788,10 @@ abstract class Rustdesk {
   String mainGetLocalOption({required String key, dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kMainGetLocalOptionConstMeta;
+
+  Future<String?> mainGetLocalOptionRaw({required String key, dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kMainGetLocalOptionRawConstMeta;
 
   bool mainGetUseTextureRender({dynamic hint});
 
@@ -1134,6 +1152,9 @@ abstract class Rustdesk {
   FlutterRustBridgeTaskConstMeta get kSessionSendPointerConstMeta;
 
   /// Send mouse event from Flutter to the remote peer.
+  ///
+  /// Messages with `type="key"` carry an iOS gesture shortcut and require a
+  /// valid `expected_round`.
   ///
   /// # Relative Mouse Mode Message Contract
   ///
@@ -3365,6 +3386,62 @@ class RustdeskImpl implements Rustdesk {
         ],
       );
 
+  Future<bool> sessionSendFilesForRound(
+      {required UuidValue sessionId,
+      required int actId,
+      required String path,
+      required String to,
+      required int fileNum,
+      required bool includeHidden,
+      required bool isRemote,
+      required int expectedRound,
+      required int maxBytes,
+      dynamic hint}) {
+    var arg0 = _platform.api2wire_Uuid(sessionId);
+    var arg1 = api2wire_i32(actId);
+    var arg2 = _platform.api2wire_String(path);
+    var arg3 = _platform.api2wire_String(to);
+    var arg4 = api2wire_i32(fileNum);
+    var arg5 = includeHidden;
+    var arg6 = isRemote;
+    var arg7 = _platform.api2wire_u64(expectedRound);
+    var arg8 = _platform.api2wire_i64(maxBytes);
+    return _platform.executeNormal(FlutterRustBridgeTask(
+      callFfi: (port_) => _platform.inner.wire_session_send_files_for_round(
+          port_, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8),
+      parseSuccessData: _wire2api_bool,
+      constMeta: kSessionSendFilesForRoundConstMeta,
+      argValues: [
+        sessionId,
+        actId,
+        path,
+        to,
+        fileNum,
+        includeHidden,
+        isRemote,
+        expectedRound,
+        maxBytes
+      ],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta get kSessionSendFilesForRoundConstMeta =>
+      const FlutterRustBridgeTaskConstMeta(
+        debugName: "session_send_files_for_round",
+        argNames: [
+          "sessionId",
+          "actId",
+          "path",
+          "to",
+          "fileNum",
+          "includeHidden",
+          "isRemote",
+          "expectedRound",
+          "maxBytes"
+        ],
+      );
+
   Future<void> sessionSetConfirmOverrideFile(
       {required UuidValue sessionId,
       required int actId,
@@ -4456,6 +4533,24 @@ class RustdeskImpl implements Rustdesk {
   FlutterRustBridgeTaskConstMeta get kMainGetLocalOptionConstMeta =>
       const FlutterRustBridgeTaskConstMeta(
         debugName: "main_get_local_option",
+        argNames: ["key"],
+      );
+
+  Future<String?> mainGetLocalOptionRaw({required String key, dynamic hint}) {
+    var arg0 = _platform.api2wire_String(key);
+    return _platform.executeNormal(FlutterRustBridgeTask(
+      callFfi: (port_) =>
+          _platform.inner.wire_main_get_local_option_raw(port_, arg0),
+      parseSuccessData: _wire2api_opt_String,
+      constMeta: kMainGetLocalOptionRawConstMeta,
+      argValues: [key],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta get kMainGetLocalOptionRawConstMeta =>
+      const FlutterRustBridgeTaskConstMeta(
+        debugName: "main_get_local_option_raw",
         argNames: ["key"],
       );
 
@@ -7915,6 +8010,11 @@ class RustdeskPlatform extends FlutterRustBridgeBase<RustdeskWire> {
   }
 
   @protected
+  int api2wire_i64(int raw) {
+    return raw;
+  }
+
+  @protected
   ffi.Pointer<wire_int_32_list> api2wire_int_32_list(Int32List raw) {
     final ans = inner.new_int_32_list_0(raw.length);
     ans.ref.ptr.asTypedList(raw.length).setAll(0, raw);
@@ -9654,6 +9754,59 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
           bool,
           bool)>();
 
+  void wire_session_send_files_for_round(
+    int port_,
+    ffi.Pointer<wire_uint_8_list> session_id,
+    int act_id,
+    ffi.Pointer<wire_uint_8_list> path,
+    ffi.Pointer<wire_uint_8_list> to,
+    int file_num,
+    bool include_hidden,
+    bool is_remote,
+    int expected_round,
+    int max_bytes,
+  ) {
+    return _wire_session_send_files_for_round(
+      port_,
+      session_id,
+      act_id,
+      path,
+      to,
+      file_num,
+      include_hidden,
+      is_remote,
+      expected_round,
+      max_bytes,
+    );
+  }
+
+  late final _wire_session_send_files_for_roundPtr = _lookup<
+      ffi.NativeFunction<
+          ffi.Void Function(
+              ffi.Int64,
+              ffi.Pointer<wire_uint_8_list>,
+              ffi.Int32,
+              ffi.Pointer<wire_uint_8_list>,
+              ffi.Pointer<wire_uint_8_list>,
+              ffi.Int32,
+              ffi.Bool,
+              ffi.Bool,
+              ffi.Uint64,
+              ffi.Int64)>>('wire_session_send_files_for_round');
+  late final _wire_session_send_files_for_round =
+      _wire_session_send_files_for_roundPtr.asFunction<
+          void Function(
+              int,
+              ffi.Pointer<wire_uint_8_list>,
+              int,
+              ffi.Pointer<wire_uint_8_list>,
+              ffi.Pointer<wire_uint_8_list>,
+              int,
+              bool,
+              bool,
+              int,
+              int)>();
+
   void wire_session_set_confirm_override_file(
     int port_,
     ffi.Pointer<wire_uint_8_list> session_id,
@@ -10702,6 +10855,24 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
               ffi.Pointer<wire_uint_8_list>)>>('wire_main_get_local_option');
   late final _wire_main_get_local_option = _wire_main_get_local_optionPtr
       .asFunction<WireSyncReturn Function(ffi.Pointer<wire_uint_8_list>)>();
+
+  void wire_main_get_local_option_raw(
+    int port_,
+    ffi.Pointer<wire_uint_8_list> key,
+  ) {
+    return _wire_main_get_local_option_raw(
+      port_,
+      key,
+    );
+  }
+
+  late final _wire_main_get_local_option_rawPtr = _lookup<
+          ffi.NativeFunction<
+              ffi.Void Function(ffi.Int64, ffi.Pointer<wire_uint_8_list>)>>(
+      'wire_main_get_local_option_raw');
+  late final _wire_main_get_local_option_raw =
+      _wire_main_get_local_option_rawPtr
+          .asFunction<void Function(int, ffi.Pointer<wire_uint_8_list>)>();
 
   WireSyncReturn wire_main_get_use_texture_render() {
     return _wire_main_get_use_texture_render();

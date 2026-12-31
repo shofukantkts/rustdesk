@@ -714,18 +714,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           );
         }
         _iosWallpaperRoundToken = token;
+        final expectedRound = ffiModel.rustConnectionRound;
         IosLinuxWallpaperSync.instance.registerSession(
           peerId: widget.id,
           groupId: group.id,
           roundToken: token,
+          rustRound: expectedRound,
           fileFetcher: gFFI.fileModel.fileFetcher,
           jobController: gFFI.fileModel.jobController,
           sendFile: ({
             required int jobId,
             required String remotePath,
             required String localPath,
+            required int maxBytes,
           }) =>
-              bind.sessionSendFiles(
+              bind.sessionSendFilesForRound(
             sessionId: registeredSessionId,
             actId: jobId,
             path: remotePath,
@@ -733,7 +736,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             fileNum: 0,
             includeHidden: false,
             isRemote: true,
-            isDir: false,
+            expectedRound: expectedRound,
+            maxBytes: maxBytes,
           ),
           isCurrent: () => _isIosWallpaperRoundCurrent(token),
           canCheck: () {

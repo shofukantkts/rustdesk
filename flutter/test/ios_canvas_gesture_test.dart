@@ -3197,7 +3197,7 @@ void main() {
           'stream_type': 'lan',
         };
 
-    test('same-round ready clears reconnect wait after duplicate request', () {
+    test('stale same-round ready is dropped while awaiting reconnect', () {
       final ffi = _RoundFakeFFI();
       final model = ffi.ffiModel;
       model.handleConnectionReadyEvent(ready('2'), 'peer');
@@ -3215,16 +3215,20 @@ void main() {
           {'name': 'permission', 'round': '2', 'audio': 'false'}, 'peer');
       expect(model.permissions['audio'], isNot(false));
 
-      // Rust was already connecting round 2 and ignored the duplicate request;
-      // its ready(2) must still finish the wait even though Rust is not ahead.
+      // A late ready for the already-published round must not clear the wait;
+      // only a ready for a newer Rust round does.
       model.handleConnectionReadyEvent(ready('2'), 'peer');
       expect(model.rustConnectionRound, 2);
+      expect(model.isIosAwaitingRustReady, isTrue);
+
+      model.handleConnectionReadyEvent(ready('3'), 'peer');
+      expect(model.rustConnectionRound, 3);
       expect(model.isIosAwaitingRustReady, isFalse);
 
       model.updatePermission(
-          {'name': 'permission', 'round': '2', 'audio': 'false'}, 'peer');
+          {'name': 'permission', 'round': '3', 'audio': 'false'}, 'peer');
       expect(model.permissions['audio'], isFalse);
-      expect(ffi.fileModel.fileFetcher.isStaleResponse(2), isFalse);
+      expect(ffi.fileModel.fileFetcher.isStaleResponse(3), isFalse);
     });
 
     test('ready(3) while Rust is connecting round 3 syncs to 3', () {

@@ -395,6 +395,10 @@ class FfiModel with ChangeNotifier {
   void handleConnectionReadyEvent(Map<String, dynamic> evt, String peerId) {
     final round = int.tryParse(evt['round']?.toString() ?? '');
     if (round != null && round < _rustConnectionRound) return;
+    if (_iosAwaitingRustReady &&
+        (round == null || round <= _rustConnectionRound)) {
+      return;
+    }
     var resetQualitySamples = round == null;
     if (round != null && round >= _rustConnectionRound) {
       resetQualitySamples = round != _rustConnectionRound ||
@@ -465,17 +469,33 @@ class FfiModel with ChangeNotifier {
 
   // todo: why called by two position
   StreamEventHandler startEventListener(SessionID sessionId, String peerId,
-      {int? generation}) {
+      {int? generation, JobController? jobController}) {
     return (evt) async {
       final target = parent.target;
-      if (target == null || target.closed) {
+      if (target == null) {
         return;
       }
-      if (generation != null && generation != target.sessionGeneration) {
+      final name = evt['name'];
+      final isStaleGeneration =
+          generation != null && generation != target.sessionGeneration;
+      if (isStaleGeneration || target.closed) {
+        // A closing page or an exited round still needs its job settlement
+        // events routed to the receiver captured when its stream was created.
+        if (name == 'job_cancel_ack' ||
+            name == 'job_done' ||
+            name == 'job_error') {
+          final jobs = jobController ?? target.fileModel.jobController;
+          if (name == 'job_cancel_ack') {
+            jobs.handleJobCancelAck(evt);
+          } else if (name == 'job_done') {
+            await jobs.jobDone(evt);
+          } else {
+            jobs.jobError(evt);
+          }
+        }
         return;
       }
       final eventGeneration = generation ?? target.sessionGeneration;
-      var name = evt['name'];
       if (name == 'msgbox') {
         handleMsgBox(evt, sessionId, peerId);
       } else if (name == 'toast') {
@@ -531,6 +551,8 @@ class FfiModel with ChangeNotifier {
         }
       } else if (name == 'job_error') {
         parent.target?.fileModel.handleJobError(evt);
+      } else if (name == 'job_cancel_ack') {
+        parent.target?.fileModel.handleJobCancelAck(evt);
       } else if (name == 'override_file_confirm') {
         parent.target?.fileModel.postOverrideFileConfirm(evt);
       } else if (name == 'load_last_job') {
@@ -4814,6 +4836,12 @@ class QualityMonitorModel with ChangeNotifier {
       if (ffiModel != null && ffiModel.isIosAwaitingRustReady) {
         return;
       }
+      final eventRound = int.tryParse(evt['round']?.toString() ?? '');
+      if (ffiModel != null &&
+          eventRound != null &&
+          eventRound < ffiModel.rustConnectionRound) {
+        return;
+      }
       final sampleAtMs = _nowMs();
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
@@ -5030,6 +5058,7 @@ class FFI {
     List<int>? displays,
   }) {
     final generation = ++_sessionGeneration;
+    fileModel.beginNewSession();
     ffiModel.resetConnectionRoundsForNewSession();
     ffiModel.bumpConnectionRound();
     closed = false;
@@ -5163,15 +5192,19 @@ class FFI {
       return true;
     }
 
+    final settlementJobController = fileModel.jobController;
     final cb = ffiModel.startEventListener(sessionId, id,
-        generation: generation);
+        generation: generation, jobController: settlementJobController);
 
     imageModel.updateUserTextureRender();
     final hasGpuTextureRender = bind.mainHasGpuTextureRender();
     final SimpleWrapper<bool> isToNewWindowNotified = SimpleWrapper(false);
     // Preserved for the rgba data.
     stream.listen((message) {
-      if (closed || generation != _sessionGeneration) return;
+      if (generation != _sessionGeneration || closed) {
+        _handleClosingJobSettlementMessage(message, cb);
+        return;
+      }
       if (tabWindowId != null && !isToNewWindowNotified.value) {
         // Session is read to be moved to a new window.
         // Get the cached data and handle the cached data.
@@ -5391,6 +5424,24 @@ class FFI {
   void send2FA(SessionID sessionId, String code, bool trustThisDevice) {
     bind.sessionSend2Fa(
         sessionId: sessionId, code: code, trustThisDevice: trustThisDevice);
+  }
+
+  void _handleClosingJobSettlementMessage(
+      EventToUI message, StreamEventHandler cb) {
+    if (message is! EventToUI_Event || message.field0 == "close") return;
+    Map<String, dynamic>? event;
+    try {
+      event = json.decode(message.field0);
+    } catch (e) {
+      debugPrint('json.decode fail1(): $e, ${message.field0}');
+      return;
+    }
+    final name = event?['name'];
+    if (name == 'job_cancel_ack' ||
+        name == 'job_done' ||
+        name == 'job_error') {
+      unawaited(cb(event!));
+    }
   }
 
   /// Close the remote session.

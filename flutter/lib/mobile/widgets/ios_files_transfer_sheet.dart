@@ -100,6 +100,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
   bool _awaitingReconnect = false;
   String _readyDownloadSignature = '';
   late final IosTransferQueue _queue;
+  late final JobController _jobController;
   IosFileSortPreference _computerSort = IosFileSortPreferences.defaultFor(
     IosFileSortView.panelComputer,
   );
@@ -114,7 +115,6 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
   bool get _isWindows =>
       widget.ffi.ffiModel.pi.platform == kPeerPlatformWindows;
   FileModel get _fileModel => widget.ffi.fileModel;
-  JobController get _jobController => _fileModel.jobController;
 
   bool _isConnectionCurrent(int sessionGeneration, int epoch) =>
       !widget.ffi.closed &&
@@ -268,6 +268,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _jobController = _fileModel.jobController;
     _queue = widget.state.queueFor(_jobController);
     _queue.addListener(_onQueueChanged);
     _managedFileChanges = IosManagedFileCoordinator.shared.changes.listen((_) {
@@ -800,15 +801,16 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
       if (!_isConnectionCurrent(sessionGen, epoch) ||
           widget.ffi.ffiModel.rustConnectionRound != startRustRound ||
           !_hasFilePermission) {
+        _jobController.unregisterTransferConflictJob(job.jobId);
         _jobController.updateJobStatus(job.jobId, error: '会话或连接已变更');
         continue;
       }
       try {
-        final dispatched = await _queue.dispatchJob(
+        final dispatched = await _queue.dispatchJobAccepted(
           sessionGeneration: sessionGen,
           rustRound: startRustRound,
           jobId: job.jobId,
-          send: () => bind.sessionSendFiles(
+          send: () => bind.sessionSendFilesForRound(
             sessionId: widget.ffi.sessionId,
             actId: job.jobId,
             path: job.source.path,
@@ -816,12 +818,18 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
             fileNum: 0,
             includeHidden: false,
             isRemote: false,
-            isDir: false,
+            expectedRound: startRustRound,
+            maxBytes: -1,
           ),
         );
         if (dispatched) started++;
+      } on IosTransferDispatchUnknownException catch (error) {
+        debugPrint(
+          'Upload dispatch outcome unknown for ${job.jobId}; keeping staging: $error',
+        );
       } catch (error) {
         debugPrint('Failed to send ${job.source.name}: $error');
+        _jobController.unregisterTransferConflictJob(job.jobId);
         _jobController.updateJobStatus(
           job.jobId,
           error: '发送失败：$error',
@@ -910,14 +918,14 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
       temporaryPathOf: (job) => job.temporaryPath,
       sessionGenerationOf: (_) => sessionGen,
       rustRoundOf: (_) => startRustRound,
-      send: (job, markSubmitted) async {
+      sendAccepted: (job, markSubmitted) async {
         if (!_isConnectionCurrent(sessionGen, epoch) ||
             widget.ffi.ffiModel.rustConnectionRound != startRustRound ||
             !_hasFilePermission) {
           throw const IosDownloadConnectionChangedException();
         }
         markSubmitted();
-        await bind.sessionSendFiles(
+        return await bind.sessionSendFilesForRound(
           sessionId: widget.ffi.sessionId,
           actId: job.jobId,
           path: job.entry.path,
@@ -925,7 +933,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
           fileNum: 0,
           includeHidden: false,
           isRemote: true,
-          isDir: false,
+          expectedRound: startRustRound,
+          maxBytes: -1,
         );
       },
       onError: (job, error) {

@@ -1571,6 +1571,34 @@ impl<T: InvokeUiSession> Session<T> {
         !self.connection_round_state.lock().unwrap().is_round_gt(round)
     }
 
+    pub fn publish_connection_ready_for_round(
+        &self,
+        round: u32,
+        is_secured: bool,
+        direct: bool,
+        stream_type: &str,
+    ) {
+        // Keep the round lock while publishing so the round cannot advance between
+        // validation and delivery. Lock order: connection_round_state -> connection_ready.
+        let connection_round_state = self.connection_round_state.lock().unwrap();
+        if connection_round_state.is_round_gt(round)
+            || connection_round_state.current_round() != round
+        {
+            log::info!(
+                "Drop stale connection_ready for round {} (current {})",
+                round,
+                connection_round_state.current_round()
+            );
+            return;
+        }
+        self.ui_handler.set_connection_type_for_round(
+            round as u64,
+            is_secured,
+            direct,
+            stream_type,
+        );
+    }
+
     pub fn set_sender(
         &self,
         round: u32,
@@ -1609,6 +1637,7 @@ impl<T: InvokeUiSession> Session<T> {
         let mut lock = self.thread.lock().unwrap();
         // No need to join the previous thread, because it will exit automatically.
         // And the previous thread will not change important states.
+        self.ui_handler.register_io_round(round);
         *lock = Some(std::thread::spawn(move || {
             io_loop(cloned, round);
         }));
@@ -1620,6 +1649,7 @@ impl<T: InvokeUiSession> Session<T> {
             return None;
         }
         let round = connection_round_state_lock.new_round();
+        self.ui_handler.set_connection_round(round);
         self.spawn_io_loop_thread(round);
         Some(round)
     }
@@ -1656,6 +1686,7 @@ impl<T: InvokeUiSession> Session<T> {
             }
         }
         let round = connection_round_state_lock.new_round();
+        self.ui_handler.set_connection_round(round);
         log::info!(
             "Session {} reconnect new round {} ({})",
             session_id,
@@ -2064,6 +2095,7 @@ impl<T: InvokeUiSession> Session<T> {
             0,
             false,
             true,
+            None,
         )));
     }
 }
@@ -2086,10 +2118,23 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn close_success(&self);
     fn update_quality_status(&self, qs: QualityStatus);
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str);
+    fn set_connection_type_for_round(
+        &self,
+        _round: u64,
+        is_secured: bool,
+        direct: bool,
+        stream_type: &str,
+    ) {
+        self.set_connection_type(is_secured, direct, stream_type);
+    }
     fn set_connection_round(&self, _round: u32) {}
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);
     fn job_done(&self, id: i32, file_num: i32);
+    fn job_cancel_ack(&self, _id: i32, _round: u32) {}
+    fn finish_closing_event_streams(&self) {}
+    fn register_io_round(&self, _round: u32) {}
+    fn unregister_io_round(&self, _round: u32) {}
     fn clear_all_jobs(&self);
     fn new_message(&self, msg: String);
     fn update_transfer_list(&self);
@@ -2322,14 +2367,12 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {
-        if !t.from_client {
-            self.update_quality_status(QualityStatus {
-                delay: Some(t.last_delay as _),
-                target_bitrate: Some(t.target_bitrate as _),
-                ..Default::default()
-            });
-            handle_test_delay(t, peer).await;
-        }
+        let round = self
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .current_round();
+        self.handle_test_delay_for_round(t, peer, round).await;
     }
 
     fn swap_modifier_mouse(&self, msg: &mut base::protos::message::MouseEvent) {
@@ -2355,6 +2398,27 @@ impl<T: InvokeUiSession> Interface for Session<T> {
 }
 
 impl<T: InvokeUiSession> Session<T> {
+    pub async fn handle_test_delay_for_round(
+        &self,
+        t: TestDelay,
+        peer: &mut Stream,
+        round: u32,
+    ) {
+        if !t.from_client {
+            self.update_quality_status(Self::test_delay_quality_status(&t, round));
+            handle_test_delay(t, peer).await;
+        }
+    }
+
+    pub(crate) fn test_delay_quality_status(t: &TestDelay, round: u32) -> QualityStatus {
+        QualityStatus {
+            delay: Some(t.last_delay as _),
+            target_bitrate: Some(t.target_bitrate as _),
+            round: Some(round),
+            ..Default::default()
+        }
+    }
+
     pub fn lock_screen(&self) {
         self.send_key_event(&crate::keyboard::client::event_lock_screen());
     }
@@ -2366,6 +2430,11 @@ impl<T: InvokeUiSession> Session<T> {
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     let session_id = handler.lc.read().unwrap().session_id;
+    handler.ui_handler.register_io_round(round);
+    let _active_round = ActiveIoRound {
+        handler: handler.ui_handler.clone(),
+        round,
+    };
     log::info!(
         "Session {} io_loop start round {} ({})",
         session_id,
@@ -2507,6 +2576,17 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     }
     let mut remote = Remote::new(handler, receiver, sender, round);
     remote.io_loop(&key, &token, round).await;
+}
+
+struct ActiveIoRound<T: InvokeUiSession> {
+    handler: T,
+    round: u32,
+}
+
+impl<T: InvokeUiSession> Drop for ActiveIoRound<T> {
+    fn drop(&mut self) {
+        self.handler.unregister_io_round(self.round);
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

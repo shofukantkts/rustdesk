@@ -1524,6 +1524,50 @@ fn wire_session_send_files_impl(
         },
     )
 }
+fn wire_session_send_files_for_round_impl(
+    port_: MessagePort,
+    session_id: impl Wire2Api<uuid::Uuid> + UnwindSafe,
+    act_id: impl Wire2Api<i32> + UnwindSafe,
+    path: impl Wire2Api<String> + UnwindSafe,
+    to: impl Wire2Api<String> + UnwindSafe,
+    file_num: impl Wire2Api<i32> + UnwindSafe,
+    include_hidden: impl Wire2Api<bool> + UnwindSafe,
+    is_remote: impl Wire2Api<bool> + UnwindSafe,
+    expected_round: impl Wire2Api<u64> + UnwindSafe,
+    max_bytes: impl Wire2Api<i64> + UnwindSafe,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap::<_, _, _, bool>(
+        WrapInfo {
+            debug_name: "session_send_files_for_round",
+            port: Some(port_),
+            mode: FfiCallMode::Normal,
+        },
+        move || {
+            let api_session_id = session_id.wire2api();
+            let api_act_id = act_id.wire2api();
+            let api_path = path.wire2api();
+            let api_to = to.wire2api();
+            let api_file_num = file_num.wire2api();
+            let api_include_hidden = include_hidden.wire2api();
+            let api_is_remote = is_remote.wire2api();
+            let api_expected_round = expected_round.wire2api();
+            let api_max_bytes = max_bytes.wire2api();
+            move |task_callback| {
+                Ok(session_send_files_for_round(
+                    api_session_id,
+                    api_act_id,
+                    api_path,
+                    api_to,
+                    api_file_num,
+                    api_include_hidden,
+                    api_is_remote,
+                    api_expected_round,
+                    api_max_bytes,
+                ))
+            }
+        },
+    )
+}
 fn wire_session_set_confirm_override_file_impl(
     port_: MessagePort,
     session_id: impl Wire2Api<uuid::Uuid> + UnwindSafe,
@@ -2457,6 +2501,22 @@ fn wire_main_get_local_option_impl(
         move || {
             let api_key = key.wire2api();
             Ok(main_get_local_option(api_key))
+        },
+    )
+}
+fn wire_main_get_local_option_raw_impl(
+    port_: MessagePort,
+    key: impl Wire2Api<String> + UnwindSafe,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap::<_, _, _, Option<String>>(
+        WrapInfo {
+            debug_name: "main_get_local_option_raw",
+            port: Some(port_),
+            mode: FfiCallMode::Normal,
+        },
+        move || {
+            let api_key = key.wire2api();
+            move |task_callback| Ok(main_get_local_option_raw(api_key))
         },
     )
 }
@@ -5012,6 +5072,11 @@ impl Wire2Api<bool> for bool {
 }
 impl Wire2Api<i32> for i32 {
     fn wire2api(self) -> i32 {
+        self
+    }
+}
+impl Wire2Api<i64> for i64 {
+    fn wire2api(self) -> i64 {
         self
     }
 }

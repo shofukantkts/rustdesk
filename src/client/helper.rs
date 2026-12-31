@@ -13,6 +13,7 @@ pub struct QualityStatus {
     pub codec_format: Option<CodecFormat>,
     pub chroma: Option<String>,
     pub loss: Option<String>,
+    pub round: Option<u32>,
 }
 
 #[inline]

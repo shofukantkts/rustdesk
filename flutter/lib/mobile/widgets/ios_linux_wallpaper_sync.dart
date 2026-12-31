@@ -31,10 +31,11 @@ const List<int> _pngSignature = <int>[
   0x0a,
 ];
 
-typedef IosLinuxWallpaperFileSender = Future<void> Function({
+typedef IosLinuxWallpaperFileSender = Future<bool> Function({
   required int jobId,
   required String remotePath,
   required String localPath,
+  required int maxBytes,
 });
 
 class _ActiveWallpaperSession {
@@ -42,6 +43,7 @@ class _ActiveWallpaperSession {
     required this.peerId,
     required this.groupId,
     required this.roundToken,
+    required this.rustRound,
     required this.sequence,
     required this.fileFetcher,
     required this.jobController,
@@ -53,12 +55,58 @@ class _ActiveWallpaperSession {
   final String peerId;
   final String groupId;
   final String roundToken;
+  final int rustRound;
   final int sequence;
   final FileFetcher fileFetcher;
   final JobController jobController;
   final IosLinuxWallpaperFileSender sendFile;
   final bool Function() isCurrent;
   final bool Function() canCheck;
+}
+
+class _PendingWallpaperDispatch implements IosTransferCancelCoordinator {
+  _PendingWallpaperDispatch({
+    required this.owner,
+    required this.session,
+    required this.jobId,
+    required this.tempDir,
+  });
+
+  final IosLinuxWallpaperSync owner;
+  final _ActiveWallpaperSession session;
+  final int jobId;
+  final Directory tempDir;
+  void Function(int jobId)? terminalListener;
+  bool dispatchPending = true;
+  bool bufferedOutcome = false;
+  bool settled = false;
+
+  @override
+  bool handlesTransferCancel(int jobId) => false;
+
+  @override
+  Future<void> cancelTransferJob(int jobId) async {}
+
+  @override
+  IosTransferCancelTarget? lockTransferCancel(int jobId) => null;
+
+  @override
+  Future<void> cancelTransferTarget(IosTransferCancelTarget target) async {}
+
+  @override
+  bool isCancelInFlightForJob(int jobId) => false;
+
+  @override
+  bool onTransferCancelAck(int jobId, int round) {
+    if (settled || jobId != this.jobId || round != session.rustRound) {
+      return false;
+    }
+    owner._onPendingWallpaperDispatchOutcome(this);
+    return true;
+  }
+
+  @override
+  bool tracksTransferCancelAck(int jobId) => !settled && jobId == this.jobId;
 }
 
 class IosLinuxWallpaperSync {
@@ -75,6 +123,8 @@ class IosLinuxWallpaperSync {
   final Map<String, DateTime> _lastChecks = <String, DateTime>{};
   final Set<String> _pendingRefresh = <String>{};
   Future<void> _pendingWrite = Future<void>.value();
+  final Map<int, _PendingWallpaperDispatch> _pendingDispatches =
+      <int, _PendingWallpaperDispatch>{};
   Timer? _timer;
   bool _pendingLoaded = false;
   int _nextSequence = 0;
@@ -83,6 +133,7 @@ class IosLinuxWallpaperSync {
     required String peerId,
     required String groupId,
     required String roundToken,
+    required int rustRound,
     required FileFetcher fileFetcher,
     required JobController jobController,
     required IosLinuxWallpaperFileSender sendFile,
@@ -94,6 +145,7 @@ class IosLinuxWallpaperSync {
       peerId: peerId,
       groupId: groupId,
       roundToken: roundToken,
+      rustRound: rustRound,
       sequence: ++_nextSequence,
       fileFetcher: fileFetcher,
       jobController: jobController,
@@ -337,13 +389,75 @@ class IosLinuxWallpaperSync {
       debugPrint('Sync Linux wallpaper skipped: $error');
     } finally {
       if (tempDir != null) {
-        try {
-          if (await tempDir.exists()) {
-            await tempDir.delete(recursive: true);
-          }
-        } catch (_) {}
+        await _deleteTempDirIfUnreferenced(tempDir);
       }
     }
+  }
+
+  Future<void> _deleteTempDirIfUnreferenced(Directory tempDir) async {
+    if (_pendingDispatches.values
+        .any((pending) => pending.tempDir.path == tempDir.path)) {
+      return;
+    }
+    try {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    } catch (_) {}
+  }
+
+  void _onPendingWallpaperDispatchOutcome(_PendingWallpaperDispatch pending) {
+    if (pending.settled) return;
+    if (pending.dispatchPending) {
+      pending.bufferedOutcome = true;
+      return;
+    }
+    _settlePendingWallpaperDispatch(pending);
+  }
+
+  _PendingWallpaperDispatch _registerPendingWallpaperDispatch(
+    _ActiveWallpaperSession session,
+    int jobId,
+    Directory tempDir,
+  ) {
+    final pending = _PendingWallpaperDispatch(
+      owner: this,
+      session: session,
+      jobId: jobId,
+      tempDir: tempDir,
+    );
+    _pendingDispatches[jobId] = pending;
+    session.jobController.registerIosTransferCancelCoordinator(pending);
+    pending.terminalListener = (int terminalJobId) {
+      if (terminalJobId == pending.jobId) {
+        _onPendingWallpaperDispatchOutcome(pending);
+      }
+    };
+    session.jobController
+        .registerIosTransferTerminalListener(pending.terminalListener!);
+    return pending;
+  }
+
+  void _releasePendingWallpaperDispatch(_PendingWallpaperDispatch pending) {
+    if (pending.settled) return;
+    pending.settled = true;
+    if (identical(_pendingDispatches[pending.jobId], pending)) {
+      _pendingDispatches.remove(pending.jobId);
+    }
+    final terminalListener = pending.terminalListener;
+    if (terminalListener != null) {
+      pending.session.jobController
+          .unregisterIosTransferTerminalListener(terminalListener);
+    }
+    pending.terminalListener = null;
+    pending.session.jobController
+        .unregisterIosTransferCancelCoordinator(pending);
+  }
+
+  void _settlePendingWallpaperDispatch(_PendingWallpaperDispatch pending) {
+    if (pending.settled) return;
+    _releasePendingWallpaperDispatch(pending);
+    unawaited(_deleteTempDirIfUnreferenced(pending.tempDir));
   }
 
   Entry? _findFile(List<Entry> entries, String name) {
@@ -460,12 +574,37 @@ class IosLinuxWallpaperSync {
       ..entryType = 4
       ..size = entry.size;
     final jobId = session.jobController.addTransferJob(remoteEntry, true);
+    final pending = _registerPendingWallpaperDispatch(
+      session,
+      jobId,
+      Directory(p.dirname(localPath)),
+    );
+    final bool accepted;
     try {
-      await session.sendFile(
+      accepted = await session.sendFile(
         jobId: jobId,
         remotePath: remotePath,
         localPath: localPath,
+        maxBytes: maxBytes,
       );
+    } catch (error) {
+      pending.dispatchPending = false;
+      if (pending.bufferedOutcome) {
+        _settlePendingWallpaperDispatch(pending);
+      }
+      debugPrint(
+        'Download Linux wallpaper dispatch outcome unknown: $error',
+      );
+      return null;
+    }
+    pending.dispatchPending = false;
+    if (!accepted) {
+      _settlePendingWallpaperDispatch(pending);
+      _markTransferFailed(session, jobId);
+      return null;
+    }
+    _releasePendingWallpaperDispatch(pending);
+    try {
       final completed =
           await _waitForTransfer(session, jobId, maxBytes: maxBytes);
       if (!completed || !session.isCurrent()) {

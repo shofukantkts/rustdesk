@@ -61,7 +61,7 @@ class FileModel {
   final WeakReference<FFI> parent;
   // late final String sessionId;
   late final FileFetcher fileFetcher;
-  late final JobController jobController;
+  late JobController jobController;
 
   late final FileController localController;
   late final FileController remoteController;
@@ -75,14 +75,7 @@ class FileModel {
     getSessionID = () => parent.target!.sessionId;
     getDialogManager = () => parent.target?.dialogManager;
     fileFetcher = FileFetcher(getSessionID);
-    jobController = JobController(
-      getSessionID,
-      getDialogManager,
-      currentSessionGeneration: () =>
-          parent.target?.sessionGeneration ?? 0,
-      currentRustRound: () =>
-          parent.target?.ffiModel.rustConnectionRound ?? 0,
-    );
+    jobController = _createJobController();
     localController = FileController(
         isLocal: true,
         getSessionID: getSessionID,
@@ -98,6 +91,22 @@ class FileModel {
         fileFetcher: fileFetcher,
         getOtherSideDirectoryData: () => localController.directoryData());
     evtLoop = FileDialogEventLoop();
+  }
+
+  JobController _createJobController() {
+    return JobController(
+      getSessionID,
+      getDialogManager,
+      currentSessionGeneration: () => parent.target?.sessionGeneration ?? 0,
+      currentRustRound: () => parent.target?.ffiModel.rustConnectionRound ?? 0,
+    );
+  }
+
+  void beginNewSession() {
+    final controller = _createJobController();
+    jobController = controller;
+    localController.jobController = controller;
+    remoteController.jobController = controller;
   }
 
   Future<void> onReady() async {
@@ -179,6 +188,10 @@ class FileModel {
     // even if the event does not have a valid job ID. This allows for generic error handling
     // or logging of unexpected errors.
     jobController.jobError(evt);
+  }
+
+  void handleJobCancelAck(Map<String, dynamic> evt) {
+    jobController.handleJobCancelAck(evt);
   }
 
   Future<void> postOverrideFileConfirm(Map<String, dynamic> evt) async {
@@ -472,7 +485,7 @@ class FileController {
         directory.value.path == path;
   }
 
-  final JobController jobController;
+  JobController jobController;
   final WeakReference<FFI> rootState;
 
   final DirectoryData Function() getOtherSideDirectoryData;
@@ -846,6 +859,7 @@ class FileController {
     SelectedItems items, {
     List<Entry>? entriesSnapshot,
   }) async {
+    final controller = jobController;
     _removeCheckboxRemember = false;
     if (items.isLocal != isLocal) {
       debugPrint("Failed to removeFile, wrong files");
@@ -897,7 +911,7 @@ class FileController {
         fd.format(isWindows);
         dialogManager?.dismissAll();
         if (fd.entries.isEmpty) {
-          var deleteJobId = jobController.addDeleteDirJob(item, !isLocal, 0);
+          var deleteJobId = controller.addDeleteDirJob(item, !isLocal, 0);
           final confirm = await showRemoveDialog(
               translate(
                   "Are you sure you want to delete this empty directory?"),
@@ -905,7 +919,7 @@ class FileController {
               false);
           if (confirm == true) {
             if (!await _canDeleteIosLocalPath(item.path)) {
-              jobController.updateJobStatus(
+              controller.updateJobStatus(
                 deleteJobId,
                 error: "cancel",
                 file_num: 0,
@@ -919,7 +933,7 @@ class FileController {
               deleteJobId,
             );
           } else {
-            jobController.updateJobStatus(deleteJobId,
+            controller.updateJobStatus(deleteJobId,
                 error: "cancel", state: JobState.done);
           }
           return;
@@ -931,9 +945,9 @@ class FileController {
       int deleteJobId;
       if (item.isDirectory) {
         deleteJobId =
-            jobController.addDeleteDirJob(item, !isLocal, entries.length);
+            controller.addDeleteDirJob(item, !isLocal, entries.length);
       } else {
-        deleteJobId = jobController.addDeleteFileJob(item, !isLocal);
+        deleteJobId = controller.addDeleteFileJob(item, !isLocal);
       }
 
       for (var i = 0; i < entries.length; i++) {
@@ -952,7 +966,7 @@ class FileController {
             if (!await _canDeleteIosLocalPath(entries[i].path) ||
                 (item.isDirectory &&
                     !await _canDeleteIosLocalPath(item.path))) {
-              jobController.updateJobStatus(
+              controller.updateJobStatus(
                 deleteJobId,
                 file_num: i,
                 error: "cancel",
@@ -961,7 +975,7 @@ class FileController {
               return;
             }
             sendRemoveFile(entries[i].path, i, deleteJobId);
-            final res = await jobController.jobResultListener.start();
+            final res = await controller.jobResultListener.start();
             // handle remove res;
             if (item.isDirectory &&
                 res['file_num'] == (entries.length - 1).toString()) {
@@ -970,7 +984,7 @@ class FileController {
               }
             }
           } else {
-            jobController.updateJobStatus(deleteJobId,
+            controller.updateJobStatus(deleteJobId,
                 file_num: i, error: "cancel");
           }
           if (_removeCheckboxRemember) {
@@ -980,7 +994,7 @@ class FileController {
                   break;
                 }
                 sendRemoveFile(entries[j].path, j, deleteJobId);
-                final res = await jobController.jobResultListener.start();
+                final res = await controller.jobResultListener.start();
                 if (item.isDirectory &&
                     res['file_num'] == (entries.length - 1).toString()) {
                   if (await _canDeleteIosLocalPath(item.path)) {
@@ -989,7 +1003,7 @@ class FileController {
                 }
               }
             } else {
-              jobController.updateJobStatus(deleteJobId,
+              controller.updateJobStatus(deleteJobId,
                   error: "cancel",
                   file_num: entries.length,
                   state: JobState.done);
@@ -1191,6 +1205,12 @@ abstract class IosTransferCancelCoordinator {
   /// True while a cancellation for [jobId] has not settled on a terminal
   /// event or session close.
   bool isCancelInFlightForJob(int jobId);
+
+  /// Rust has stopped all readers/writers for [jobId] at [round].
+  bool onTransferCancelAck(int jobId, int round);
+
+  /// Whether this coordinator owns the cancel settlement of [jobId].
+  bool tracksTransferCancelAck(int jobId);
 }
 
 class IosTransferCancelTarget {
@@ -1219,6 +1239,8 @@ class JobController {
   final GetSessionID getSessionID;
   final GetDialogManager getDialogManager;
   final List<IosTransferCancelCoordinator> _iosTransferCancelCoordinators = [];
+  final List<void Function(int jobId)> _iosTransferTerminalListeners = [];
+  bool _clearTableWhenIosTransfersSettled = false;
   SessionID get sessionId => getSessionID();
   OverlayDialogManager? get alogManager => getDialogManager();
   int _lastTimeShowMsgbox = DateTime.now().millisecondsSinceEpoch;
@@ -1339,6 +1361,40 @@ class JobController {
     IosTransferCancelCoordinator coordinator,
   ) {
     _iosTransferCancelCoordinators.remove(coordinator);
+    _clearJobTableIfIosTransfersSettled();
+  }
+
+  void registerIosTransferTerminalListener(void Function(int jobId) listener) {
+    if (!_iosTransferTerminalListeners.contains(listener)) {
+      _iosTransferTerminalListeners.add(listener);
+    }
+  }
+
+  void unregisterIosTransferTerminalListener(void Function(int jobId) listener) {
+    _iosTransferTerminalListeners.remove(listener);
+  }
+
+  void _notifyIosTransferTerminal(int jobId) {
+    for (final listener
+        in List<void Function(int jobId)>.of(_iosTransferTerminalListeners)) {
+      listener(jobId);
+    }
+  }
+
+  /// Keeps [jobTable] available for protected transfers until every
+  /// registered coordinator has settled and unregistered, then clears it.
+  void clearAfterIosTransferSettlement() {
+    _clearTableWhenIosTransfersSettled = true;
+    _clearJobTableIfIosTransfersSettled();
+  }
+
+  void _clearJobTableIfIosTransfersSettled() {
+    if (!_clearTableWhenIosTransfersSettled ||
+        _iosTransferCancelCoordinators.isNotEmpty) {
+      return;
+    }
+    _clearTableWhenIosTransfersSettled = false;
+    clear();
   }
 
   IosTransferCancelCoordinator? _iosTransferCancelCoordinatorFor(int jobId) {
@@ -1401,6 +1457,42 @@ class JobController {
         _transferConflictRememberOverrideConfirm = null;
       }
     }
+  }
+
+  void handleJobCancelAck(Map<String, dynamic> evt) {
+    if (evt['name'] != null && evt['name'] != 'job_cancel_ack') return;
+    final id = int.tryParse(evt['id']?.toString() ?? '');
+    final round = int.tryParse(evt['round']?.toString() ?? '');
+    if (id == null || round == null) return;
+    var acknowledged = false;
+    var rejected = false;
+    for (final coordinator
+        in List<IosTransferCancelCoordinator>.of(_iosTransferCancelCoordinators)) {
+      if (coordinator.onTransferCancelAck(id, round)) {
+        acknowledged = true;
+      } else if (coordinator.tracksTransferCancelAck(id)) {
+        rejected = true;
+      }
+    }
+    if (!acknowledged && rejected) return;
+    final liveRound = currentRustRound;
+    if (!acknowledged && liveRound != null && liveRound != round) return;
+    if (liveRound == null &&
+        !acknowledged &&
+        _iosTransferCancelCoordinators.isNotEmpty) {
+      return;
+    }
+    final jobIndex = getJob(id);
+    if (jobIndex >= 0) {
+      final job = jobTable[jobIndex];
+      if (job.state != JobState.done && job.state != JobState.error) {
+        job.state = JobState.done;
+        job.err = 'cancel';
+        job.recvJobRes = true;
+        jobTable.refresh();
+      }
+    }
+    unregisterTransferConflictJob(id);
   }
 
   // return jobID
@@ -1476,6 +1568,7 @@ class JobController {
     final jobIndex = getJob(id);
     if (jobIndex == -1) {
       unregisterTransferConflictJob(id);
+      _notifyIosTransferTerminal(id);
       return true;
     }
     final job = jobTable[jobIndex];
@@ -1505,6 +1598,9 @@ class JobController {
     jobTable.refresh();
     if (job.state == JobState.done || job.state == JobState.error) {
       unregisterTransferConflictJob(id);
+    }
+    if (job.type == JobType.transfer && job.state == JobState.done) {
+      _notifyIosTransferTerminal(id);
     }
     if (job.type == JobType.deleteDir) {
       return job.state == JobState.done;
@@ -1549,8 +1645,13 @@ class JobController {
       if (job.state == JobState.done || job.state == JobState.error) {
         unregisterTransferConflictJob(job.id);
       }
+      if (job.type == JobType.transfer &&
+          (job.state == JobState.done || job.state == JobState.error)) {
+        _notifyIosTransferTerminal(job.id);
+      }
     } else {
       unregisterTransferConflictJob(id);
+      _notifyIosTransferTerminal(id);
     }
     if (err == _kOneWayFileTransferError) {
       if (DateTime.now().millisecondsSinceEpoch - _lastTimeShowMsgbox > 3000) {

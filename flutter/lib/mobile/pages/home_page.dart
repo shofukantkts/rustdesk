@@ -55,8 +55,8 @@ class HomePageState extends State<HomePage> {
         return IosServerConfigMigration(
           readOption: (key) => bind.mainGetOptionSync(key: key),
           readLocalOption: (key) => bind.mainGetLocalOption(key: key),
-          // mainGetLocalOption defaults a missing enable-webrtc to N on
-          // non-public servers; no FFI exposes the raw LocalConfig value.
+          readLocalOptionRaw: (key) =>
+              bind.mainGetLocalOptionRaw(key: key),
           writeOption: (key, value) =>
               bind.mainSetOption(key: key, value: value),
           writeLocalOption: (key, value) =>

@@ -1,8 +1,9 @@
 #[cfg(windows)]
 use std::os::windows::prelude::*;
 use std::{
+    borrow::Cow,
     fmt::{Debug, Display},
-    io::Cursor,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicI32, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -26,6 +27,50 @@ use hbb_common::{
 };
 
 static NEXT_JOB_ID: AtomicI32 = AtomicI32::new(1);
+
+const LIMITED_DECOMPRESS_CHUNK_SIZE: usize = 64 * 1024;
+
+fn max_window_log_for_budget(limit: u64) -> u32 {
+    let bytes = limit.max(1);
+    let log = if bytes.is_power_of_two() {
+        bytes.trailing_zeros()
+    } else {
+        64 - (bytes - 1).leading_zeros()
+    };
+    log.clamp(10, 31)
+}
+
+/// Stream-decompress a block without ever holding more than the remaining
+/// budget (plus one byte used to detect an overrun).
+fn decompress_with_budget(data: &[u8], remaining: u64) -> ResultType<Vec<u8>> {
+    if let Ok(Some(content_size)) = zstd::zstd_safe::get_frame_content_size(data) {
+        if content_size > remaining {
+            bail!("size_limit_exceeded");
+        }
+    }
+    let limit = remaining.saturating_add(1);
+    let mut decoder = zstd::stream::read::Decoder::new(data)?;
+    decoder.window_log_max(max_window_log_for_budget(limit))?;
+    let chunk_len = std::cmp::min(LIMITED_DECOMPRESS_CHUNK_SIZE as u64, limit) as usize;
+    let mut chunk = vec![0u8; chunk_len];
+    let mut output = Vec::new();
+    loop {
+        let headroom = limit.saturating_sub(output.len() as u64);
+        if headroom == 0 {
+            break;
+        }
+        let to_read = std::cmp::min(chunk.len() as u64, headroom) as usize;
+        let read = decoder.read(&mut chunk[..to_read])?;
+        if read == 0 {
+            break;
+        }
+        output.extend_from_slice(&chunk[..read]);
+        if output.len() as u64 > remaining {
+            bail!("size_limit_exceeded");
+        }
+    }
+    Ok(output)
+}
 
 pub fn get_next_job_id() -> i32 {
     NEXT_JOB_ID.fetch_add(1, Ordering::SeqCst)
@@ -380,6 +425,20 @@ impl DataStream {
             DataStream::BufStream(bs) => bs.read(buf).await,
         }
     }
+
+    async fn flush_and_shutdown(&mut self) -> std::io::Result<()> {
+        match self {
+            DataStream::FileStream(fs) => {
+                fs.flush().await?;
+                fs.shutdown().await?;
+            }
+            DataStream::BufStream(bs) => {
+                bs.flush().await?;
+                bs.shutdown().await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
@@ -417,6 +476,8 @@ pub struct TransferJob {
     default_overwrite_strategy: Option<bool>,
     #[serde(skip_serializing)]
     digest: FileDigest,
+    #[serde(skip_serializing)]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -764,6 +825,31 @@ impl TransferJob {
         if block.id != self.id {
             bail!("Wrong id");
         }
+        let limited: Option<(Cow<'_, [u8]>, u64)> = if let Some(max_bytes) = self.max_bytes {
+            let data: Cow<'_, [u8]> = if block.compressed {
+                let remaining = max_bytes.saturating_sub(self.finished_size);
+                Cow::Owned(decompress_with_budget(&block.data, remaining)?)
+            } else {
+                Cow::Borrowed(block.data.as_ref())
+            };
+            let finished_size = self
+                .finished_size
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| anyhow!("size_limit_exceeded"))?;
+            if finished_size > max_bytes {
+                bail!("size_limit_exceeded");
+            }
+            Some((data, finished_size))
+        } else {
+            None
+        };
+        if self.max_bytes.is_some()
+            && block.file_num as usize != self.file_num as usize
+            && (block.file_num as usize) < self.files.len()
+            && matches!(&self.data_source, DataSource::FilePath(_))
+        {
+            self.close_write_stream().await?;
+        }
         match &self.data_source {
             DataSource::FilePath(p) => {
                 let file_num = block.file_num as usize;
@@ -811,23 +897,33 @@ impl TransferJob {
                 }
             }
         }
-        if block.compressed {
-            let tmp = decompress(&block.data);
-            self.data_stream
-                .as_mut()
-                .ok_or(anyhow!("data stream is None"))?
-                .write_all(&tmp)
-                .await?;
-            self.finished_size += tmp.len() as u64;
-        } else {
-            self.data_stream
-                .as_mut()
-                .ok_or(anyhow!("file is None"))?
-                .write_all(&block.data)
-                .await?;
-            self.finished_size += block.data.len() as u64;
-        }
+        let (data, finished_size) = match limited {
+            Some(limited) => limited,
+            None => {
+                let data: Cow<'_, [u8]> = if block.compressed {
+                    Cow::Owned(decompress(&block.data))
+                } else {
+                    Cow::Borrowed(block.data.as_ref())
+                };
+                let finished_size = self.finished_size + data.len() as u64;
+                (data, finished_size)
+            }
+        };
+        self.data_stream
+            .as_mut()
+            .ok_or(anyhow!("data stream is None"))?
+            .write_all(data.as_ref())
+            .await?;
+        self.finished_size = finished_size;
         self.transferred += block.data.len() as u64;
+        Ok(())
+    }
+
+    /// Wait for all in-flight writes, then close the current data stream.
+    pub async fn close_write_stream(&mut self) -> ResultType<()> {
+        if let Some(mut stream) = self.data_stream.take() {
+            stream.flush_and_shutdown().await?;
+        }
         Ok(())
     }
 
@@ -1609,6 +1705,16 @@ mod tests {
         );
     }
 
+    fn new_block(id: i32, data: &[u8], compressed: bool) -> FileTransferBlock {
+        FileTransferBlock {
+            id,
+            file_num: 0,
+            data: data.to_vec().into(),
+            compressed,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn path_traversal_e2e_write_rejects_relative_escape() {
         let tmp_root = TestTempDir::new("rustdesk_e2e_relative");
@@ -1809,5 +1915,408 @@ mod tests {
             .set_files(vec![new_file_entry(r"\\?\C:\Windows\Temp\x.txt")])
             .expect_err("verbatim drive absolute path must be rejected");
         assert_err_contains(err, "absolute path");
+    }
+
+    #[tokio::test]
+    async fn write_accepts_exactly_max_bytes() {
+        let tmp_root = TestTempDir::new("rustdesk_write_limit_exact");
+        let downloads = tmp_root.join("downloads");
+        let mut job =
+            new_write_job(201, downloads.clone(), "exact.bin").expect("create write job");
+        job.max_bytes = Some(4);
+
+        job.write(new_block(201, b"abcd", false))
+            .await
+            .expect("block at the limit must be accepted");
+        if let Some(DataStream::FileStream(file)) = job.data_stream.as_mut() {
+            file.flush().await.expect("flush download");
+        }
+
+        assert_eq!(
+            std::fs::read(downloads.join("exact.bin.download")).expect("read download"),
+            b"abcd"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_rejects_one_byte_over_max_without_creating_file() {
+        let tmp_root = TestTempDir::new("rustdesk_write_limit_over");
+        let downloads = tmp_root.join("downloads");
+        let mut job =
+            new_write_job(202, downloads.clone(), "over.bin").expect("create write job");
+        job.max_bytes = Some(4);
+
+        let err = job
+            .write(new_block(202, b"abcde", false))
+            .await
+            .expect_err("block over the limit must be rejected");
+
+        assert_err_contains(err, "size_limit_exceeded");
+        assert!(!downloads.join("over.bin.download").exists());
+        assert_eq!(job.finished_size(), 0);
+    }
+
+    #[tokio::test]
+    async fn write_rejects_compressed_block_crossing_max_bytes() {
+        let tmp_root = TestTempDir::new("rustdesk_write_limit_compressed");
+        let downloads = tmp_root.join("downloads");
+        let mut job =
+            new_write_job(203, downloads.clone(), "compressed.bin").expect("create write job");
+        job.max_bytes = Some(16);
+        let compressed = compress(&vec![b'a'; 1024]);
+        assert!(compressed.len() < 1024);
+
+        let err = job
+            .write(new_block(203, &compressed, true))
+            .await
+            .expect_err("decompressed block over the limit must be rejected");
+
+        assert_err_contains(err, "size_limit_exceeded");
+        assert!(!downloads.join("compressed.bin.download").exists());
+        assert_eq!(job.finished_size(), 0);
+    }
+
+    #[tokio::test]
+    async fn write_without_max_bytes_keeps_unbounded_behavior() {
+        let tmp_root = TestTempDir::new("rustdesk_write_limit_none");
+        let downloads = tmp_root.join("downloads");
+        let mut job =
+            new_write_job(204, downloads.clone(), "unbounded.bin").expect("create write job");
+        let first = vec![b'a'; 300 * 1024];
+        let second = vec![b'b'; 300 * 1024];
+
+        job.write(new_block(204, &first, false))
+            .await
+            .expect("first block must be accepted");
+        job.write(new_block(204, &second, false))
+            .await
+            .expect("second block must be accepted");
+        if let Some(DataStream::FileStream(file)) = job.data_stream.as_mut() {
+            file.flush().await.expect("flush download");
+        }
+
+        assert_eq!(
+            std::fs::metadata(downloads.join("unbounded.bin.download"))
+                .expect("download metadata")
+                .len(),
+            (first.len() + second.len()) as u64
+        );
+        assert_eq!(job.finished_size(), (first.len() + second.len()) as u64);
+    }
+
+    #[tokio::test]
+    async fn write_without_max_bytes_validates_file_number_before_decompressing() {
+        let tmp_root = TestTempDir::new("rustdesk_write_limit_none_order");
+        let downloads = tmp_root.join("downloads");
+        let mut job =
+            new_write_job(210, downloads.clone(), "order.bin").expect("create write job");
+        assert!(job.max_bytes.is_none());
+
+        let block = FileTransferBlock {
+            id: 210,
+            file_num: 3,
+            data: b"definitely not a zstd frame".to_vec().into(),
+            compressed: true,
+            ..Default::default()
+        };
+        let err = job
+            .write(block)
+            .await
+            .expect_err("invalid file number must be rejected before decoding");
+
+        assert_err_contains(err, "Wrong file number");
+        assert!(!downloads.join("order.bin.download").exists());
+    }
+
+    #[test]
+    fn decompress_with_budget_accepts_payload_at_exact_limit() {
+        let input = vec![b'a'; 65_536];
+        let compressed = compress(&input);
+
+        let output =
+            decompress_with_budget(&compressed, input.len() as u64).expect("at-limit payload");
+
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn decompress_with_budget_rejects_one_byte_over_budget() {
+        let input = vec![b'a'; 4_097];
+        let compressed = compress(&input);
+
+        let err = decompress_with_budget(&compressed, 4_096)
+            .expect_err("one byte over budget must be rejected");
+
+        assert!(err.to_string().contains("size_limit_exceeded"));
+    }
+
+    #[test]
+    fn decompress_with_budget_propagates_corrupt_and_truncated_stream_errors() {
+        let mut junk = b"not a zstd frame".to_vec();
+        junk.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let junk_err = decompress_with_budget(&junk, 64).expect_err("non-zstd input");
+        assert!(!junk_err.to_string().contains("size_limit_exceeded"));
+
+        let input = vec![b'b'; 1_024];
+        let compressed = compress(&input);
+        let truncated = &compressed[..compressed.len() / 2];
+        let truncated_err =
+            decompress_with_budget(truncated, 4_096).expect_err("truncated zstd input");
+
+        assert!(!truncated_err.to_string().contains("size_limit_exceeded"));
+        assert!(decompress_with_budget(&[], 64).is_err());
+    }
+
+    #[test]
+    fn decompress_with_budget_rejects_oversized_content_size_without_decoding() {
+        let input = vec![0u8; 8 * 1024 * 1024];
+        let compressed = compress(&input);
+        assert!(compressed.len() < 64 * 1024);
+
+        let err = decompress_with_budget(&compressed, 64 * 1024)
+            .expect_err("oversized stream must be rejected before decoding");
+
+        assert!(err.to_string().contains("size_limit_exceeded"));
+    }
+
+    #[tokio::test]
+    async fn write_accepts_compressed_block_at_exact_max_bytes() {
+        let tmp_root = TestTempDir::new("rustdesk_write_compressed_exact");
+        let downloads = tmp_root.join("downloads");
+        let mut job =
+            new_write_job(205, downloads.clone(), "exact-compressed.bin").expect("create job");
+        let payload = vec![b'a'; 1_024];
+        let compressed = compress(&payload);
+        job.max_bytes = Some(payload.len() as u64);
+
+        job.write(new_block(205, &compressed, true))
+            .await
+            .expect("compressed block at the limit must be accepted");
+        job.close_write_stream().await.expect("close write stream");
+
+        assert_eq!(
+            std::fs::read(downloads.join("exact-compressed.bin.download")).expect("read download"),
+            payload
+        );
+        assert_eq!(job.finished_size(), payload.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn write_rejects_compressed_block_one_byte_over_max_bytes() {
+        let tmp_root = TestTempDir::new("rustdesk_write_compressed_over_one");
+        let downloads = tmp_root.join("downloads");
+        let mut job = new_write_job(206, downloads.clone(), "over-one.bin").expect("create job");
+        let payload = vec![b'a'; 1_025];
+        let compressed = compress(&payload);
+        job.max_bytes = Some(1_024);
+
+        let err = job
+            .write(new_block(206, &compressed, true))
+            .await
+            .expect_err("one byte over the limit must be rejected");
+
+        assert!(err.to_string().contains("size_limit_exceeded"));
+        assert!(!downloads.join("over-one.bin.download").exists());
+        assert_eq!(job.finished_size(), 0);
+    }
+
+    #[tokio::test]
+    async fn write_propagates_corrupt_compressed_block_instead_of_accepting_zero_bytes() {
+        let tmp_root = TestTempDir::new("rustdesk_write_compressed_corrupt");
+        let downloads = tmp_root.join("downloads");
+        let mut job = new_write_job(207, downloads.clone(), "corrupt.bin").expect("create job");
+        job.max_bytes = Some(64);
+        let junk = b"definitely not a zstd frame";
+
+        let err = job
+            .write(new_block(207, junk, true))
+            .await
+            .expect_err("corrupt compressed input must not be treated as empty");
+
+        assert!(!err.to_string().contains("size_limit_exceeded"));
+        assert!(!downloads.join("corrupt.bin.download").exists());
+        assert_eq!(job.finished_size(), 0);
+    }
+
+    #[tokio::test]
+    async fn write_rejects_oversized_compressed_bomb_without_buffering_output() {
+        let tmp_root = TestTempDir::new("rustdesk_write_compressed_bomb");
+        let downloads = tmp_root.join("downloads");
+        let mut job = new_write_job(208, downloads.clone(), "bomb.bin").expect("create job");
+        let payload = vec![0u8; 8 * 1024 * 1024];
+        let compressed = compress(&payload);
+        assert!(compressed.len() < 64 * 1024);
+        job.max_bytes = Some(64 * 1024);
+
+        let err = job
+            .write(new_block(208, &compressed, true))
+            .await
+            .expect_err("compressed bomb must be rejected");
+
+        assert!(err.to_string().contains("size_limit_exceeded"));
+        assert!(!downloads.join("bomb.bin.download").exists());
+        assert_eq!(job.finished_size(), 0);
+    }
+
+    #[tokio::test]
+    async fn close_write_stream_drains_pending_file_writes() {
+        let tmp_root = TestTempDir::new("rustdesk_write_close_stream");
+        let downloads = tmp_root.join("downloads");
+        let mut job = new_write_job(209, downloads.clone(), "drain.bin").expect("create job");
+        let payload = vec![b'z'; 512 * 1024];
+        job.max_bytes = Some(payload.len() as u64);
+
+        job.write(new_block(209, &payload, false))
+            .await
+            .expect("write payload");
+        job.close_write_stream().await.expect("close write stream");
+
+        assert!(job.data_stream.is_none());
+        assert_eq!(
+            std::fs::metadata(downloads.join("drain.bin.download"))
+                .expect("download metadata")
+                .len(),
+            payload.len() as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_write_switches_files_after_closing_previous_stream() {
+        let tmp_root = TestTempDir::new("rustdesk_write_limit_multifile");
+        let downloads = tmp_root.join("downloads");
+        let mut job = new_write_job(212, downloads.clone(), "first.bin").expect("create write job");
+        job.set_files(vec![
+            new_file_entry("first.bin"),
+            new_file_entry("second.bin"),
+        ])
+        .expect("set files");
+        job.max_bytes = Some(64);
+
+        job.write(FileTransferBlock {
+            id: 212,
+            file_num: 0,
+            data: b"first".to_vec().into(),
+            compressed: false,
+            ..Default::default()
+        })
+        .await
+        .expect("first file block");
+        job.write(FileTransferBlock {
+            id: 212,
+            file_num: 1,
+            data: b"second".to_vec().into(),
+            compressed: false,
+            ..Default::default()
+        })
+        .await
+        .expect("second file block");
+        job.close_write_stream().await.expect("close write stream");
+
+        assert_eq!(job.file_num(), 1);
+        assert_eq!(
+            std::fs::read(downloads.join("first.bin")).expect("published first file"),
+            b"first"
+        );
+        assert!(!downloads.join("first.bin.download").exists());
+        assert_eq!(
+            std::fs::read(downloads.join("second.bin.download")).expect("second download"),
+            b"second"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bounded_write_switch_keeps_previous_download_when_close_fails() {
+        let tmp_root = TestTempDir::new("rustdesk_write_limit_switch_fail");
+        let downloads = tmp_root.join("downloads");
+        let mut job = new_write_job(213, downloads.clone(), "first.bin").expect("create write job");
+        job.set_files(vec![
+            new_file_entry("first.bin"),
+            new_file_entry("second.bin"),
+        ])
+        .expect("set files");
+        job.max_bytes = Some(64);
+
+        job.write(FileTransferBlock {
+            id: 213,
+            file_num: 0,
+            data: b"first".to_vec().into(),
+            compressed: false,
+            ..Default::default()
+        })
+        .await
+        .expect("first file block");
+        if let Some(DataStream::FileStream(file)) = job.data_stream.as_mut() {
+            file.flush().await.expect("flush first download");
+        }
+
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .await
+            .expect("open /dev/full");
+        job.data_stream = Some(DataStream::FileStream(file));
+        job.data_stream
+            .as_mut()
+            .expect("data stream")
+            .write_all(b"payload")
+            .await
+            .expect("buffered write is accepted before flush");
+
+        job.write(FileTransferBlock {
+            id: 213,
+            file_num: 1,
+            data: b"second".to_vec().into(),
+            compressed: false,
+            ..Default::default()
+        })
+        .await
+        .expect_err("failing close must abort the file switch");
+
+        assert_eq!(job.file_num(), 0);
+        assert!(
+            job.data_stream.is_none(),
+            "failed close must release the handle"
+        );
+        assert!(
+            !downloads.join("first.bin").exists(),
+            "partial file must not be published"
+        );
+        assert!(downloads.join("first.bin.download").exists());
+        assert!(!downloads.join("second.bin.download").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn close_write_stream_releases_handle_when_flush_fails() {
+        use std::os::fd::AsRawFd;
+
+        let tmp_root = TestTempDir::new("rustdesk_write_close_stream_fail");
+        let mut job = new_write_job(211, tmp_root.join("downloads"), "fail.bin")
+            .expect("create job");
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .await
+            .expect("open /dev/full");
+        let fd = file.as_raw_fd();
+        job.data_stream = Some(DataStream::FileStream(file));
+        job.data_stream
+            .as_mut()
+            .expect("data stream")
+            .write_all(b"payload")
+            .await
+            .expect("buffered write is accepted before flush");
+
+        job.close_write_stream()
+            .await
+            .expect_err("flush to /dev/full must fail");
+
+        assert!(job.data_stream.is_none());
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_GETFD) },
+            -1,
+            "the file handle must be released even when flush fails"
+        );
     }
 }
