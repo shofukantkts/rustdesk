@@ -2979,6 +2979,7 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
         completed: false,
     };
     Some(tokio::spawn(async move {
+        let mut probe_guard = probe_guard;
         use hbb_common::futures::future::{select_ok, FutureExt};
         let tests = hbb_common::webrtc::WebRTCStream::default_stun_servers()
             .into_iter()
