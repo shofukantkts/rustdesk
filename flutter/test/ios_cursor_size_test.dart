@@ -1,11 +1,37 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/utils/image.dart';
 import 'package:flutter_hbb/utils/ios_cursor_size.dart';
+import 'package:uuid/uuid.dart';
+
+final _cursorSessionId = UuidValue('00000000-0000-4000-8000-0000000000aa');
+
+class _CursorFakeFFI implements FFI {
+  @override
+  UuidValue get sessionId => _cursorSessionId;
+
+  @override
+  bool closed = false;
+
+  @override
+  int sessionGeneration = 1;
+
+  @override
+  late final FfiModel ffiModel = FfiModel(WeakReference(this));
+
+  @override
+  late final QualityMonitorModel qualityMonitorModel =
+      QualityMonitorModel(WeakReference(this));
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 class _FakeOptionStore {
   final Map<String, String> values = <String, String>{};
@@ -33,6 +59,8 @@ class _FakeOptionStore {
 }
 
 void main() {
+  setUp(() => IosCursorSizeStore.instance.resetForTest());
+
   group('iOS cursor size parsing', () {
     test('defaults to 24 pt', () {
       expect(kIosCursorSizeDefault, 24.0);
@@ -425,9 +453,385 @@ void main() {
       expect(store.values[kIosCursorSizeGlobalKey], '40');
       controller.dispose();
     });
+
+    test('shared store keeps pending value and write order across controllers',
+        () async {
+      final store = _FakeOptionStore()
+        ..pendingLimit = 0
+        ..values[kIosCursorSizeGlobalKey] = '24';
+      final first = IosCursorSizeController(
+        peerId: 'peer-1',
+        readOption: store.read,
+        writeOption: store.write,
+      );
+      first.load(perConnection: false);
+      final drag = first.onDragStart();
+      first.onChangeEnd(30.0, dragGeneration: drag);
+      await Future<void>.delayed(Duration.zero);
+      expect(store.writes, isEmpty);
+      first.dispose();
+
+      // Reopening the page before the first write completes still sees 30.
+      final second = IosCursorSizeController(
+        peerId: 'peer-1',
+        readOption: store.read,
+        writeOption: store.write,
+      );
+      second.load(perConnection: false);
+      expect(second.notifier.value, 30.0);
+
+      final drag2 = second.onDragStart();
+      second.onChangeEnd(36.0, dragGeneration: drag2);
+      await Future<void>.delayed(Duration.zero);
+      expect(store.writes, isEmpty);
+      expect(store.maxInFlightPerKey, 1);
+
+      store.blocked.removeAt(0).complete();
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(store.writes, ['$kIosCursorSizeGlobalKey=30']);
+      store.blocked.removeAt(0).complete();
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(store.writes, [
+        '$kIosCursorSizeGlobalKey=30',
+        '$kIosCursorSizeGlobalKey=36',
+      ]);
+      expect(store.values[kIosCursorSizeGlobalKey], '36');
+      second.dispose();
+    });
+  });
+
+  group('iOS cursor size store', () {
+    test('failed earlier same-value write keeps latest pending preview',
+        () async {
+      const key = kIosCursorSizeGlobalKey;
+      var calls = 0;
+      final secondWrite = Completer<void>();
+      final written = <String>[];
+      Future<void> write(String k, String value) async {
+        calls++;
+        if (calls == 1) {
+          throw Exception('first failed');
+        }
+        await secondWrite.future;
+        written.add('$k=$value');
+      }
+
+      IosCursorSizeStore.instance.persist(key, 30, write);
+      IosCursorSizeStore.instance.persist(key, 30, write);
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, 2);
+      expect(IosCursorSizeStore.instance.latestValue(key), 30.0);
+
+      secondWrite.complete();
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(written, ['$key=30']);
+      expect(IosCursorSizeStore.instance.latestValue(key), isNull);
+    });
+  });
+
+  group('iOS cursor model', () {
+    test('iosRemotePixelBounds includes pixels on fractional far edges', () {
+      final bounds = iosRemotePixelBounds(
+        const Rect.fromLTRB(0, 0, 100.4, 80.2),
+        const Rect.fromLTRB(0, 0, 100.4, 80.2),
+      )!;
+      expect(bounds.right, 100);
+      expect(bounds.bottom, 80);
+
+      final exact = iosRemotePixelBounds(
+        const Rect.fromLTRB(0, 0, 100.0, 80.0),
+        const Rect.fromLTRB(0, 0, 100.0, 80.0),
+      )!;
+      expect(exact.right, 99);
+      expect(exact.bottom, 79);
+    });
+
+    test('CursorModel.clear clears _y and peer protection', () async {
+      final ffi = _CursorFakeFFI();
+      final cursor = CursorModel(WeakReference(ffi));
+      cursor.moveLocalToRemote(12, 34);
+      expect(cursor.y, 34);
+
+      await cursor.updateCursorPosition({'x': '5', 'y': '6'}, 'peer');
+      await Future<void>.delayed(const Duration(milliseconds: 2100));
+      await cursor.updateCursorPosition({'x': '5', 'y': '6'}, 'peer');
+      expect(cursor.gotMouseControl, isFalse);
+      expect(cursor.isPeerControlProtected, isTrue);
+
+      cursor.clear();
+      expect(cursor.x, -10000);
+      expect(cursor.y, -10000);
+      expect(cursor.gotMouseControl, isTrue);
+      expect(cursor.isPeerControlProtected, isFalse);
+    });
+
+    test('cursor_data with an invalid length is ignored safely', () async {
+      final ffi = _CursorFakeFFI();
+      final cursor = CursorModel(WeakReference(ffi));
+      await cursor.updateCursorData({
+        'id': 'bad',
+        'hotx': '1',
+        'hoty': '1',
+        'width': '2',
+        'height': '2',
+        'colors': jsonEncode([0, 0, 0, 255]),
+      });
+      expect(cursor.image, isNull);
+      expect(cursor.cache, isNull);
+    });
+
+    test('cursor_data decoded after the session changed is discarded',
+        () async {
+      final ffi = _CursorFakeFFI();
+      final cursor = CursorModel(WeakReference(ffi));
+      final future = cursor.updateCursorData({
+        'id': 'shape',
+        'hotx': '0',
+        'hoty': '0',
+        'width': '1',
+        'height': '1',
+        'colors': jsonEncode([255, 0, 0, 255]),
+      });
+      ffi.sessionGeneration = 2;
+      await future;
+      expect(cursor.image, isNull);
+      expect(cursor.cache, isNull);
+    });
+
+    test('CursorModel.clear clears visible max dim', () async {
+      final ffi = _CursorFakeFFI();
+      final cursor = CursorModel(WeakReference(ffi));
+      const width = 128;
+      const height = 128;
+      final colors = List<int>.filled(width * height * 4, 0);
+      for (var y = 1; y <= 22; y++) {
+        for (var x = 3; x <= 20; x++) {
+          colors[(y * width + x) * 4 + 3] = 255;
+        }
+      }
+      await cursor.updateCursorData({
+        'id': '-1',
+        'hotx': '3',
+        'hoty': '1',
+        'width': '$width',
+        'height': '$height',
+        'colors': jsonEncode(colors),
+      });
+      expect(cursor.image, isNotNull);
+      expect(cursor.visibleMaxDim, 22);
+
+      cursor.clear();
+      expect(cursor.visibleMaxDim, isNull);
+    });
+
+    test('missing new cursor image keeps old image and visible max dim paired',
+        () {
+      final ffi = _CursorFakeFFI();
+      final cursor = CursorModel(WeakReference(ffi));
+      const width = 128;
+      const height = 128;
+      final colors = List<int>.filled(width * height * 4, 0);
+      for (var y = 1; y <= 22; y++) {
+        for (var x = 3; x <= 20; x++) {
+          colors[(y * width + x) * 4 + 3] = 255;
+        }
+      }
+      return cursor.updateCursorData({
+        'id': '-1',
+        'hotx': '3',
+        'hoty': '1',
+        'width': '$width',
+        'height': '$height',
+        'colors': jsonEncode(colors),
+      }).then((_) {
+        final oldImage = cursor.image;
+        expect(oldImage, isNotNull);
+        expect(cursor.visibleMaxDim, 22);
+
+        cursor.id = 'missing';
+        cursor.updateCursorId({'id': 'missing'});
+        expect(identical(cursor.image, oldImage), isTrue);
+        expect(cursor.visibleMaxDim, 22);
+      });
+    });
+
+    test('cursor_data decoded after Dart reconnect request is discarded',
+        () async {
+      final ffi = _CursorFakeFFI();
+      final cursor = CursorModel(WeakReference(ffi));
+      final future = cursor.updateCursorData({
+        'id': 'shape',
+        'hotx': '0',
+        'hoty': '0',
+        'width': '1',
+        'height': '1',
+        'colors': jsonEncode([255, 0, 0, 255]),
+      });
+      ffi.ffiModel.bumpConnectionRound();
+      await future;
+      expect(cursor.image, isNull);
+      expect(cursor.cache, isNull);
+    });
+
+    test('cursor_data arriving during reconnect wait is ignored', () async {
+      final ffi = _CursorFakeFFI();
+      final cursor = CursorModel(WeakReference(ffi));
+      ffi.ffiModel.onSessionReconnectRequested();
+      final committed = await cursor.updateCursorData({
+        'id': 'shape',
+        'hotx': '0',
+        'hoty': '0',
+        'width': '1',
+        'height': '1',
+        'colors': jsonEncode([255, 0, 0, 255]),
+      });
+      expect(committed, isFalse);
+      expect(cursor.image, isNull);
+      expect(cursor.cache, isNull);
+    });
+
+    Map<String, dynamic> cursorData(String id, int width, int height) => {
+          'id': id,
+          'hotx': '0',
+          'hoty': '0',
+          'width': '$width',
+          'height': '$height',
+          'colors': jsonEncode(List<int>.filled(width * height * 4, 255)),
+        };
+
+    test('consecutive cursor_data A then B shows B and keeps A cached',
+        () async {
+      final ffi = _CursorFakeFFI();
+      final cursor = CursorModel(WeakReference(ffi));
+      final futureA = cursor.updateCursorData(cursorData('A', 1, 1));
+      final futureB = cursor.updateCursorData(cursorData('B', 16, 16));
+      await Future.wait([futureA, futureB]);
+
+      expect(cursor.cache?.id, 'B');
+      expect(cursor.image?.width, 16);
+      expect(cursor.image?.height, 16);
+      expect(cursor.visibleMaxDim, 16);
+
+      cursor.id = 'A';
+      cursor.updateCursorId({'id': 'A'});
+      expect(cursor.cache?.id, 'A');
+      expect(cursor.image?.width, 1);
+      expect(cursor.visibleMaxDim, 1);
+    });
+
+    test('cursor_id selecting a shape during its decode still shows it',
+        () async {
+      final ffi = _CursorFakeFFI();
+      final cursor = CursorModel(WeakReference(ffi));
+      final future = cursor.updateCursorData(cursorData('shape', 4, 4));
+      cursor.id = 'shape';
+      cursor.updateCursorId({'id': 'shape'});
+      await future;
+
+      expect(cursor.cache?.id, 'shape');
+      expect(cursor.image?.width, 4);
+      expect(cursor.image?.height, 4);
+      expect(cursor.visibleMaxDim, 4);
+    });
   });
 
   group('iOS cursor geometry', () {
+    test('visible max dim ignores transparent padding for scale', () {
+      const width = 128;
+      const height = 128;
+      final rgba = Uint8List(width * height * 4);
+      for (var y = 1; y <= 22; y++) {
+        for (var x = 3; x <= 20; x++) {
+          rgba[(y * width + x) * 4 + 3] = 255;
+        }
+      }
+      // Alpha at the threshold does not count toward the visible box.
+      rgba[3] = 8;
+      expect(computeCursorVisibleMaxDim(rgba, width, height), 22);
+
+      final canvasGeometry = computeIosCanvasCursorGeometry(
+        imageWidth: width,
+        imageHeight: height,
+        hotx: 3,
+        hoty: 1,
+        sizePt: 24,
+        remoteX: 100,
+        remoteY: 50,
+        canvasScale: 1.5,
+        canvasX: 110,
+        canvasY: 70,
+        adjustY: 42,
+        visibleMaxDim: 22,
+      );
+      expect(canvasGeometry.scale, 24 / 22);
+      expect(22 * canvasGeometry.scale, 24);
+      expect((canvasGeometry.x + 3) * canvasGeometry.scale,
+          100 * 1.5 + 110);
+      expect((canvasGeometry.y + 1) * canvasGeometry.scale,
+          50 * 1.5 + 70 + 42);
+
+      final floatingGeometry = computeIosFloatingCursorGeometry(
+        imageWidth: width,
+        imageHeight: height,
+        hotx: 3,
+        hoty: 1,
+        sizePt: 24,
+        visibleMaxDim: 22,
+      );
+      expect(floatingGeometry.scale, 24 / 22);
+      expect(22 * floatingGeometry.scale, 24);
+      expect(floatingGeometry.x, -3);
+      expect(floatingGeometry.y, -1);
+    });
+
+    test('fully transparent cursor returns null and falls back to maxDim', () {
+      const width = 256;
+      const height = 256;
+      final rgba = Uint8List(width * height * 4);
+      expect(computeCursorVisibleMaxDim(rgba, width, height), isNull);
+      expect(computeCursorVisibleMaxDim(Uint8List(8), 0, 1), isNull);
+      expect(computeCursorVisibleMaxDim(Uint8List(8), 1, 1), isNull);
+
+      final geometry = computeIosCanvasCursorGeometry(
+        imageWidth: width,
+        imageHeight: height,
+        hotx: 0,
+        hoty: 0,
+        sizePt: 24,
+        remoteX: 0,
+        remoteY: 0,
+        canvasScale: 1,
+        canvasX: 0,
+        canvasY: 0,
+        adjustY: 0,
+      );
+      expect(geometry.scale, 24 / 256);
+
+      final outOfRange = computeIosFloatingCursorGeometry(
+        imageWidth: 32,
+        imageHeight: 16,
+        hotx: 0,
+        hoty: 0,
+        sizePt: 24,
+        visibleMaxDim: 64,
+      );
+      expect(outOfRange.scale, 24 / 32);
+
+      final zero = computeIosFloatingCursorGeometry(
+        imageWidth: 32,
+        imageHeight: 16,
+        hotx: 0,
+        hoty: 0,
+        sizePt: 24,
+        visibleMaxDim: 0,
+      );
+      expect(zero.scale, 24 / 32);
+    });
+
     test('canvas geometry uses long side, non-zero hotspot and adjustY', () {
       final geometry = computeIosCanvasCursorGeometry(
         imageWidth: 16,
@@ -515,6 +919,60 @@ void main() {
       expect(geometry.x, -7);
       expect(geometry.y, -3);
       expect(40 * geometry.scale, 30);
+    });
+
+    test('tiny visible pixels are capped while full cursor sizes scale', () {
+      final tiny = computeIosCanvasCursorGeometry(
+        imageWidth: 256,
+        imageHeight: 256,
+        hotx: 128,
+        hoty: 128,
+        sizePt: 48,
+        remoteX: 100,
+        remoteY: 50,
+        canvasScale: 1,
+        canvasX: 0,
+        canvasY: 0,
+        adjustY: 0,
+        visibleMaxDim: 1,
+      );
+      expect(tiny.scale, kIosCursorMaxUpscale);
+      expect(tiny.scale, lessThanOrEqualTo(4.0));
+
+      final tinyFloating = computeIosFloatingCursorGeometry(
+        imageWidth: 256,
+        imageHeight: 256,
+        hotx: 128,
+        hoty: 128,
+        sizePt: 48,
+        visibleMaxDim: 1,
+      );
+      expect(tinyFloating.scale, kIosCursorMaxUpscale);
+
+      final arrow = computeIosCanvasCursorGeometry(
+        imageWidth: 128,
+        imageHeight: 128,
+        hotx: 3,
+        hoty: 1,
+        sizePt: 48,
+        remoteX: 100,
+        remoteY: 50,
+        canvasScale: 1,
+        canvasX: 0,
+        canvasY: 0,
+        adjustY: 0,
+        visibleMaxDim: 22,
+      );
+      expect(arrow.scale, closeTo(48 / 22, 1e-9));
+
+      final defaultCursor = computeIosFloatingCursorGeometry(
+        imageWidth: 16,
+        imageHeight: 16,
+        hotx: 0,
+        hoty: 0,
+        sizePt: 48,
+      );
+      expect(defaultCursor.scale, 3.0);
     });
   });
 
@@ -750,7 +1208,9 @@ void main() {
           find.byKey(const ValueKey('slider')), const Offset(500, 0));
       await tester.pump();
       expect(controller.value, greaterThan(24.0));
-      final expectedScale = controller.value / 8.0;
+      final rawScale = controller.value / 8.0;
+      final expectedScale =
+          rawScale > kIosCursorMaxUpscale ? kIosCursorMaxUpscale : rawScale;
       expect(canvasPainter().image, same(image));
       expect(floatingPainter().image, same(image));
       expect(canvasPainter().scale, closeTo(expectedScale, 1e-9));

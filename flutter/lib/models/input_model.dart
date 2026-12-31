@@ -1444,8 +1444,8 @@ class InputModel {
   Future<void> moveMouse(double x, double y, {int? expectedRound}) async {
     if (!keyboardPerm) return;
     if (isViewCamera) return;
-    var x2 = x.toInt();
-    var y2 = y.toInt();
+    var x2 = isIOS ? quantizeIosRemotePixel(x) : x.toInt();
+    var y2 = isIOS ? quantizeIosRemotePixel(y) : y.toInt();
     final evt = <String, dynamic>{'x': '$x2', 'y': '$y2'};
     if (expectedRound != null && expectedRound > 0) {
       evt['expected_round'] = '$expectedRound';
@@ -2374,8 +2374,12 @@ class InputModel {
         return;
       }
       evtValue = {
-        'x': pos.x.toInt(),
-        'y': pos.y.toInt(),
+        'x': isIOS
+            ? quantizeIosRemotePixel(pos.x.toDouble())
+            : pos.x.toInt(),
+        'y': isIOS
+            ? quantizeIosRemotePixel(pos.y.toDouble())
+            : pos.y.toInt(),
       };
     }
 
@@ -2404,7 +2408,8 @@ class InputModel {
       if (selfGetControl) {
         cursorModel.gotMouseControl = true;
       } else {
-        lastMousePos = ui.Offset(x, y);
+        // Keep the anchor fixed once the protection window has expired so
+        // accumulated small local movements can still win control back.
         return true;
       }
     }
@@ -2469,8 +2474,10 @@ class InputModel {
       evt['x'] = '0';
       evt['y'] = '0';
     } else {
-      evt['x'] = '${pos.x.toInt()}';
-      evt['y'] = '${pos.y.toInt()}';
+      evt['x'] =
+          '${isIOS ? quantizeIosRemotePixel(pos.x.toDouble()) : pos.x.toInt()}';
+      evt['y'] =
+          '${isIOS ? quantizeIosRemotePixel(pos.y.toDouble()) : pos.y.toInt()}';
     }
 
     final buttons = evt['buttons'];
@@ -2558,7 +2565,24 @@ class InputModel {
         canvasModel.moveDesktopMouse(x, y);
       }
 
-      canvasModel.updateLocalCursor(x, y);
+      // Auto pan / edge scroll may have changed the canvas; take a fresh
+      // transform snapshot and use it for both local preview and remote pixel.
+      canvas = CanvasCoords.fromCanvasModel(canvasModel);
+      rect = ffiModel.rect;
+      final pos = _handlePointerDevicePos(
+        kind,
+        x,
+        y,
+        isMove,
+        canvas,
+        rect,
+        evtType,
+        onExit: onExit,
+        buttons: buttons,
+      );
+      canvasModel.updateLocalCursorForRemote(
+          x, y, pos?.x.toDouble(), pos?.y.toDouble());
+      return pos;
     }
 
     return _handlePointerDevicePos(

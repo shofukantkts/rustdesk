@@ -28,6 +28,7 @@ import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
+import 'package:flutter_hbb/utils/ios_cursor_size.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 import 'package:tuple/tuple.dart';
 import 'package:image/image.dart' as img2;
@@ -135,6 +136,7 @@ class FfiModel with ChangeNotifier {
   int _connectionRound = 0;
   int _rustConnectionRound = 0;
   int _connectionRoundAtRustReady = 0;
+  bool _iosAwaitingRustReady = false;
   int _peerInfoRustRound = 0;
   Timer? _iosReconnectLoadingTimer;
   bool _iosReconnectPending = false;
@@ -162,6 +164,7 @@ class FfiModel with ChangeNotifier {
   int get iosReconnectEpoch => _iosReconnectEpoch;
   int get connectionRound => _connectionRound;
   int get rustConnectionRound => _rustConnectionRound;
+  bool get isIosAwaitingRustReady => _iosAwaitingRustReady;
 
   bool get isPeerInfoReadyForCurrentRound =>
       _rustConnectionRound > 0 &&
@@ -175,6 +178,20 @@ class FfiModel with ChangeNotifier {
 
   void bumpConnectionRound() {
     _connectionRound++;
+  }
+
+  void resetConnectionRoundsForNewSession() {
+    _rustConnectionRound = 0;
+    _connectionRoundAtRustReady = 0;
+    _iosAwaitingRustReady = false;
+  }
+
+  /// Records a reconnect request without advancing the Rust round. Rust is
+  /// the single source of truth for the connection round and may ignore a
+  /// duplicate reconnect request while it is still connecting.
+  void onSessionReconnectRequested() {
+    bumpConnectionRound();
+    _iosAwaitingRustReady = true;
   }
 
   void _bumpIosReconnectEpoch() {
@@ -290,6 +307,10 @@ class FfiModel with ChangeNotifier {
   updatePermission(Map<String, dynamic> evt, String id) {
     final round = int.tryParse(evt['round']?.toString() ?? '');
     if (round != null && round < _rustConnectionRound) return;
+    if (_iosAwaitingRustReady &&
+        (round == null || round <= _rustConnectionRound)) {
+      return;
+    }
 
     // Track previous keyboard permission to detect revocation.
     final hadKeyboardPerm = _permissions['keyboard'] != false;
@@ -335,6 +356,7 @@ class FfiModel with ChangeNotifier {
     _iosDocumentPickerSuppressedInactive = false;
     isIosPipActive = false;
     _iosBackgroundInterruptedConnection = false;
+    _iosAwaitingRustReady = false;
     _bumpIosReconnectEpoch();
     _iosReconnectLoadingTimer?.cancel();
     _iosReconnectLoadingTimer = null;
@@ -368,6 +390,22 @@ class FfiModel with ChangeNotifier {
     } catch (e) {
       //
     }
+  }
+
+  void handleConnectionReadyEvent(Map<String, dynamic> evt, String peerId) {
+    final round = int.tryParse(evt['round']?.toString() ?? '');
+    if (round != null && round < _rustConnectionRound) return;
+    if (round != null && round >= _rustConnectionRound) {
+      _rustConnectionRound = round;
+      _connectionRoundAtRustReady = _connectionRound;
+      _iosAwaitingRustReady = false;
+      parent.target?.fileModel.fileFetcher.setConnectionRound(round);
+      notifyListeners();
+    }
+    setConnectionType(peerId, evt['secure'] == 'true', evt['direct'] == 'true',
+        evt['stream_type'] ?? '');
+    resetRestartReconnectState();
+    parent.target?.qualityMonitorModel.resetRound();
   }
 
   Widget? getConnectionImageText() {
@@ -411,7 +449,6 @@ class FfiModel with ChangeNotifier {
     setConnectionType(peerId, data.secure, data.direct, data.streamType);
     await handlePeerInfo(data.peerInfo, peerId, true);
     for (final element in data.cursorDataList) {
-      updateLastCursorId(element);
       await handleCursorData(element);
     }
     if (data.lastCursorId.isNotEmpty) {
@@ -446,22 +483,11 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
-        final round = int.tryParse(evt['round']?.toString() ?? '');
-        if (round != null && round >= _rustConnectionRound) {
-          _rustConnectionRound = round;
-          _connectionRoundAtRustReady = _connectionRound;
-          parent.target?.fileModel.fileFetcher.setConnectionRound(round);
-          notifyListeners();
-        }
-        setConnectionType(peerId, evt['secure'] == 'true',
-            evt['direct'] == 'true', evt['stream_type'] ?? '');
-        resetRestartReconnectState();
-        parent.target?.qualityMonitorModel.resetRound();
+        handleConnectionReadyEvent(evt, peerId);
       } else if (name == 'switch_display') {
         // switch display is kept for backward compatibility
         handleSwitchDisplay(evt, sessionId, peerId);
       } else if (name == 'cursor_data') {
-        updateLastCursorId(evt);
         await handleCursorData(evt);
         if (!_isSessionCurrent(eventGeneration)) return;
       } else if (name == 'cursor_id') {
@@ -1055,8 +1081,7 @@ class FfiModel with ChangeNotifier {
         parent.target?.inputModel.setRelativeMouseMode(false);
         _cancelPendingMonitorRestore();
         parent.target?.fileModel.beginRemoteSession();
-        bumpConnectionRound();
-        _rustConnectionRound++;
+        onSessionReconnectRequested();
         bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
         clearPermissions();
         final generation = _sessionGeneration;
@@ -1478,8 +1503,7 @@ class FfiModel with ChangeNotifier {
     _cancelPendingMonitorRestore();
     final generation = _sessionGeneration;
     parent.target?.fileModel.beginRemoteSession();
-    bumpConnectionRound();
-    _rustConnectionRound++;
+    onSessionReconnectRequested();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
     if (isIOS && _pi.isSet.isTrue) {
@@ -2082,9 +2106,12 @@ class FfiModel with ChangeNotifier {
     parent.target?.cursorModel.updateCursorId(evt);
   }
 
-  handleCursorData(Map<String, dynamic> evt) async {
+  Future<bool> handleCursorData(Map<String, dynamic> evt) async {
+    final committed =
+        await parent.target?.cursorModel.updateCursorData(evt) ?? false;
+    if (!committed) return false;
     cachedPeerData.cursorDataList.add(evt);
-    await parent.target?.cursorModel.updateCursorData(evt);
+    return true;
   }
 
   /// Handle the peer info synchronization event based on [evt].
@@ -3027,12 +3054,22 @@ class CanvasModel with ChangeNotifier {
   }
 
   void updateLocalCursor(double x, double y) {
+    updateLocalCursorForRemote(x, y, null, null);
+  }
+
+  void updateLocalCursorForRemote(
+      double x, double y, double? remoteX, double? remoteY) {
     if (parent.target?.ffiModel.viewOnly == true) return;
     // If keyboard is not permitted, do not move cursor when mouse is moving.
     if (parent.target != null && parent.target!.ffiModel.keyboard) {
       // Draw cursor if is not desktop.
       if (!(isDesktop || isWebDesktop)) {
-        parent.target!.cursorModel.moveLocal(x, y);
+        final cursorModel = parent.target!.cursorModel;
+        if (remoteX != null && remoteY != null) {
+          cursorModel.moveLocalToRemote(remoteX, remoteY);
+        } else {
+          cursorModel.moveLocal(x, y);
+        }
       } else {
         try {
           RemoteCursorMovedState.find(id).value = false;
@@ -3392,6 +3429,41 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
+  /// iOS atomic two-finger zoom + pan.
+  ///
+  /// [scaleFactor] is the raw `Dnow / Dprev` span ratio so that reversing
+  /// direction at the min/max scale boundary reacts immediately. The zoom
+  /// and pan are applied together around the focal point and clamped once.
+  void updateIosTwoFingerPinch({
+    required double scaleFactor,
+    required Offset prevLocalFocal,
+    required Offset localFocal,
+  }) {
+    if (!scaleFactor.isFinite || scaleFactor <= 0) return;
+    if (parent.target?.imageModel.image == null) return;
+    final minS = parent.target?.imageModel.minScale ?? 1;
+    final maxS = parent.target?.imageModel.maxScale ?? 1;
+    final result = computeIosTwoFingerPinchTransform(
+      currentScale: _scale,
+      currentX: _x,
+      currentY: _y,
+      adjustY: getAdjustY(),
+      scaleFactor: scaleFactor,
+      minScale: minS,
+      maxScale: maxS,
+      prevLocalFocal: prevLocalFocal,
+      localFocal: localFocal,
+    );
+    _scale = result.scale;
+    _x = result.x;
+    _y = result.y;
+    _clampIosCanvasOffset();
+    if (isMobile) {
+      isMobileCanvasChanged = true;
+    }
+    notifyListeners();
+  }
+
   // For reset canvas to the last view style
   reset() {
     _scale = _lastViewStyle.scale;
@@ -3644,6 +3716,7 @@ class PredefinedCursor {
   ui.Image? _image;
   img2.Image? _image2;
   CursorData? _cache;
+  int? _visibleMaxDim;
   String png;
   String id;
   double Function(double)? hotxGetter;
@@ -3656,13 +3729,22 @@ class PredefinedCursor {
 
   ui.Image? get image => _image;
   CursorData? get cache => _cache;
+  int? get visibleMaxDim => _visibleMaxDim;
 
   init() {
+    _visibleMaxDim = null;
     _image2 = img2.decodePng(base64Decode(png));
     if (_image2 != null) {
       // The png type of forbidden cursor image is `PngColorType.indexed`.
       if (id == kPreForbiddenCursorId) {
         _image2 = _image2!.convert(format: img2.Format.uint8, numChannels: 4);
+      }
+      try {
+        final rgba = _image2!.getBytes(order: img2.ChannelOrder.rgba);
+        _visibleMaxDim =
+            computeCursorVisibleMaxDim(rgba, _image2!.width, _image2!.height);
+      } catch (_) {
+        _visibleMaxDim = null;
       }
 
       () async {
@@ -3707,10 +3789,53 @@ class PredefinedCursor {
     Rect display, Rect visible) {
   final left = max(display.left, visible.left).ceil();
   final top = max(display.top, visible.top).ceil();
-  final right = (min(display.right, visible.right) - 1.0).floor();
-  final bottom = (min(display.bottom, visible.bottom) - 1.0).floor();
+  final right = min(display.right, visible.right).ceil() - 1;
+  final bottom = min(display.bottom, visible.bottom).ceil() - 1;
   if (right < left || bottom < top) return null;
   return (left: left, top: top, right: right, bottom: bottom);
+}
+
+/// Quantizes a remote display coordinate to the integer pixel shared by the
+/// iOS local cursor preview and the value sent to the remote host.
+int quantizeIosRemotePixel(double value) => value.floor();
+
+Offset quantizeIosRemotePosition(Offset position) => Offset(
+      quantizeIosRemotePixel(position.dx).toDouble(),
+      quantizeIosRemotePixel(position.dy).toDouble(),
+    );
+
+/// Advances the unquantized cursor position and returns the integer pixel
+/// delta for drawing and canvas panning, preserving fractional displacement.
+({Offset position, Offset delta}) advanceIosCursorPosition(
+    Offset current, Offset next) {
+  final before = quantizeIosRemotePosition(current);
+  final after = quantizeIosRemotePosition(next);
+  return (position: next, delta: after - before);
+}
+
+/// Computes the iOS two-finger pinch transform from raw span ratios.
+///
+/// Zoom and pan are applied atomically around the focal point so the content
+/// point under [prevLocalFocal] lands under [localFocal] without drift.
+({double scale, double x, double y}) computeIosTwoFingerPinchTransform({
+  required double currentScale,
+  required double currentX,
+  required double currentY,
+  required double adjustY,
+  required double scaleFactor,
+  required double minScale,
+  required double maxScale,
+  required Offset prevLocalFocal,
+  required Offset localFocal,
+}) {
+  final targetScale =
+      (currentScale * scaleFactor).clamp(minScale, maxScale).toDouble();
+  final r = currentScale > 0 ? targetScale / currentScale : 1.0;
+  final tX = currentX;
+  final tY = currentY + adjustY;
+  final nextTX = localFocal.dx - (prevLocalFocal.dx - tX) * r;
+  final nextTY = localFocal.dy - (prevLocalFocal.dy - tY) * r;
+  return (scale: targetScale, x: nextTX, y: nextTY - adjustY);
 }
 
 /// Clamps a remote display coordinate to the valid integer pixel range
@@ -3718,14 +3843,16 @@ class PredefinedCursor {
 Offset? clampIosRemotePixelToRect(Offset raw, Rect display, Rect visible) {
   final bounds = iosRemotePixelBounds(display, visible);
   if (bounds == null) return null;
-  final x = raw.dx.floor().clamp(bounds.left, bounds.right).toDouble();
-  final y = raw.dy.floor().clamp(bounds.top, bounds.bottom).toDouble();
+  final x = quantizeIosRemotePixel(raw.dx).clamp(bounds.left, bounds.right).toDouble();
+  final y = quantizeIosRemotePixel(raw.dy).clamp(bounds.top, bounds.bottom).toDouble();
   return Offset(x, y);
 }
 
 class CursorModel with ChangeNotifier {
   ui.Image? _image;
   final _images = <String, Tuple3<ui.Image, double, double>>{};
+  final Map<String, int?> _visibleMaxDims = {};
+  int? _visibleMaxDim;
   CursorData? _cache;
   final _cacheMap = <String, CursorData>{};
   final _cacheKeys = <String>{};
@@ -3734,6 +3861,7 @@ class CursorModel with ChangeNotifier {
   // int.parse(evt['id']) may cause FormatException
   // So we use String here.
   String _id = "-1";
+  int _idRevision = 0;
   double _hotx = 0;
   double _hoty = 0;
   double _displayOriginX = 0;
@@ -3813,9 +3941,12 @@ class CursorModel with ChangeNotifier {
 
   ui.Image? get image => _image;
   CursorData? get cache => _cache;
+  int? get visibleMaxDim => _visibleMaxDim;
 
-  double get x => _x - _displayOriginX;
-  double get y => _y - _displayOriginY;
+  double get x =>
+      (isIOS ? quantizeIosRemotePixel(_x) : _x) - _displayOriginX;
+  double get y =>
+      (isIOS ? quantizeIosRemotePixel(_y) : _y) - _displayOriginY;
   double get displayOriginX => _displayOriginX;
   double get displayOriginY => _displayOriginY;
 
@@ -3826,7 +3957,11 @@ class CursorModel with ChangeNotifier {
   double get hotx => _hotx;
   double get hoty => _hoty;
 
-  set id(String id) => _id = id;
+  set id(String id) {
+    if (_id == id) return;
+    _id = id;
+    _idRevision++;
+  }
 
   bool get isPeerControlProtected =>
       DateTime.now().difference(_lastPeerMouse).inMilliseconds <
@@ -3855,7 +3990,9 @@ class CursorModel with ChangeNotifier {
     final yoffset = parent.target?.canvasModel.y ?? 0;
     final scale = parent.target?.canvasModel.scale ?? 1;
     final x0 = _displayOriginX - xoffset / scale;
-    final y0 = _displayOriginY - yoffset / scale;
+    final adjust =
+        isIOS ? (parent.target?.canvasModel.getAdjustY() ?? 0.0) : 0.0;
+    final y0 = _displayOriginY - (yoffset + adjust) / scale;
     return Rect.fromLTWH(x0, y0, size.width / scale, size.height / scale);
   }
 
@@ -3946,9 +4083,25 @@ class CursorModel with ChangeNotifier {
       _lastIsBlocked = true;
       return false;
     }
-    if (!_moveLocalIfInRemoteRect(local.dx, local.dy)) {
+    final raw = getRemotePosInRect(local);
+    if (raw == null) {
       return false;
     }
+    final visible = getVisibleRect();
+    if (raw.dx >= visible.right || raw.dy >= visible.bottom) {
+      return false;
+    }
+    final rect = parent.target?.ffiModel.rect;
+    if (rect != null && (raw.dx >= rect.right || raw.dy >= rect.bottom)) {
+      return false;
+    }
+    final pixel = clampIosRemotePixel(raw);
+    if (pixel == null) {
+      return false;
+    }
+    _x = pixel.dx;
+    _y = pixel.dy;
+    notifyListeners();
     await parent.target?.inputModel
         .moveMouse(_x, _y, expectedRound: expectedRound);
     return true;
@@ -4009,8 +4162,9 @@ class CursorModel with ChangeNotifier {
       {int? expectedRound}) async {
     _lastIsBlocked = false;
     if (!_isValidIosRemotePixel(remotePixel)) return false;
-    _x = remotePixel.dx;
-    _y = remotePixel.dy;
+    final quantized = quantizeIosRemotePosition(remotePixel);
+    _x = quantized.dx;
+    _y = quantized.dy;
     notifyListeners();
     await parent.target?.inputModel
         .moveMouse(_x, _y, expectedRound: expectedRound);
@@ -4051,9 +4205,12 @@ class CursorModel with ChangeNotifier {
   }
 
   bool _moveLocalIfInRemoteRect(double x, double y) {
-    final newPos = getRemotePosInRect(Offset(x, y));
+    var newPos = getRemotePosInRect(Offset(x, y));
     if (newPos == null) {
       return false;
+    }
+    if (isIOS) {
+      newPos = quantizeIosRemotePosition(newPos);
     }
     _x = newPos.dx;
     _y = newPos.dy;
@@ -4065,6 +4222,19 @@ class CursorModel with ChangeNotifier {
     final newPos = _getNewPos(x, y, adjust);
     _x = newPos.dx;
     _y = newPos.dy;
+    notifyListeners();
+  }
+
+  /// Moves the local cursor preview to an already mapped remote position.
+  void moveLocalToRemote(double x, double y) {
+    if (isIOS) {
+      final quantized = quantizeIosRemotePosition(Offset(x, y));
+      _x = quantized.dx;
+      _y = quantized.dy;
+    } else {
+      _x = x;
+      _y = y;
+    }
     notifyListeners();
   }
 
@@ -4160,8 +4330,17 @@ class CursorModel with ChangeNotifier {
     }
     dx = newPos.x - _x;
     dy = newPos.y - _y;
-    _x = newPos.x;
-    _y = newPos.y;
+    if (isIOS) {
+      final step = advanceIosCursorPosition(
+          Offset(_x, _y), Offset(newPos.x, newPos.y));
+      dx = step.delta.dx;
+      dy = step.delta.dy;
+      _x = step.position.dx;
+      _y = step.position.dy;
+    } else {
+      _x = newPos.x;
+      _y = newPos.y;
+    }
     if (tryMoveCanvasX && dx != 0) {
       parent.target?.canvasModel.panX(-dx * scale);
     }
@@ -4253,32 +4432,107 @@ class CursorModel with ChangeNotifier {
   disposeImages() {
     _images.forEach((_, v) => v.item1.dispose());
     _images.clear();
+    _visibleMaxDims.clear();
+    _visibleMaxDim = null;
   }
 
-  updateCursorData(Map<String, dynamic> evt) async {
-    final id = evt['id'];
-    final hotx = double.parse(evt['hotx']);
-    final hoty = double.parse(evt['hoty']);
-    final width = int.parse(evt['width']);
-    final height = int.parse(evt['height']);
-    List<dynamic> colors = json.decode(evt['colors']);
-    final rgba = Uint8List.fromList(colors.map((s) => s as int).toList());
+  bool _isCursorSessionCurrent(int generation, int rustRound, int dartRound) {
+    final target = parent.target;
+    if (target == null || target.closed) return false;
+    if (target.sessionGeneration != generation) return false;
+    final ffiModel = target.ffiModel;
+    if (ffiModel.rustConnectionRound != rustRound) return false;
+    if (ffiModel.connectionRound != dartRound) return false;
+    if (ffiModel.isIosAwaitingRustReady) return false;
+    return true;
+  }
+
+  Future<bool> updateCursorData(Map<String, dynamic> evt) async {
+    final target = parent.target;
+    final generation = target?.sessionGeneration ?? 0;
+    final rustRound = target?.ffiModel.rustConnectionRound ?? 0;
+    final dartRound = target?.ffiModel.connectionRound ?? 0;
+    if (!_isCursorSessionCurrent(generation, rustRound, dartRound)) {
+      return false;
+    }
+
+    final id = evt['id']?.toString();
+    if (id == null || id.isEmpty) return false;
+    final hotx = double.tryParse('${evt['hotx']}');
+    final hoty = double.tryParse('${evt['hoty']}');
+    final width = int.tryParse('${evt['width']}');
+    final height = int.tryParse('${evt['height']}');
+    if (hotx == null ||
+        hoty == null ||
+        width == null ||
+        height == null ||
+        width <= 0 ||
+        height <= 0 ||
+        !hotx.isFinite ||
+        !hoty.isFinite) {
+      return false;
+    }
+
+    final rawColors = evt['colors'];
+    List<dynamic> colors;
+    try {
+      if (rawColors is String) {
+        colors = json.decode(rawColors) as List<dynamic>;
+      } else if (rawColors is List) {
+        colors = rawColors;
+      } else {
+        return false;
+      }
+    } catch (_) {
+      return false;
+    }
+    final expectedLength = width * height * 4;
+    if (colors.length != expectedLength) return false;
+    final rgba = Uint8List(expectedLength);
+    for (var i = 0; i < expectedLength; i++) {
+      final value = colors[i];
+      if (value is! int || value < 0 || value > 255) return false;
+      rgba[i] = value;
+    }
+    final visibleMaxDim = computeCursorVisibleMaxDim(rgba, width, height);
+    if (!_isCursorSessionCurrent(generation, rustRound, dartRound)) {
+      return false;
+    }
+    final idRevision = ++_idRevision;
+
     final image = await img.decodeImageFromPixels(
         rgba, width, height, ui.PixelFormat.rgba8888);
     if (image == null) {
-      return;
+      return false;
     }
-    if (await _updateCache(rgba, image, id, hotx, hoty, width, height)) {
-      _images[id]?.item1.dispose();
-      _images[id] = Tuple3(image, hotx, hoty);
+    if (!_isCursorSessionCurrent(generation, rustRound, dartRound)) {
+      image.dispose();
+      return false;
     }
-
-    // Update last cursor data.
-    // Do not use the previous `image` and `id`, because `_id` may be changed.
-    _updateCurData();
+    final cache =
+        await _buildCursorCache(rgba, image, id, hotx, hoty, width, height);
+    if (!_isCursorSessionCurrent(generation, rustRound, dartRound)) {
+      image.dispose();
+      return false;
+    }
+    if (cache != null) {
+      _cacheMap[id] = cache;
+    }
+    _images[id]?.item1.dispose();
+    _images[id] = Tuple3(image, hotx, hoty);
+    _visibleMaxDims[id] = visibleMaxDim;
+    final isLatestSelection = _idRevision == idRevision;
+    if (isLatestSelection) {
+      _id = id;
+    }
+    // A cursor_id for this shape can arrive while its pixels are decoding.
+    if (isLatestSelection || _id == id) {
+      _updateCurData();
+    }
+    return true;
   }
 
-  Future<bool> _updateCache(
+  Future<CursorData?> _buildCursorCache(
     Uint8List rgba,
     ui.Image image,
     String id,
@@ -4296,11 +4550,11 @@ class CursorModel with ChangeNotifier {
       ByteData? imgBytes =
           await image.toByteData(format: ui.ImageByteFormat.png);
       if (imgBytes == null) {
-        return false;
+        return null;
       }
       data = imgBytes.buffer.asUint8List();
     }
-    final cache = CursorData(
+    return CursorData(
       peerId: peerId,
       id: id,
       image: imgOrigin,
@@ -4311,28 +4565,26 @@ class CursorModel with ChangeNotifier {
       width: w,
       height: h,
     );
-    _cacheMap[id] = cache;
-    return true;
   }
 
   bool _updateCurData() {
-    _cache = _cacheMap[_id];
     final tmp = _images[_id];
-    if (tmp != null) {
-      _image = tmp.item1;
-      _hotx = tmp.item2;
-      _hoty = tmp.item3;
-      try {
-        // may throw exception, because the listener maybe already dispose
-        notifyListeners();
-      } catch (e) {
-        debugPrint(
-            'WARNING: updateCursorId $_id, without notifyListeners(). $e');
-      }
-      return true;
-    } else {
+    if (tmp == null) {
       return false;
     }
+    _cache = _cacheMap[_id];
+    _visibleMaxDim = _visibleMaxDims[_id];
+    _image = tmp.item1;
+    _hotx = tmp.item2;
+    _hoty = tmp.item3;
+    try {
+      // may throw exception, because the listener maybe already dispose
+      notifyListeners();
+    } catch (e) {
+      debugPrint(
+          'WARNING: updateCursorId $_id, without notifyListeners(). $e');
+    }
+    return true;
   }
 
   updateCursorId(Map<String, dynamic> evt) {
@@ -4362,8 +4614,8 @@ class CursorModel with ChangeNotifier {
     _displayOriginX = x;
     _displayOriginY = y;
     if (updateCursorPos) {
-      _x = x + 1;
-      _y = y + 1;
+      _x = x;
+      _y = y;
       parent.target?.inputModel.moveMouse(x, y);
     }
     parent.target?.canvasModel.resetOffset();
@@ -4382,10 +4634,12 @@ class CursorModel with ChangeNotifier {
 
   clear() {
     _x = -10000;
-    _x = -10000;
+    _y = -10000;
     _image = null;
     _firstUpdateMouseTime = null;
     gotMouseControl = true;
+    _lastPeerMouse = DateTime.now()
+        .subtract(Duration(milliseconds: 3000 * kMouseControlTimeoutMSec));
     disposeImages();
 
     _clearCache();
@@ -4432,9 +4686,13 @@ class QualityMonitorModel with ChangeNotifier {
   var _show = false;
   final _data = QualityMonitorData();
   void Function(int bytes)? onRxBytes;
+  int _delaySampleRevision = 0;
+  int? _lastDelaySampleAtMs;
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+  int get delaySampleRevision => _delaySampleRevision;
+  int? get lastDelaySampleAtMs => _lastDelaySampleAtMs;
 
   void resetRound() {
     _data.loss = null;
@@ -4491,6 +4749,8 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('delay') && (evt['delay'] as String).isNotEmpty) {
         _data.delay = evt['delay'];
+        _delaySampleRevision++;
+        _lastDelaySampleAtMs = DateTime.now().millisecondsSinceEpoch;
       }
       if (evt.containsKey('target_bitrate') &&
           (evt['target_bitrate'] as String).isNotEmpty) {
@@ -4650,6 +4910,7 @@ class FFI {
 
   /// Mobile reuse FFI
   void mobileReset() {
+    ffiModel.resetConnectionRoundsForNewSession();
     ffiModel.resetRestartReconnectState();
     ffiModel._resetRelayHintRetry();
     ffiModel.waitForFirstImage.value = true;
@@ -4677,6 +4938,7 @@ class FFI {
     List<int>? displays,
   }) {
     final generation = ++_sessionGeneration;
+    ffiModel.resetConnectionRoundsForNewSession();
     ffiModel.bumpConnectionRound();
     closed = false;
     if (isMobile) {

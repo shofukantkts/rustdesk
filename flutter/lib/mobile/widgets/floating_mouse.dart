@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/ios_canvas_gesture_recognizer.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/utils/ios_cursor_size.dart';
@@ -44,17 +45,16 @@ class FloatingMouse extends StatefulWidget {
 
 class _CanvasScrollState {
   static const double speedPressed = 3.0;
-  final InputModel inputModel;
   final CanvasModel canvasModel;
+  final Offset? Function({required bool send})? onTick;
   final int _intervalMillis = 30;
   Timer? _timer;
   double _dx = 0;
   double _dy = 0;
   double _speed = 1.0;
   Rect _displayRect = Rect.zero;
-  Offset _mouseGlobalPosition = Offset.zero;
 
-  _CanvasScrollState({required this.inputModel, required this.canvasModel});
+  _CanvasScrollState({required this.canvasModel, this.onTick});
 
   double get step => 5.0 * canvasModel.scale;
 
@@ -100,96 +100,91 @@ class _CanvasScrollState {
     }
   }
 
-  void tryStart(Rect displayRect, Offset mouseGlobalPosition) {
+  void tryStart(Rect displayRect) {
     _displayRect = displayRect;
-    _mouseGlobalPosition = mouseGlobalPosition;
     if (_timer != null) return;
     _timer = Timer.periodic(Duration(milliseconds: _intervalMillis), (timer) {
       if (_dx == 0 && _dy == 0) {
         tryCancel();
-      } else {
-        if (_dx != 0) {
-          canvasModel.panX(_dx);
-        }
-        if (_dy != 0) {
-          canvasModel.panY(_dy);
-        }
-        final evt = inputModel.processEventToPeer(
-            InputModel.getMouseEventMove(), _mouseGlobalPosition,
-            moveCanvas: false);
-        if (shouldCancelScrollTimer(evt)) {
-          tryCancel();
-        }
+        return;
+      }
+      final before = onTick?.call(send: false);
+      if (before == null) {
+        tryCancel();
+        return;
+      }
+      final dx = _clampPanX(_dx, before);
+      final dy = _clampPanY(_dy, before);
+      if (dx == 0 && dy == 0) {
+        tryCancel();
+        return;
+      }
+      if (dx != 0) {
+        canvasModel.panX(dx);
+      }
+      if (dy != 0) {
+        canvasModel.panY(dy);
+      }
+      final after = onTick?.call(send: false);
+      if (after == null || after == before) {
+        tryCancel();
+        return;
+      }
+      if (isIOS) {
+        onTick?.call(send: true);
+      }
+      if (dx != _dx || dy != _dy) {
+        tryCancel();
       }
     });
   }
 
-  bool shouldCancelScrollTimer(Map<String, dynamic>? evt) {
-    if (evt == null) {
-      return true;
-    }
-    double s = canvasModel.scale;
-    assert(s > 0, 'canvasModel.scale should always be positive');
-    if (s <= 0) {
-      return true;
-    }
-    if (_dx != 0) {
-      final x = _tryParseCoordinateFromEvt(evt, 'x');
-      if (x == null) {
-        return true;
-      } else {
-        if (_dx < 0) {
-          if (isDoubleEqual(_displayRect.right - 1, x)) {
-            return true;
-          } else {
-            final dxDisplay = _dx / s;
-            if ((x - dxDisplay) > (_displayRect.right - 1)) {
-              canvasModel.panX((x - _displayRect.right + 1) * s);
-              return true;
-            }
-          }
-        } else {
-          if (isDoubleEqual(x, _displayRect.left)) {
-            return true;
-          } else {
-            final dxDisplay = _dx / s;
-            if ((x - dxDisplay) < _displayRect.left) {
-              canvasModel.panX((x - _displayRect.left) * s);
-              return true;
-            }
-          }
-        }
-      }
-    }
-    if (_dy != 0) {
-      final y = _tryParseCoordinateFromEvt(evt, 'y');
-      if (y == null) {
-        return true;
-      } else {
-        if (_dy < 0) {
-          if (isDoubleEqual(_displayRect.bottom - 1, y)) {
-            return true;
-          } else {
-            final dyDisplay = _dy / s;
-            if ((y - dyDisplay) > (_displayRect.bottom - 1)) {
-              canvasModel.panY((y - _displayRect.bottom + 1) * s);
-              return true;
-            }
-          }
-        } else {
-          if (isDoubleEqual(y, _displayRect.top)) {
-            return true;
-          } else {
-            final dyDisplay = _dy / s;
-            if ((y - dyDisplay) < _displayRect.top) {
-              canvasModel.panY((y - _displayRect.top) * s);
-              return true;
-            }
-          }
-        }
-      }
-    }
-    return false;
+  double _clampPanX(double dx, Offset remotePosition) {
+    if (dx == 0) return 0;
+    final s = canvasModel.scale;
+    if (!s.isFinite || s <= 0) return 0;
+    final x = remotePosition.dx.truncateToDouble();
+    final edgeDx = dx > 0
+        ? (x - _displayRect.left) * s
+        : (x - (_displayRect.right - 1)) * s;
+    final clamped =
+        dx > 0 ? max(0.0, min(dx, edgeDx)) : min(0.0, max(dx, edgeDx));
+    if (clamped == 0 || !isIOS) return clamped;
+    final image = canvasModel.parent.target?.imageModel.image;
+    if (image == null) return 0;
+    final size = canvasModel.getSize();
+    final scaledWidth = image.width * s;
+    if (scaledWidth <= size.width) return 0;
+    final minX = size.width - scaledWidth;
+    final remaining = dx > 0 ? -canvasModel.x : minX - canvasModel.x;
+    return dx > 0
+        ? max(0.0, min(clamped, remaining))
+        : min(0.0, max(clamped, remaining));
+  }
+
+  double _clampPanY(double dy, Offset remotePosition) {
+    if (dy == 0) return 0;
+    final s = canvasModel.scale;
+    if (!s.isFinite || s <= 0) return 0;
+    final y = remotePosition.dy.truncateToDouble();
+    final edgeDy = dy > 0
+        ? (y - _displayRect.top) * s
+        : (y - (_displayRect.bottom - 1)) * s;
+    final clamped =
+        dy > 0 ? max(0.0, min(dy, edgeDy)) : min(0.0, max(dy, edgeDy));
+    if (clamped == 0 || !isIOS) return clamped;
+    final image = canvasModel.parent.target?.imageModel.image;
+    if (image == null) return 0;
+    final size = canvasModel.getSize();
+    final scaledHeight = image.height * s;
+    if (scaledHeight <= size.height) return 0;
+    final adjust = canvasModel.getAdjustY();
+    final minY = size.height - scaledHeight - adjust;
+    final maxY = -adjust;
+    final remaining = dy > 0 ? maxY - canvasModel.y : minY - canvasModel.y;
+    return dy > 0
+        ? max(0.0, min(clamped, remaining))
+        : min(0.0, max(clamped, remaining));
   }
 }
 
@@ -198,7 +193,8 @@ class _FloatingMouseState extends State<FloatingMouse> {
   final GlobalKey _scrollWheelUpKey = GlobalKey();
   final GlobalKey _scrollWheelDownKey = GlobalKey();
   final GlobalKey _mouseWidgetKey = GlobalKey();
-  final GlobalKey _cursorPaintKey = GlobalKey();
+  final Map<MouseButtons, IosInputRound> _floatingButtonRounds = {};
+  final Set<MouseButtons> _floatingButtonsDown = {};
 
   Offset _position = Offset.zero;
   bool _isInitialized = false;
@@ -224,6 +220,7 @@ class _FloatingMouseState extends State<FloatingMouse> {
             _mouseScale = minMouseScale;
             _isExpanded = false;
             _position += _expandOffset;
+            _cancelFloatingInteractions();
           });
         }
       });
@@ -246,7 +243,7 @@ class _FloatingMouseState extends State<FloatingMouse> {
     _virtualMouseMode = widget.ffi.ffiModel.virtualMouseMode;
     _virtualMouseMode.addListener(_onVirtualMouseModeChanged);
     _canvasScrollState =
-        _CanvasScrollState(inputModel: _inputModel, canvasModel: _canvasModel);
+        _CanvasScrollState(canvasModel: _canvasModel, onTick: _onCanvasScrollTick);
     _cursorModel.blockEvents = false;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _resetPosition();
@@ -260,8 +257,15 @@ class _FloatingMouseState extends State<FloatingMouse> {
         if (_virtualMouseMode.showVirtualMouse) {
           _isExpanded = true;
           _resetCollapseTimer();
+        } else {
+          _cancelFloatingInteractions(clearBlockedRect: true);
         }
       });
+      if (_virtualMouseMode.showVirtualMouse) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _updateBlockedRect();
+        });
+      }
     }
   }
 
@@ -292,14 +296,21 @@ class _FloatingMouseState extends State<FloatingMouse> {
 
   @override
   void dispose() {
-    if (_lastBlockedRect != null) {
-      _cursorModel.removeBlockedRect(_lastBlockedRect!);
-    }
+    _cancelFloatingInteractions(clearBlockedRect: true);
     _virtualMouseMode.removeListener(_onVirtualMouseModeChanged);
-    _canvasScrollState.tryCancel();
-    _cursorModel.blockEvents = false;
     _collapseTimer?.cancel();
     super.dispose();
+  }
+
+  void _cancelFloatingInteractions({bool clearBlockedRect = false}) {
+    _canvasScrollState.tryCancel();
+    _isScrolling = false;
+    _scrollCenter = null;
+    _lastSnappedAngle = null;
+    _cursorModel.blockEvents = false;
+    if (clearBlockedRect) {
+      _clearBlockedRect();
+    }
   }
 
   void _updateBlockedRect() {
@@ -317,14 +328,30 @@ class _FloatingMouseState extends State<FloatingMouse> {
     _lastBlockedRect = newRect;
   }
 
-  Offset _getMouseGlobalPosition() {
-    final RenderBox? renderBox =
-        _cursorPaintKey.currentContext?.findRenderObject() as RenderBox?;
-    if (renderBox != null) {
-      return renderBox.localToGlobal(Offset.zero);
-    } else {
-      return _position;
+  void _clearBlockedRect() {
+    final rect = _lastBlockedRect;
+    if (rect == null) return;
+    _cursorModel.removeBlockedRect(rect);
+    _lastBlockedRect = null;
+  }
+
+  /// Converts a position in the floating mouse's Stack coordinates into the
+  /// parent canvas Stack's local coordinates using the actual render boxes.
+  Offset _hotspotLocalFor(Offset position) {
+    final renderObject = context.findRenderObject();
+    if (renderObject is! RenderBox || !renderObject.attached) return position;
+    final global = renderObject.localToGlobal(position);
+    final parent = renderObject.parent;
+    if (parent is RenderBox && parent.attached) {
+      return parent.globalToLocal(global);
     }
+    return global;
+  }
+
+  Offset _hotspotGlobalFor(Offset position) {
+    final renderObject = context.findRenderObject();
+    if (renderObject is! RenderBox || !renderObject.attached) return position;
+    return renderObject.localToGlobal(position);
   }
 
   static Offset? _getPositionFromMouseRetEvt(Map<String, dynamic>? evt) {
@@ -363,9 +390,95 @@ class _FloatingMouseState extends State<FloatingMouse> {
     return true;
   }
 
+  bool get _iosCanControlFloating {
+    final ffiModel = widget.ffi.ffiModel;
+    return !ffiModel.viewOnly && ffiModel.keyboard && !_inputModel.isViewCamera;
+  }
+
+  Offset? _mapAndMaybeSendHotspot(Offset position, {required bool send}) {
+    if (!isIOS) {
+      final global = _hotspotGlobalFor(position);
+      final evt = send
+          ? _inputModel.handleMouse(
+              InputModel.getMouseEventMove(), global,
+              moveCanvas: false)
+          : _inputModel.processEventToPeer(
+              InputModel.getMouseEventMove(), global,
+              moveCanvas: false);
+      return _getPositionFromMouseRetEvt(evt);
+    }
+    final local = _hotspotLocalFor(position);
+    final remote = _cursorModel.getIosTapPixel(local);
+    if (send && remote != null) {
+      final round = _inputModel.captureIosInputRound();
+      final remoteX = remote.dx.truncateToDouble();
+      final remoteY = remote.dy.truncateToDouble();
+      if (_iosCanControlFloating) {
+        _cursorModel.moveLocalToRemote(remoteX, remoteY);
+      }
+      _inputModel.iosInputQueue.enqueue(() async {
+        if (!_inputModel.isIosInputRoundAlive(round)) return;
+        await _inputModel.moveMouse(remoteX, remoteY,
+            expectedRound: round.rustConnectionRound);
+      });
+    }
+    return remote;
+  }
+
+  Offset? _onCanvasScrollTick({required bool send}) {
+    if (!mounted) return null;
+    return _mapAndMaybeSendHotspot(_position, send: send);
+  }
+
+  void _floatingButtonDown(MouseButtons button) {
+    if (!isIOS) {
+      _inputModel.tapDown(button);
+      return;
+    }
+    if (!_iosCanControlFloating) return;
+    final round = _inputModel.captureIosInputRound();
+    _floatingButtonRounds[button] = round;
+    final local = _hotspotLocalFor(_position);
+    final global = _hotspotGlobalFor(_position);
+    _inputModel.iosInputQueue.enqueue(() async {
+      if (!_inputModel.isIosInputRoundAlive(round) ||
+          !_iosCanControlFloating) {
+        return;
+      }
+      final pixel = _cursorModel.getIosTapPixel(local);
+      if (pixel == null || _cursorModel.shouldBlockGlobal(global)) {
+        return;
+      }
+      final moved = await _cursorModel.moveToIosRemotePixel(pixel,
+          expectedRound: round.rustConnectionRound);
+      if (!moved ||
+          !_inputModel.isIosInputRoundAlive(round) ||
+          !_iosCanControlFloating) {
+        return;
+      }
+      await _inputModel.sendIosButton('down', button,
+          expectedRound: round.rustConnectionRound);
+      _floatingButtonsDown.add(button);
+    });
+  }
+
+  void _floatingButtonUp(MouseButtons button) {
+    if (!isIOS) {
+      _inputModel.tapUp(button);
+      return;
+    }
+    final round = _floatingButtonRounds.remove(button);
+    if (round == null) return;
+    _inputModel.iosInputQueue.enqueue(() async {
+      if (!_floatingButtonsDown.remove(button)) return;
+      if (!_inputModel.isIosInputRoundAlive(round)) return;
+      await _inputModel.sendIosButton('up', button,
+          expectedRound: round.rustConnectionRound);
+    });
+  }
+
   void _onMoveUpdateDelta(Offset delta) {
     _resetCollapseTimer();
-    final context = this.context;
     final size = MediaQuery.of(context).size;
     Offset newPosition = _position + delta;
     double minX = 0;
@@ -376,124 +489,113 @@ class _FloatingMouseState extends State<FloatingMouse> {
       newPosition.dx.clamp(minX, maxX),
       newPosition.dy.clamp(minY, maxY),
     );
-    setState(() {
-      final isPositionChanged = !(isDoubleEqual(newPosition.dx, _position.dx) &&
-          isDoubleEqual(newPosition.dy, _position.dy));
-      _position = newPosition;
-      if (!_isExpanded) {
-        return;
-      }
+    final isPositionChanged = !(isDoubleEqual(newPosition.dx, _position.dx) &&
+        isDoubleEqual(newPosition.dy, _position.dy));
+    if (isPositionChanged) {
+      setState(() {
+        _position = newPosition;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _updateBlockedRect();
+      });
+    }
+    if (!_isExpanded) {
+      return;
+    }
 
-      Offset? mouseGlobalPosition;
-      Offset? positionInRemoteDisplay;
-      if (isPositionChanged) {
-        mouseGlobalPosition = _getMouseGlobalPosition();
-        final evt = _inputModel.handleMouse(
-            InputModel.getMouseEventMove(), mouseGlobalPosition,
-            moveCanvas: false);
-        positionInRemoteDisplay = _getPositionFromMouseRetEvt(evt);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _updateBlockedRect();
-        });
-      }
+    final displayRect = widget.ffi.ffiModel.displaysRect();
+    if (displayRect == null) {
+      _canvasScrollState.tryCancel();
+      return;
+    }
 
-      // Get the display rect
-      final displayRect = widget.ffi.ffiModel.displaysRect();
-      if (displayRect == null) {
+    // Map the new position directly; the render box still reflects the
+    // previous layout frame until the next build.
+    final positionInRemoteDisplay = _mapAndMaybeSendHotspot(
+      newPosition,
+      send: isPositionChanged,
+    );
+
+    // Check if need to start auto canvas scroll
+    // If:
+    // 1. The mouse is near the edge of the screen.
+    // 2. The position in remote display is in the rect of the display.
+    // 3. If the remote cursor is near the edge of the remote display,
+    //    then the local mouse must be at the edge of the screen.
+    // Then start auto canvas scroll.
+    if (_isValueNearEdge(minX, _position.dx)) {
+      bool shouldStartScroll = true;
+      if (_isValueAtOrOutsideEdge(
+          displayRect.left, positionInRemoteDisplay?.dx)) {
+        shouldStartScroll = false;
+      }
+      if (positionInRemoteDisplay != null) {
+        if (!_shouldAutoScrollIfCursorNearRemoteEdge(displayRect.left,
+            positionInRemoteDisplay.dx, minX, _position.dx)) {
+          shouldStartScroll = false;
+        }
+      }
+      if (!shouldStartScroll) {
         _canvasScrollState.tryCancel();
         return;
       }
-
-      // Get the mouse global position and position in remote display
-      mouseGlobalPosition ??= _getMouseGlobalPosition();
-      if (positionInRemoteDisplay == null) {
-        final evt = _inputModel.processEventToPeer(
-            InputModel.getMouseEventMove(), mouseGlobalPosition,
-            moveCanvas: false);
-        positionInRemoteDisplay = _getPositionFromMouseRetEvt(evt);
+      _canvasScrollState.scrollX = 1.0 * _CanvasScrollState.speedPressed;
+    } else if (_isValueNearEdge(minY, _position.dy)) {
+      bool shouldStartScroll = true;
+      if (_isValueAtOrOutsideEdge(
+          displayRect.top, positionInRemoteDisplay?.dy)) {
+        shouldStartScroll = false;
       }
-
-      // Check if need to start auto canvas scroll
-      // If:
-      // 1. The mouse is near the edge of the screen.
-      // 2. The position in remote display is in the rect of the display.
-      // 3. If the remote cursor is near the edge of the remote display,
-      //    then the local mouse must be at the edge of the screen.
-      // Then start auto canvas scroll.
-      if (_isValueNearEdge(minX, _position.dx)) {
-        bool shouldStartScroll = true;
-        if (_isValueAtOrOutsideEdge(
-            displayRect.left, positionInRemoteDisplay?.dx)) {
+      if (positionInRemoteDisplay != null) {
+        if (!_shouldAutoScrollIfCursorNearRemoteEdge(displayRect.top,
+            positionInRemoteDisplay.dy, minY, _position.dy)) {
           shouldStartScroll = false;
         }
-        if (positionInRemoteDisplay != null) {
-          if (!_shouldAutoScrollIfCursorNearRemoteEdge(displayRect.left,
-              positionInRemoteDisplay.dx, minX, _position.dx)) {
-            shouldStartScroll = false;
-          }
-        }
-        if (!shouldStartScroll) {
-          _canvasScrollState.tryCancel();
-          return;
-        }
-        _canvasScrollState.scrollX = 1.0 * _CanvasScrollState.speedPressed;
-      } else if (_isValueNearEdge(minY, _position.dy)) {
-        bool shouldStartScroll = true;
-        if (_isValueAtOrOutsideEdge(
-            displayRect.top, positionInRemoteDisplay?.dy)) {
-          shouldStartScroll = false;
-        }
-        if (positionInRemoteDisplay != null) {
-          if (!_shouldAutoScrollIfCursorNearRemoteEdge(displayRect.top,
-              positionInRemoteDisplay.dy, minY, _position.dy)) {
-            shouldStartScroll = false;
-          }
-        }
-        if (!shouldStartScroll) {
-          _canvasScrollState.tryCancel();
-          return;
-        }
-        _canvasScrollState.scrollY = 1.0 * _CanvasScrollState.speedPressed;
-      } else if (_isValueNearEdge(maxX, _position.dx)) {
-        bool shouldStartScroll = true;
-        if (_isValueAtOrOutsideEdge(
-            displayRect.right - 1, positionInRemoteDisplay?.dx)) {
-          shouldStartScroll = false;
-        }
-        if (positionInRemoteDisplay != null) {
-          if (!_shouldAutoScrollIfCursorNearRemoteEdge(displayRect.right - 1,
-              positionInRemoteDisplay.dx, maxX, _position.dx)) {
-            shouldStartScroll = false;
-          }
-        }
-        if (!shouldStartScroll) {
-          _canvasScrollState.tryCancel();
-          return;
-        }
-        _canvasScrollState.scrollX = -1.0 * _CanvasScrollState.speedPressed;
-      } else if (_isValueNearEdge(maxY, _position.dy)) {
-        bool shouldStartScroll = true;
-        if (_isValueAtOrOutsideEdge(
-            displayRect.bottom - 1, positionInRemoteDisplay?.dy)) {
-          shouldStartScroll = false;
-        }
-        if (positionInRemoteDisplay != null) {
-          if (!_shouldAutoScrollIfCursorNearRemoteEdge(displayRect.bottom - 1,
-              positionInRemoteDisplay.dy, maxY, _position.dy)) {
-            shouldStartScroll = false;
-          }
-        }
-        if (!shouldStartScroll) {
-          _canvasScrollState.tryCancel();
-          return;
-        }
-        _canvasScrollState.scrollY = -1.0 * _CanvasScrollState.speedPressed;
-      } else {
+      }
+      if (!shouldStartScroll) {
         _canvasScrollState.tryCancel();
         return;
       }
-      _canvasScrollState.tryStart(displayRect, mouseGlobalPosition);
-    });
+      _canvasScrollState.scrollY = 1.0 * _CanvasScrollState.speedPressed;
+    } else if (_isValueNearEdge(maxX, _position.dx)) {
+      bool shouldStartScroll = true;
+      if (_isValueAtOrOutsideEdge(
+          displayRect.right - 1, positionInRemoteDisplay?.dx)) {
+        shouldStartScroll = false;
+      }
+      if (positionInRemoteDisplay != null) {
+        if (!_shouldAutoScrollIfCursorNearRemoteEdge(displayRect.right - 1,
+            positionInRemoteDisplay.dx, maxX, _position.dx)) {
+          shouldStartScroll = false;
+        }
+      }
+      if (!shouldStartScroll) {
+        _canvasScrollState.tryCancel();
+        return;
+      }
+      _canvasScrollState.scrollX = -1.0 * _CanvasScrollState.speedPressed;
+    } else if (_isValueNearEdge(maxY, _position.dy)) {
+      bool shouldStartScroll = true;
+      if (_isValueAtOrOutsideEdge(
+          displayRect.bottom - 1, positionInRemoteDisplay?.dy)) {
+        shouldStartScroll = false;
+      }
+      if (positionInRemoteDisplay != null) {
+        if (!_shouldAutoScrollIfCursorNearRemoteEdge(displayRect.bottom - 1,
+            positionInRemoteDisplay.dy, maxY, _position.dy)) {
+          shouldStartScroll = false;
+        }
+      }
+      if (!shouldStartScroll) {
+        _canvasScrollState.tryCancel();
+        return;
+      }
+      _canvasScrollState.scrollY = -1.0 * _CanvasScrollState.speedPressed;
+    } else {
+      _canvasScrollState.tryCancel();
+      return;
+    }
+    _canvasScrollState.tryStart(displayRect);
   }
 
   void _onDragHandleUpdate(DragUpdateDetails details) =>
@@ -574,12 +676,13 @@ class _FloatingMouseState extends State<FloatingMouse> {
 
   void _tryCancelScrolling() {
     _resetCollapseTimer();
-    if (!_isScrolling) return;
-    setState(() {
-      _isScrolling = false;
+    _canvasScrollState.tryCancel();
+    if (!_isScrolling) {
       _cursorModel.blockEvents = false;
-      _lastSnappedAngle = null;
-      _scrollCenter = null;
+      return;
+    }
+    setState(() {
+      _cancelFloatingInteractions();
     });
   }
 
@@ -589,10 +692,12 @@ class _FloatingMouseState extends State<FloatingMouse> {
   @override
   Widget build(BuildContext context) {
     if (!_isInitialized) {
+      _cancelFloatingInteractions(clearBlockedRect: true);
       return const Offstage();
     }
     final virtualMouseMode = _virtualMouseMode;
     if (!virtualMouseMode.showVirtualMouse) {
+      _cancelFloatingInteractions(clearBlockedRect: true);
       return const Offstage();
     }
     _baseMouseScale = virtualMouseMode.virtualMouseScale;
@@ -609,12 +714,18 @@ class _FloatingMouseState extends State<FloatingMouse> {
       onPointerCancel: _handlePointerCancel,
       behavior: HitTestBehavior.translucent,
       child: Stack(
+        clipBehavior: Clip.none,
         children: [
           if (!_isScrolling)
             Positioned(
               left: _position.dx,
               top: _position.dy,
               child: _buildMouseWithHide(),
+            ),
+          if (isIOS && _isExpanded && !_isScrolling)
+            _FloatingCursorPreview(
+              anchor: _position,
+              cursorSize: widget.iosCursorSize,
             ),
           if (_isScrolling && _scrollCenter != null)
             Positioned.fill(
@@ -668,6 +779,8 @@ class _FloatingMouseState extends State<FloatingMouse> {
               scrollWheelDownKey: _scrollWheelDownKey,
               mouseWidgetKey: _mouseWidgetKey,
               inputModel: _isExpanded ? _inputModel : null,
+              onButtonDown: _floatingButtonDown,
+              onButtonUp: _floatingButtonUp,
               scale: _mouseScale,
               resetCollapseTimer: _resetCollapseTimer,
             ),
@@ -681,16 +794,17 @@ class _FloatingMouseState extends State<FloatingMouse> {
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                CursorPaint(
-                  key: _cursorPaintKey,
-                  scale: _mouseScale,
-                  cursorSize: widget.iosCursorSize,
-                ),
+                if (!isIOS)
+                  CursorPaint(
+                    scale: _mouseScale,
+                    cursorSize: widget.iosCursorSize,
+                  ),
                 const Spacer(),
                 GestureDetector(
                   onTap: () {
                     _collapseTimer?.cancel();
                     setState(() {
+                      _cancelFloatingInteractions();
                       _mouseScale = minMouseScale;
                       _isExpanded = false;
                       _position += _expandOffset;
@@ -727,6 +841,8 @@ class _FloatingMouseState extends State<FloatingMouse> {
                   setCanvasScrollPressed: _canvasScrollState.setPressedSpeed,
                   setCanvasScrollReleased: _canvasScrollState.setReleasedSpeed,
                   inputModel: _isExpanded ? _inputModel : null,
+                  onButtonDown: _floatingButtonDown,
+                  onButtonUp: _floatingButtonUp,
                   scale: _mouseScale,
                   resetCollapseTimer: _resetCollapseTimer,
                 )),
@@ -746,6 +862,8 @@ class MouseBody extends StatefulWidget {
   final Function()? setCanvasScrollPressed;
   final Function()? setCanvasScrollReleased;
   final InputModel? inputModel;
+  final void Function(MouseButtons button)? onButtonDown;
+  final void Function(MouseButtons button)? onButtonUp;
   final double scale;
   final Function()? resetCollapseTimer;
   const MouseBody({
@@ -759,6 +877,8 @@ class MouseBody extends StatefulWidget {
     this.cancelCanvasScroll,
     this.setCanvasScrollPressed,
     this.setCanvasScrollReleased,
+    this.onButtonDown,
+    this.onButtonUp,
     this.resetCollapseTimer,
   });
 
@@ -789,6 +909,24 @@ class _MouseBodyState extends State<MouseBody> {
   bool _midDown = false;
   bool _dragDown = false;
 
+  void _tapDown(MouseButtons button) {
+    final onButtonDown = widget.onButtonDown;
+    if (onButtonDown != null) {
+      onButtonDown(button);
+    } else {
+      widget.inputModel?.tapDown(button);
+    }
+  }
+
+  void _tapUp(MouseButtons button) {
+    final onButtonUp = widget.onButtonUp;
+    if (onButtonUp != null) {
+      onButtonUp(button);
+    } else {
+      widget.inputModel?.tapUp(button);
+    }
+  }
+
   Widget _buildScrollUpDown(GlobalKey key, IconData iconData, double s) {
     return Container(
       key: key,
@@ -808,7 +946,7 @@ class _MouseBodyState extends State<MouseBody> {
               widget.resetCollapseTimer?.call();
               setState(() {
                 _midDown = true;
-                widget.inputModel?.tapDown(MouseButtons.wheel);
+                _tapDown(MouseButtons.wheel);
               });
             }
           : null,
@@ -816,7 +954,7 @@ class _MouseBodyState extends State<MouseBody> {
           ? (event) {
               setState(() {
                 _midDown = false;
-                widget.inputModel?.tapUp(MouseButtons.wheel);
+                _tapUp(MouseButtons.wheel);
                 widget.cancelCanvasScroll?.call();
               });
             }
@@ -825,7 +963,7 @@ class _MouseBodyState extends State<MouseBody> {
           ? (event) {
               setState(() {
                 _midDown = false;
-                widget.inputModel?.tapUp(MouseButtons.wheel);
+                _tapUp(MouseButtons.wheel);
                 widget.cancelCanvasScroll?.call();
               });
             }
@@ -898,24 +1036,21 @@ class _MouseBodyState extends State<MouseBody> {
                                       widget.resetCollapseTimer?.call();
                                       setState(() {
                                         _leftDown = true;
-                                        widget.inputModel
-                                            ?.tapDown(MouseButtons.left);
+                                        _tapDown(MouseButtons.left);
                                       });
                                     }
                                   : null,
                               onPointerUp: widget.inputModel != null
                                   ? (event) => setState(() {
                                         _leftDown = false;
-                                        widget.inputModel
-                                            ?.tapUp(MouseButtons.left);
+                                        _tapUp(MouseButtons.left);
                                         widget.cancelCanvasScroll?.call();
                                       })
                                   : null,
                               onPointerCancel: widget.inputModel != null
                                   ? (event) => setState(() {
                                         _leftDown = false;
-                                        widget.inputModel
-                                            ?.tapUp(MouseButtons.left);
+                                        _tapUp(MouseButtons.left);
                                         widget.cancelCanvasScroll?.call();
                                       })
                                   : null,
@@ -946,24 +1081,21 @@ class _MouseBodyState extends State<MouseBody> {
                                       widget.resetCollapseTimer?.call();
                                       setState(() {
                                         _rightDown = true;
-                                        widget.inputModel
-                                            ?.tapDown(MouseButtons.right);
+                                        _tapDown(MouseButtons.right);
                                       });
                                     }
                                   : null,
                               onPointerUp: widget.inputModel != null
                                   ? (event) => setState(() {
                                         _rightDown = false;
-                                        widget.inputModel
-                                            ?.tapUp(MouseButtons.right);
+                                        _tapUp(MouseButtons.right);
                                         widget.cancelCanvasScroll?.call();
                                       })
                                   : null,
                               onPointerCancel: widget.inputModel != null
                                   ? (event) => setState(() {
                                         _rightDown = false;
-                                        widget.inputModel
-                                            ?.tapUp(MouseButtons.right);
+                                        _tapUp(MouseButtons.right);
                                         widget.cancelCanvasScroll?.call();
                                       })
                                   : null,
@@ -1194,11 +1326,13 @@ class CursorPaint extends StatelessWidget {
     double hotx = cursorModel.hotx;
     double hoty = cursorModel.hoty;
     var image = cursorModel.image;
+    int? visibleMaxDim = cursorModel.visibleMaxDim;
     if (image == null) {
       if (preDefaultCursor.image != null) {
         image = preDefaultCursor.image;
         hotx = preDefaultCursor.image!.width / 2;
         hoty = preDefaultCursor.image!.height / 2;
+        visibleMaxDim = preDefaultCursor.visibleMaxDim;
       }
     }
     if (image == null) {
@@ -1222,6 +1356,7 @@ class CursorPaint extends StatelessWidget {
             hotx: hotx,
             hoty: hoty,
             sizePt: sizePt,
+            visibleMaxDim: visibleMaxDim,
           );
           return CustomPaint(
             painter: ImagePainter(
@@ -1238,6 +1373,78 @@ class CursorPaint extends StatelessWidget {
     return CustomPaint(
       painter: ImagePainter(
           image: image, x: -hotx, y: -hoty, scale: scale),
+    );
+  }
+}
+
+/// Draws the iOS cursor preview with an explicit non-zero layout box and
+/// places it so the bitmap hotspot sits exactly on [anchor].
+class _FloatingCursorPreview extends StatelessWidget {
+  const _FloatingCursorPreview({
+    required this.anchor,
+    required this.cursorSize,
+  });
+
+  final Offset anchor;
+  final ValueListenable<double>? cursorSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final cursorModel = Provider.of<CursorModel>(context);
+    var image = cursorModel.image;
+    double hotx = cursorModel.hotx;
+    double hoty = cursorModel.hoty;
+    int? visibleMaxDim = cursorModel.visibleMaxDim;
+    final fallback = preDefaultCursor.image;
+    if (image == null && fallback != null) {
+      image = fallback;
+      hotx = fallback.width / 2;
+      hoty = fallback.height / 2;
+      visibleMaxDim = preDefaultCursor.visibleMaxDim;
+    }
+    if (image == null) {
+      return const Positioned(
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+        child: SizedBox.shrink(),
+      );
+    }
+    final img = image;
+    final listenable = cursorSize ??
+        const AlwaysStoppedAnimation<double>(kIosCursorSizeDefault);
+    return ValueListenableBuilder<double>(
+      valueListenable: listenable,
+      builder: (context, sizePt, _) {
+        final geometry = computeIosFloatingCursorGeometry(
+          imageWidth: img.width,
+          imageHeight: img.height,
+          hotx: hotx,
+          hoty: hoty,
+          sizePt: sizePt,
+          visibleMaxDim: visibleMaxDim,
+        );
+        final width = img.width * geometry.scale;
+        final height = img.height * geometry.scale;
+        return Positioned(
+          left: anchor.dx + geometry.x * geometry.scale,
+          top: anchor.dy + geometry.y * geometry.scale,
+          width: width,
+          height: height,
+          child: IgnorePointer(
+            child: CustomPaint(
+              painter: ImagePainter(
+                image: img,
+                x: 0,
+                y: 0,
+                scale: geometry.scale,
+                subpixel: true,
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

@@ -72,9 +72,19 @@ class IosRemoteInputSensitivity {
     required double scroll,
     required double cursor,
   }) {
-    scrollMultiplier = scroll.clamp(0.5, 3.0).toDouble();
-    cursorMultiplier = cursor.clamp(0.5, 3.0).toDouble();
+    scrollMultiplier = scroll.clamp(0.2, 3.0).toDouble();
+    cursorMultiplier = cursor.clamp(0.2, 3.0).toDouble();
   }
+}
+
+/// Whether a classified iOS two-finger intent may run while the local canvas
+/// is locked. Locking blocks local zoom/pan but keeps remote wheel scrolling.
+bool iosTwoFingerIntentAllowedWithCanvasLock({
+  required bool canvasLocked,
+  required IosTwoFingerIntent intent,
+}) {
+  if (!canvasLocked) return true;
+  return intent == IosTwoFingerIntent.verticalScroll;
 }
 
 class RawTouchGestureDetectorRegion extends StatefulWidget {
@@ -134,9 +144,16 @@ class _RawTouchGestureDetectorRegionState
   bool _iosScrollHapticSent = false;
   _IosTwoFingerGesture _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
   Offset _iosTwoFingerDelta = Offset.zero;
-  double _iosTwoFingerScrollIntegral = 0;
-  double _iosThreeFingerScrollIntegral = 0;
+  final IosWheelAccumulator _iosTwoFingerWheel = IosWheelAccumulator();
+  final IosWheelAccumulator _iosThreeFingerWheel = IosWheelAccumulator();
   bool _iosTwoFingerHadMouseDown = false;
+  final IosTwoFingerGestureTracker _iosTwoFingerTracker =
+      IosTwoFingerGestureTracker();
+  Offset? _iosTwoFingerLastPinchFocal;
+  double? _iosTwoFingerLastPinchSpan;
+  double _iosLastPinchScale = 1.0;
+  bool _iosTwoFingerScrollLocked = false;
+  final Map<int, Offset> _iosPointerLocal = <int, Offset>{};
   late final IosCanvasGestureExecutor _iosGestureExecutor;
   late final _IosCanvasGestureHandler _iosGestureTarget;
   late final _IosCanvasInputBridgeProxy _iosGestureBridge;
@@ -256,10 +273,15 @@ class _RawTouchGestureDetectorRegionState
   void _resetIosMultiFingerGesture() {
     _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
     _iosTwoFingerDelta = Offset.zero;
-    _iosTwoFingerScrollIntegral = 0;
+    _iosTwoFingerWheel.reset();
     _iosTwoFingerHadMouseDown = false;
+    _iosTwoFingerTracker.reset();
+    _iosTwoFingerLastPinchFocal = null;
+    _iosTwoFingerLastPinchSpan = null;
+    _iosLastPinchScale = 1.0;
+    _iosTwoFingerScrollLocked = false;
     _iosThreeFingerDelta = Offset.zero;
-    _iosThreeFingerScrollIntegral = 0;
+    _iosThreeFingerWheel.reset();
     _iosThreeFingerIntent = _IosThreeFingerIntent.pending;
     _iosScrollHapticSent = false;
     _scale = 1;
@@ -278,14 +300,23 @@ class _RawTouchGestureDetectorRegionState
       _resetIosMultiFingerGesture();
     }
     _iosActivePointers.add(e.pointer);
+    _iosPointerLocal[e.pointer] = e.localPosition;
     if (_iosActivePointers.length == 1) {
       _resetIosMultiFingerGesture();
+    }
+  }
+
+  void _onIosPointerMove(PointerMoveEvent e) {
+    if (!isIOS) return;
+    if (_iosPointerLocal.containsKey(e.pointer)) {
+      _iosPointerLocal[e.pointer] = e.localPosition;
     }
   }
 
   void _onIosPointerUp(PointerUpEvent e) {
     if (!isIOS) return;
     _iosActivePointers.remove(e.pointer);
+    _iosPointerLocal.remove(e.pointer);
     if (_iosActivePointers.isEmpty) {
       scheduleMicrotask(_resetIosMultiFingerGesture);
     }
@@ -294,7 +325,17 @@ class _RawTouchGestureDetectorRegionState
   void _onIosPointerCancel(PointerCancelEvent e) {
     if (!isIOS) return;
     _iosActivePointers.remove(e.pointer);
+    _iosPointerLocal.remove(e.pointer);
     _resetIosMultiFingerGesture();
+  }
+
+  ({Offset first, Offset second})? _iosCurrentTwoFingerLocals() {
+    if (_iosActivePointers.length < 2) return null;
+    final pointers = _iosActivePointers.toList();
+    final first = _iosPointerLocal[pointers[0]];
+    final second = _iosPointerLocal[pointers[1]];
+    if (first == null || second == null) return null;
+    return (first: first, second: second);
   }
 
   @override
@@ -320,6 +361,7 @@ class _RawTouchGestureDetectorRegionState
     return Listener(
       behavior: HitTestBehavior.translucent,
       onPointerDown: _onIosPointerDown,
+      onPointerMove: _onIosPointerMove,
       onPointerUp: _onIosPointerUp,
       onPointerCancel: _onIosPointerCancel,
       child: detector,
@@ -333,7 +375,9 @@ class _RawTouchGestureDetectorRegionState
         () => IosCanvasGestureRecognizer(
           target: _iosGestureTarget,
           isAllowed: _iosCanStartAt,
+          isTwoFingerAllowed: _iosCanStartTwoFingerAt,
           transformSignature: _iosTransformSignature,
+          viewportSignature: _iosViewportSignature,
           shouldIgnorePointer: _iosShouldIgnorePointer,
         ),
         (instance) {
@@ -351,6 +395,15 @@ class _RawTouchGestureDetectorRegionState
     final cursorModel = ffi.cursorModel;
     if (cursorModel.shouldBlockGlobal(global)) return false;
     return cursorModel.getRemotePosInRect(local) != null;
+  }
+
+  /// Local canvas zoom/pan only needs a usable, unoccluded canvas.
+  /// It deliberately ignores remote control permissions and letterboxing.
+  bool _iosCanStartTwoFingerAt(Offset local, Offset global) {
+    if (!_iosHandleSinglePointerTap()) return false;
+    if (ffi.imageModel.image == null) return false;
+    if (ffi.cursorModel.shouldBlockGlobal(global)) return false;
+    return true;
   }
 
   bool _iosShouldIgnorePointer(PointerEvent event) {
@@ -383,49 +436,240 @@ class _RawTouchGestureDetectorRegionState
     );
   }
 
+  /// Viewport-only signature for multi-finger gestures. Canvas zoom/pan
+  /// itself must not invalidate an in-flight two-finger gesture.
+  Object _iosViewportSignature() {
+    if (!mounted) return const <Object?>[];
+    final media = MediaQueryData.fromView(View.of(context));
+    final rect = ffiModel.rect;
+    return Object.hash(
+      sessionId,
+      ffi.sessionGeneration,
+      ffiModel.iosReconnectEpoch,
+      ffiModel.pi.currentDisplay,
+      ffiModel.pi.displays.length,
+      rect?.left,
+      rect?.top,
+      rect?.width,
+      rect?.height,
+      ffi.cursorModel.displayOriginX,
+      ffi.cursorModel.displayOriginY,
+      ffi.canvasModel.getAdjustY(),
+      media.orientation,
+      media.size,
+      media.padding,
+      media.viewPadding,
+      media.viewInsets,
+    );
+  }
+
   void _handleIosCanvasTwoFingerStart(
-      Offset focalLocal, Offset focalGlobal) {
+      Offset focalLocal, Offset focalGlobal,
+      {Offset? firstLocal, Offset? secondLocal}) {
     _iosGestureExecutor.invalidateClickGroup();
     _iosTwoFingerRound = _iosGestureBridge.captureRound();
+    _beginIosTwoFingerGesture(focalLocal, firstLocal, secondLocal);
+  }
+
+  void _beginIosTwoFingerGesture(
+      Offset focalLocal, Offset? firstLocal, Offset? secondLocal) {
     _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
     _iosTwoFingerDelta = Offset.zero;
-    _iosTwoFingerScrollIntegral = 0;
-    _scale = 1;
+    _iosTwoFingerWheel.reset();
+    _iosScrollHapticSent = false;
+    _scale = 1.0;
+    _iosTwoFingerScrollLocked = false;
+    _iosTwoFingerTracker.begin(
+      focalLocal: focalLocal,
+      firstLocal: firstLocal,
+      secondLocal: secondLocal,
+    );
+    _iosTwoFingerLastPinchFocal = null;
+    _iosTwoFingerLastPinchSpan = null;
+    _iosLastPinchScale = 1.0;
   }
 
   void _handleIosCanvasTwoFingerUpdate(
-      Offset focalLocal, Offset focalGlobal, Offset delta, double scale) {
-    final isFirstClassifiedUpdate =
-        _iosTwoFingerGesture == _IosTwoFingerGesture.pending;
+      Offset focalLocal, Offset focalGlobal, Offset delta, double scale,
+      {Offset? firstLocal, Offset? secondLocal}) {
+    _updateIosTwoFingerMotion(
+      localFocal: focalLocal,
+      delta: delta,
+      scale: scale,
+      firstLocal: firstLocal,
+      secondLocal: secondLocal,
+    );
+  }
+
+  IosTwoFingerIntent _classifyIosTwoFingerIntent({
+    required Offset localFocal,
+    Offset? firstLocal,
+    Offset? secondLocal,
+    double? scale,
+  }) {
+    return _iosTwoFingerTracker.classify(
+      focalLocal: localFocal,
+      firstLocal: firstLocal,
+      secondLocal: secondLocal,
+      scale: scale,
+      isPrimaryAxisPannable: _iosPrimaryAxisPannable,
+    );
+  }
+
+  bool _iosPrimaryAxisPannable(Offset delta) {
+    final image = ffi.imageModel.image;
+    if (image == null || image.width <= 0 || image.height <= 0) return false;
+    final canvas = ffi.canvasModel;
+    final size = canvas.getSize();
+    final scaledWidth = image.width * canvas.scale;
+    final scaledHeight = image.height * canvas.scale;
+    const epsilon = 0.5;
+    if (delta.dx.abs() >= delta.dy.abs()) {
+      return scaledWidth > size.width + epsilon;
+    }
+    return scaledHeight > size.height + epsilon;
+  }
+
+  bool _iosTwoFingersHitRemote(Offset? firstLocal, Offset? secondLocal) {
+    if (firstLocal == null || secondLocal == null) return false;
+    final cursorModel = ffi.cursorModel;
+    return cursorModel.getRemotePosInRect(firstLocal) != null &&
+        cursorModel.getRemotePosInRect(secondLocal) != null;
+  }
+
+  void _updateIosTwoFingerMotion({
+    required Offset localFocal,
+    required Offset delta,
+    Offset? firstLocal,
+    Offset? secondLocal,
+    double? scale,
+  }) {
     _iosTwoFingerDelta += delta;
-    if (isFirstClassifiedUpdate) {
-      _iosTwoFingerGesture = _classifyIosTwoFingerGesture(scale: scale);
-      if (_iosTwoFingerGesture == _IosTwoFingerGesture.pending) {
-        return;
+    final tracker = _iosTwoFingerTracker;
+    var firstFrame = false;
+    if (_iosTwoFingerGesture == _IosTwoFingerGesture.pending) {
+      var intent = _classifyIosTwoFingerIntent(
+        localFocal: localFocal,
+        firstLocal: firstLocal,
+        secondLocal: secondLocal,
+        scale: scale,
+      );
+      if (intent == IosTwoFingerIntent.verticalScroll &&
+          !_iosTwoFingersHitRemote(firstLocal, secondLocal)) {
+        intent = _iosPrimaryAxisPannable(_iosTwoFingerDelta)
+            ? IosTwoFingerIntent.pan
+            : IosTwoFingerIntent.pending;
+      }
+      if (intent == IosTwoFingerIntent.pending) return;
+      _iosTwoFingerGesture = switch (intent) {
+        IosTwoFingerIntent.pinch => _IosTwoFingerGesture.pinch,
+        IosTwoFingerIntent.verticalScroll =>
+          _IosTwoFingerGesture.verticalScroll,
+        IosTwoFingerIntent.pan => _IosTwoFingerGesture.pan,
+        IosTwoFingerIntent.pending => _IosTwoFingerGesture.pending,
+      };
+      firstFrame = true;
+    } else if (_iosTwoFingerGesture == _IosTwoFingerGesture.verticalScroll &&
+        !_iosTwoFingerScrollLocked) {
+      if (tracker.isPinchIntent(
+        focalLocal: localFocal,
+        firstLocal: firstLocal,
+        secondLocal: secondLocal,
+        scale: scale,
+      )) {
+        _iosTwoFingerGesture = _IosTwoFingerGesture.pinch;
+        _iosTwoFingerWheel.reset();
+        firstFrame = true;
       }
     }
-    final effectiveDelta = isFirstClassifiedUpdate &&
-            _iosTwoFingerGesture == _IosTwoFingerGesture.verticalScroll
-        ? _iosTwoFingerDelta
-        : delta;
+
+    final intent = switch (_iosTwoFingerGesture) {
+      _IosTwoFingerGesture.pending => IosTwoFingerIntent.pending,
+      _IosTwoFingerGesture.pinch => IosTwoFingerIntent.pinch,
+      _IosTwoFingerGesture.verticalScroll => IosTwoFingerIntent.verticalScroll,
+      _IosTwoFingerGesture.pan => IosTwoFingerIntent.pan,
+    };
+    if (!iosTwoFingerIntentAllowedWithCanvasLock(
+      canvasLocked: canvasLocked,
+      intent: intent,
+    )) {
+      return;
+    }
+
     switch (_iosTwoFingerGesture) {
       case _IosTwoFingerGesture.verticalScroll:
-        _scrollFromIosTwoFingerDrag(effectiveDelta.dy);
+        if (!_iosTwoFingersHitRemote(firstLocal, secondLocal)) return;
+        final dy = firstFrame ? _iosTwoFingerDelta.dy : delta.dy;
+        _scrollFromIosTwoFingerDrag(dy);
         return;
       case _IosTwoFingerGesture.pan:
-        if (canvasLocked) return;
+        final effectiveDelta = firstFrame ? _iosTwoFingerDelta : delta;
         ffi.canvasModel.panX(effectiveDelta.dx);
         ffi.canvasModel.panY(effectiveDelta.dy);
         return;
       case _IosTwoFingerGesture.pinch:
-        if (canvasLocked) return;
-        ffi.canvasModel.updateScale(scale / _scale, focalLocal);
-        _scale = scale;
-        ffi.canvasModel.panX(effectiveDelta.dx);
-        ffi.canvasModel.panY(effectiveDelta.dy);
+        _applyIosTwoFingerPinch(
+          localFocal: localFocal,
+          firstFrame: firstFrame,
+          firstLocal: firstLocal,
+          secondLocal: secondLocal,
+          scale: scale,
+        );
         return;
       case _IosTwoFingerGesture.pending:
         return;
+    }
+  }
+
+  void _applyIosTwoFingerPinch({
+    required Offset localFocal,
+    required bool firstFrame,
+    Offset? firstLocal,
+    Offset? secondLocal,
+    double? scale,
+  }) {
+    final tracker = _iosTwoFingerTracker;
+    final baseline = tracker.baselineFocal;
+    if (baseline == null) return;
+    final dNow = tracker.spanNow(firstLocal, secondLocal, scale: scale);
+    final d0 = tracker.initialSpan;
+    double scaleFactor;
+    Offset prevLocalFocal;
+    if (firstFrame) {
+      if (dNow != null && d0 != null && d0 > 0) {
+        scaleFactor = dNow / d0;
+      } else if (scale != null && scale.isFinite && scale > 0) {
+        scaleFactor = scale;
+      } else {
+        return;
+      }
+      prevLocalFocal = baseline;
+    } else {
+      final prevSpan = _iosTwoFingerLastPinchSpan;
+      if (dNow != null && prevSpan != null && prevSpan > 0) {
+        scaleFactor = dNow / prevSpan;
+      } else if (scale != null &&
+          scale.isFinite &&
+          scale > 0 &&
+          _iosLastPinchScale > 0) {
+        scaleFactor = scale / _iosLastPinchScale;
+      } else {
+        return;
+      }
+      prevLocalFocal = _iosTwoFingerLastPinchFocal ?? baseline;
+    }
+    if (!scaleFactor.isFinite || scaleFactor <= 0) return;
+    ffi.canvasModel.updateIosTwoFingerPinch(
+      scaleFactor: scaleFactor,
+      prevLocalFocal: prevLocalFocal,
+      localFocal: localFocal,
+    );
+    if (dNow != null) {
+      _iosTwoFingerLastPinchSpan = dNow;
+    }
+    _iosTwoFingerLastPinchFocal = localFocal;
+    if (scale != null && scale.isFinite && scale > 0) {
+      _iosLastPinchScale = scale;
     }
   }
 
@@ -433,7 +677,12 @@ class _RawTouchGestureDetectorRegionState
     _iosTwoFingerRound = null;
     _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
     _iosTwoFingerDelta = Offset.zero;
-    _iosTwoFingerScrollIntegral = 0;
+    _iosTwoFingerWheel.reset();
+    _iosTwoFingerTracker.reset();
+    _iosTwoFingerLastPinchFocal = null;
+    _iosTwoFingerLastPinchSpan = null;
+    _iosLastPinchScale = 1.0;
+    _iosTwoFingerScrollLocked = false;
     _scale = 1;
   }
 
@@ -443,7 +692,7 @@ class _RawTouchGestureDetectorRegionState
     _iosThreeFingerRound = _iosGestureBridge.captureRound();
     _handleIosCanvasTwoFingerEnd();
     _iosThreeFingerDelta = Offset.zero;
-    _iosThreeFingerScrollIntegral = 0;
+    _iosThreeFingerWheel.reset();
     _iosThreeFingerIntent = _IosThreeFingerIntent.pending;
     _iosScrollHapticSent = false;
   }
@@ -470,23 +719,30 @@ class _RawTouchGestureDetectorRegionState
       }
       if (dy >= 8.0 && dy > dx) {
         _iosThreeFingerIntent = _IosThreeFingerIntent.scroll;
-        _iosThreeFingerScrollIntegral += _iosThreeFingerDelta.dy /
-            5.0 *
-            IosRemoteInputSensitivity.scrollMultiplier;
+        final steps = _iosThreeFingerWheel.add(
+          _iosThreeFingerDelta.dy,
+          sensitivity: IosRemoteInputSensitivity.scrollMultiplier,
+        );
+        if (steps != 0) {
+          _enqueueIosScroll(steps, round);
+          if (!_iosScrollHapticSent) {
+            _iosScrollHapticSent = true;
+            HapticFeedback.selectionClick();
+          }
+        }
       } else {
         return;
       }
+      return;
     } else if (_iosThreeFingerIntent == _IosThreeFingerIntent.appSwitch) {
       return;
-    } else {
-      _iosThreeFingerScrollIntegral += delta.dy /
-          5.0 *
-          IosRemoteInputSensitivity.scrollMultiplier;
     }
-    final steps = _iosThreeFingerScrollIntegral.truncate();
+    final steps = _iosThreeFingerWheel.add(
+      delta.dy,
+      sensitivity: IosRemoteInputSensitivity.scrollMultiplier,
+    );
     if (steps != 0) {
-      _iosThreeFingerScrollIntegral -= steps;
-      inputModel.scroll(steps, expectedRound: round.rustConnectionRound);
+      _enqueueIosScroll(steps, round);
       if (!_iosScrollHapticSent) {
         _iosScrollHapticSent = true;
         HapticFeedback.selectionClick();
@@ -494,11 +750,20 @@ class _RawTouchGestureDetectorRegionState
     }
   }
 
+  void _enqueueIosScroll(int steps, IosInputRound round) {
+    final bridge = _iosGestureBridge;
+    inputModel.iosInputQueue.enqueue(() async {
+      if (!bridge.canControl || !bridge.isRoundAlive(round)) return;
+      await inputModel.scroll(steps,
+          expectedRound: round.rustConnectionRound);
+    });
+  }
+
   void _handleIosCanvasThreeFingerEnd() {
     _iosThreeFingerRound = null;
     _iosThreeFingerIntent = _IosThreeFingerIntent.pending;
     _iosThreeFingerDelta = Offset.zero;
-    _iosThreeFingerScrollIntegral = 0;
+    _iosThreeFingerWheel.reset();
   }
 
   bool isNotTouchBasedDevice() {
@@ -887,12 +1152,12 @@ class _RawTouchGestureDetectorRegionState
     }
     if (isIOS && !widget.isCamera && !isSpecialHoldDragActive) {
       _iosTwoFingerRound = _iosGestureBridge.captureRound();
-      _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
-      _iosTwoFingerDelta = Offset.zero;
       _iosTwoFingerHadMouseDown =
           _iosTwoFingerHadMouseDown ||
           (_touchModePanStarted && !inputModel.relativeMouseMode.value);
-      _scale = 1;
+      final locals = _iosCurrentTwoFingerLocals();
+      _beginIosTwoFingerGesture(
+          d.localFocalPoint, locals?.first, locals?.second);
     }
     if (isSpecialHoldDragActive) {
       // Initialize the last focal point to calculate deltas manually.
@@ -916,39 +1181,15 @@ class _RawTouchGestureDetectorRegionState
     }
 
     if (isIOS && !widget.isCamera) {
-      final isFirstClassifiedUpdate =
-          _iosTwoFingerGesture == _IosTwoFingerGesture.pending;
-      _iosTwoFingerDelta += d.focalPointDelta;
-      if (isFirstClassifiedUpdate) {
-        _iosTwoFingerGesture = _classifyIosTwoFingerGesture(scale: d.scale);
-        if (_iosTwoFingerGesture == _IosTwoFingerGesture.pending) {
-          return;
-        }
-      }
-
-      final delta = isFirstClassifiedUpdate &&
-              _iosTwoFingerGesture == _IosTwoFingerGesture.verticalScroll
-          ? _iosTwoFingerDelta
-          : d.focalPointDelta;
-      switch (_iosTwoFingerGesture) {
-        case _IosTwoFingerGesture.verticalScroll:
-          _scrollFromIosTwoFingerDrag(delta.dy);
-          return;
-        case _IosTwoFingerGesture.pan:
-          if (canvasLocked) return;
-          ffi.canvasModel.panX(delta.dx);
-          ffi.canvasModel.panY(delta.dy);
-          return;
-        case _IosTwoFingerGesture.pinch:
-          if (canvasLocked) return;
-          ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
-          _scale = d.scale;
-          ffi.canvasModel.panX(delta.dx);
-          ffi.canvasModel.panY(delta.dy);
-          return;
-        case _IosTwoFingerGesture.pending:
-          return;
-      }
+      final locals = _iosCurrentTwoFingerLocals();
+      _updateIosTwoFingerMotion(
+        localFocal: d.localFocalPoint,
+        delta: d.focalPointDelta,
+        scale: d.scale,
+        firstLocal: locals?.first,
+        secondLocal: locals?.second,
+      );
+      return;
     }
 
     if (canvasLocked) return;
@@ -974,41 +1215,6 @@ class _RawTouchGestureDetectorRegionState
     }
   }
 
-  _IosTwoFingerGesture _classifyIosTwoFingerGesture(
-      {required double scale}) {
-    const movementSlop = 5.0;
-    const directionRatio = 1.0;
-    const scrollScaleSlop = 0.08;
-    const pinchScaleSlop = 0.12;
-
-    final dx = _iosTwoFingerDelta.dx.abs();
-    final dy = _iosTwoFingerDelta.dy.abs();
-    final scaleChange = (scale - 1).abs();
-    final verticalIntent = dy >= movementSlop && dy >= dx * directionRatio;
-    final atFitScale =
-        ffi.canvasModel.scale <= (ffi.imageModel.minScale + 0.02);
-
-    // Prefer intentional pinch only once span changes noticeably.
-    if (scaleChange >= pinchScaleSlop) {
-      return _IosTwoFingerGesture.pinch;
-    }
-    // Lock natural two-finger vertical swipes to remote wheel scrolling,
-    // allowing modest span jitter from finger movement.
-    if (verticalIntent && scaleChange <= scrollScaleSlop) {
-      return _IosTwoFingerGesture.verticalScroll;
-    }
-    // When not zoomed in, there is nothing to pan; treat two-finger movement
-    // as wheel scrolling unless it becomes a clear pinch.
-    if (atFitScale && _iosTwoFingerDelta.distance >= movementSlop) {
-      return _IosTwoFingerGesture.verticalScroll;
-    }
-    if (_iosTwoFingerDelta.distance >= movementSlop &&
-        scaleChange <= scrollScaleSlop) {
-      return _IosTwoFingerGesture.pan;
-    }
-    return _IosTwoFingerGesture.pending;
-  }
-
   void _scrollFromIosTwoFingerDrag(double dy) {
     final round = _iosTwoFingerRound;
     if (round == null ||
@@ -1018,12 +1224,13 @@ class _RawTouchGestureDetectorRegionState
     }
     // Linear, high-sensitivity accumulation preserving fractional deltas so
     // small two-finger movements feel immediate and steady without stepping jumps.
-    _iosTwoFingerScrollIntegral +=
-        dy / 5.0 * IosRemoteInputSensitivity.scrollMultiplier;
-    final steps = _iosTwoFingerScrollIntegral.truncate();
+    final steps = _iosTwoFingerWheel.add(
+      dy,
+      sensitivity: IosRemoteInputSensitivity.scrollMultiplier,
+    );
     if (steps != 0) {
-      _iosTwoFingerScrollIntegral -= steps;
-      inputModel.scroll(steps, expectedRound: round.rustConnectionRound);
+      _iosTwoFingerScrollLocked = true;
+      _enqueueIosScroll(steps, round);
       if (!_iosScrollHapticSent) {
         _iosScrollHapticSent = true;
         HapticFeedback.selectionClick();
@@ -1257,14 +1464,27 @@ class _IosCanvasGestureHandler implements IosCanvasGestureTarget {
   void onMultiFingerDown() => _executor.invalidateClickGroup();
 
   @override
-  void onTwoFingerStart(Offset focalLocal, Offset focalGlobal) =>
-      _state._handleIosCanvasTwoFingerStart(focalLocal, focalGlobal);
+  void onTwoFingerStart(Offset focalLocal, Offset focalGlobal,
+          {Offset? firstLocal, Offset? secondLocal}) =>
+      _state._handleIosCanvasTwoFingerStart(
+        focalLocal,
+        focalGlobal,
+        firstLocal: firstLocal,
+        secondLocal: secondLocal,
+      );
 
   @override
   void onTwoFingerUpdate(
-          Offset focalLocal, Offset focalGlobal, Offset delta, double scale) =>
+          Offset focalLocal, Offset focalGlobal, Offset delta, double scale,
+          {Offset? firstLocal, Offset? secondLocal}) =>
       _state._handleIosCanvasTwoFingerUpdate(
-          focalLocal, focalGlobal, delta, scale);
+        focalLocal,
+        focalGlobal,
+        delta,
+        scale,
+        firstLocal: firstLocal,
+        secondLocal: secondLocal,
+      );
 
   @override
   void onTwoFingerEnd() => _state._handleIosCanvasTwoFingerEnd();
@@ -1322,7 +1542,9 @@ class _IosCanvasInputBridgeProxy implements IosCanvasInputBridge {
 
   @override
   bool isSessionReady(IosInputRound round) =>
-      _ffiModel.pi.isSet.value && !_ffiModel.waitForFirstImage.value;
+      !_ffiModel.isIosAwaitingRustReady &&
+      _ffiModel.pi.isSet.value &&
+      !_ffiModel.waitForFirstImage.value;
 
   @override
   bool get canControl {
@@ -1347,6 +1569,10 @@ class _IosCanvasInputBridgeProxy implements IosCanvasInputBridge {
     if (_cursorModel.shouldBlockGlobal(global)) return true;
     return _cursorModel.getRemotePosInRect(local) == null;
   }
+
+  @override
+  bool isOccludedAt(Offset local, Offset global) =>
+      _cursorModel.shouldBlockGlobal(global);
 
   @override
   Offset? remotePixelFor(Offset local) =>
@@ -1419,6 +1645,7 @@ class RawPointerMouseRegion extends StatelessWidget {
   final PointerDownEventListener? onPointerDown;
   final PointerUpEventListener? onPointerUp;
   final bool Function(PointerDownEvent event)? shouldForwardPointerDown;
+  final bool Function(PointerEvent event)? shouldForwardPointerEvent;
 
   RawPointerMouseRegion({
     this.onEnter,
@@ -1427,6 +1654,7 @@ class RawPointerMouseRegion extends StatelessWidget {
     this.onPointerDown,
     this.onPointerUp,
     this.shouldForwardPointerDown,
+    this.shouldForwardPointerEvent,
     required this.inputModel,
     required this.child,
   });
@@ -1434,7 +1662,11 @@ class RawPointerMouseRegion extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Listener(
-      onPointerHover: inputModel.onPointHoverImage,
+      onPointerHover: (evt) {
+        if (shouldForwardPointerEvent?.call(evt) ?? true) {
+          inputModel.onPointHoverImage(evt);
+        }
+      },
       onPointerDown: (evt) {
         onPointerDown?.call(evt);
         if (shouldForwardPointerDown?.call(evt) ?? true) {
@@ -1454,9 +1686,17 @@ class RawPointerMouseRegion extends StatelessWidget {
       onPointerMove: (evt) {
         final canvasStarted =
             inputModel.isIosCanvasStartedMousePointer(evt.pointer);
+        if (!canvasStarted &&
+            !(shouldForwardPointerEvent?.call(evt) ?? true)) {
+          return;
+        }
         inputModel.onPointMoveImage(evt, canvasStarted: canvasStarted);
       },
-      onPointerSignal: inputModel.onPointerSignalImage,
+      onPointerSignal: (evt) {
+        if (shouldForwardPointerEvent?.call(evt) ?? true) {
+          inputModel.onPointerSignalImage(evt);
+        }
+      },
       onPointerPanZoomStart: inputModel.onPointerPanZoomStart,
       onPointerPanZoomUpdate: inputModel.onPointerPanZoomUpdate,
       onPointerPanZoomEnd: inputModel.onPointerPanZoomEnd,

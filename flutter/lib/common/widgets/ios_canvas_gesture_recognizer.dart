@@ -36,6 +36,188 @@ enum IosCanvasGestureState {
 
 enum IosCanvasButton { left, right }
 
+enum IosTwoFingerIntent { pending, pinch, verticalScroll, pan }
+
+/// Converts vertical drag distance (points) into integer wheel steps while
+/// preserving the fractional remainder between calls.
+class IosWheelAccumulator {
+  static const double defaultPointsPerStep = 16.0;
+
+  double _integral = 0.0;
+
+  double get integral => _integral;
+
+  void reset() {
+    _integral = 0.0;
+  }
+
+  int add(double dy, {double sensitivity = 1.0}) {
+    _integral += dy / defaultPointsPerStep * sensitivity;
+    final steps = _integral.truncate();
+    if (steps != 0) {
+      _integral -= steps;
+    }
+    return steps;
+  }
+}
+
+/// Tracks a two-finger gesture from the moment the second finger lands so
+/// that right-click expiry and intent classification share one baseline.
+class IosTwoFingerGestureTracker {
+  Offset? _baselineFocal;
+  Offset? _initialFirstLocal;
+  Offset? _initialSecondLocal;
+  double? _initialSpan;
+
+  Offset? get baselineFocal => _baselineFocal;
+  Offset? get initialFirstLocal => _initialFirstLocal;
+  Offset? get initialSecondLocal => _initialSecondLocal;
+  double? get initialSpan => _initialSpan;
+
+  void begin({
+    required Offset focalLocal,
+    Offset? firstLocal,
+    Offset? secondLocal,
+  }) {
+    _baselineFocal = focalLocal;
+    _initialFirstLocal = firstLocal;
+    _initialSecondLocal = secondLocal;
+    _initialSpan = (firstLocal != null && secondLocal != null)
+        ? (firstLocal - secondLocal).distance
+        : null;
+  }
+
+  void reset() {
+    _baselineFocal = null;
+    _initialFirstLocal = null;
+    _initialSecondLocal = null;
+    _initialSpan = null;
+  }
+
+  double? spanNow(
+    Offset? firstLocal,
+    Offset? secondLocal, {
+    double? scale,
+  }) {
+    if (firstLocal != null && secondLocal != null) {
+      return (firstLocal - secondLocal).distance;
+    }
+    final base = _initialSpan;
+    if (base != null && base > 0 && scale != null && scale.isFinite) {
+      return base * scale;
+    }
+    return null;
+  }
+
+  /// True once the fingers clearly spread/pinch or move in opposite
+  /// directions along the line connecting the initial contact points.
+  bool isPinchIntent({
+    required Offset focalLocal,
+    Offset? firstLocal,
+    Offset? secondLocal,
+    double? scale,
+  }) {
+    final baseline = _baselineFocal;
+    if (baseline == null) return false;
+    final centroid = focalLocal - baseline;
+    final d0 = _initialSpan;
+    final dNow = spanNow(firstLocal, secondLocal, scale: scale);
+    if (d0 != null && d0 > 0 && dNow != null) {
+      final deltaD = dNow - d0;
+      final threshold = (0.045 * d0).clamp(4.0, 8.0).toDouble();
+      if (deltaD.abs() >= threshold &&
+          deltaD.abs() >= 1.25 * centroid.distance) {
+        return true;
+      }
+      return _fingersMoveOppositeAlongLine(firstLocal, secondLocal);
+    }
+    // Legacy path without finger positions: fall back to relative scale.
+    if (scale != null && scale.isFinite && scale > 0) {
+      final change = (scale - 1.0).abs();
+      return change >= 0.06 && change * 100.0 >= 1.25 * centroid.distance;
+    }
+    return false;
+  }
+
+  IosTwoFingerIntent classify({
+    required Offset focalLocal,
+    Offset? firstLocal,
+    Offset? secondLocal,
+    double? scale,
+    bool Function(Offset centroid)? isPrimaryAxisPannable,
+  }) {
+    final baseline = _baselineFocal;
+    if (baseline == null) return IosTwoFingerIntent.pending;
+    final centroid = focalLocal - baseline;
+    final d0 = _initialSpan;
+    final dNow = spanNow(firstLocal, secondLocal, scale: scale);
+    final deltaD = (d0 != null && dNow != null) ? dNow - d0 : null;
+
+    if (isPinchIntent(
+      focalLocal: focalLocal,
+      firstLocal: firstLocal,
+      secondLocal: secondLocal,
+      scale: scale,
+    )) {
+      return IosTwoFingerIntent.pinch;
+    }
+
+    final cy = centroid.dy;
+    final cx = centroid.dx;
+    if (cy.abs() >= 6.0 &&
+        cy.abs() >= 1.35 * cx.abs() &&
+        (deltaD == null || deltaD.abs() <= 0.55 * cy.abs()) &&
+        _fingersMoveVerticalSameDirection(firstLocal, secondLocal, cy)) {
+      return IosTwoFingerIntent.verticalScroll;
+    }
+
+    if (centroid.distance >= 7.0 &&
+        (deltaD == null || deltaD.abs() <= 0.55 * centroid.distance) &&
+        (isPrimaryAxisPannable?.call(centroid) ?? true)) {
+      return IosTwoFingerIntent.pan;
+    }
+
+    return IosTwoFingerIntent.pending;
+  }
+
+  bool _fingersMoveOppositeAlongLine(Offset? firstLocal, Offset? secondLocal) {
+    final first0 = _initialFirstLocal;
+    final second0 = _initialSecondLocal;
+    if (firstLocal == null ||
+        secondLocal == null ||
+        first0 == null ||
+        second0 == null) {
+      return false;
+    }
+    final line = second0 - first0;
+    final length = line.distance;
+    if (length < 1.0) return false;
+    final dirX = line.dx / length;
+    final dirY = line.dy / length;
+    final firstMove = firstLocal - first0;
+    final secondMove = secondLocal - second0;
+    final d1 = firstMove.dx * dirX + firstMove.dy * dirY;
+    final d2 = secondMove.dx * dirX + secondMove.dy * dirY;
+    return d1.abs() >= 2.0 && d2.abs() >= 2.0 && d1 * d2 < 0;
+  }
+
+  bool _fingersMoveVerticalSameDirection(
+      Offset? firstLocal, Offset? secondLocal, double cy) {
+    if (cy == 0) return false;
+    final first0 = _initialFirstLocal;
+    final second0 = _initialSecondLocal;
+    if (firstLocal == null ||
+        secondLocal == null ||
+        first0 == null ||
+        second0 == null) {
+      return true;
+    }
+    final sign = cy > 0 ? 1.0 : -1.0;
+    return (firstLocal.dy - first0.dy) * sign >= 2.0 &&
+        (secondLocal.dy - second0.dy) * sign >= 2.0;
+  }
+}
+
 /// Identity of the FFI connection round that an input action belongs to.
 class IosInputRound {
   const IosInputRound({
@@ -106,6 +288,10 @@ abstract class IosCanvasInputBridge {
 
   /// True when a gesture at [local]/[global] must not reach the remote host.
   bool isBlockedAt(Offset local, Offset global);
+
+  /// True when a floating control or blocked region covers the event,
+  /// regardless of remote-canvas letterboxing.
+  bool isOccludedAt(Offset local, Offset global);
 
   /// Maps a local canvas position to the remote display pixel, or null when
   /// the point is outside the remote canvas (letterboxing / black bars).
@@ -625,12 +811,13 @@ class IosCanvasGestureExecutor {
         await _releaseWithinChain(drag);
         return;
       }
-      if (bridge.isBlockedAt(local, global)) {
-        return;
-      }
       if (drag.mode == IosCanvasClickMode.relative) {
         if (drag.holdActive) return;
+        if (bridge.isOccludedAt(local, global)) return;
         await bridge.relativeMove(delta, round);
+        return;
+      }
+      if (bridge.isBlockedAt(local, global)) {
         return;
       }
       if (drag.mode == IosCanvasClickMode.mouse) {
@@ -734,15 +921,22 @@ class IosCanvasGestureStateMachine {
   IosCanvasGestureStateMachine({
     required this.target,
     IosGestureAllowed? isAllowed,
+    IosGestureAllowed? isTwoFingerAllowed,
     Object? Function()? transformSignature,
+    Object? Function()? viewportSignature,
     this.onLongPressTimer,
     this.onRightClickTimer,
   })  : _isAllowed = isAllowed ?? ((_, __) => true),
-        _transformSignature = transformSignature;
+        _isTwoFingerAllowed =
+            isTwoFingerAllowed ?? isAllowed ?? ((_, __) => true),
+        _transformSignature = transformSignature,
+        _viewportSignature = viewportSignature;
 
   final IosCanvasGestureTarget target;
   final IosGestureAllowed _isAllowed;
+  final IosGestureAllowed _isTwoFingerAllowed;
   final Object? Function()? _transformSignature;
+  final Object? Function()? _viewportSignature;
 
   /// Receives the delay for the long-press timer, or null to cancel it.
   final void Function(Duration? delay)? onLongPressTimer;
@@ -756,6 +950,7 @@ class IosCanvasGestureStateMachine {
   bool _tapEligible = false;
   bool _tapConsumed = false;
   Object? _roundTransform;
+  Object? _roundViewport;
   int _sequenceId = 0;
 
   Duration? _twoFirstDownTime;
@@ -763,6 +958,8 @@ class IosCanvasGestureStateMachine {
   Offset? _lastTapLocal;
   Offset? _twoBaselineCentroid;
   Offset? _twoBaselineCentroidGlobal;
+  Offset? _twoBaselineFirstLocal;
+  Offset? _twoBaselineSecondLocal;
   double? _twoBaselineSpan;
   bool _rightClickCommitted = false;
   Offset? _frozenMidLocal;
@@ -801,6 +998,10 @@ class IosCanvasGestureStateMachine {
   bool get _transformUnchanged =>
       _roundTransform == _transformSignature?.call();
 
+  bool get _viewportUnchanged => _viewportSignature != null
+      ? _roundViewport == _viewportSignature!.call()
+      : _transformUnchanged;
+
   List<IosPointerContact> get _activeContacts =>
       _contacts.values.where((contact) => contact.isDown).toList();
 
@@ -817,6 +1018,7 @@ class IosCanvasGestureStateMachine {
       final followsTap = _isHoldDragFollowUp(local, timeStamp);
       _beginSequence();
       _roundTransform = _transformSignature?.call();
+      _roundViewport = _viewportSignature?.call();
       _tapEligible = _isAllowed(local, global);
       _contacts[pointer] = contact;
       _state = IosCanvasGestureState.singlePending;
@@ -890,6 +1092,8 @@ class IosCanvasGestureStateMachine {
         if (_rightClickWithinLimits()) break;
         final baselineLocal = _twoBaselineCentroid;
         final baselineGlobal = _twoBaselineCentroidGlobal;
+        final baselineFirst = _twoBaselineFirstLocal;
+        final baselineSecond = _twoBaselineSecondLocal;
         final baselineSpan = _twoBaselineSpan;
         _revokeRightClick();
         if (_downContactCount < 2) {
@@ -909,6 +1113,8 @@ class IosCanvasGestureStateMachine {
           startLocal: baselineLocal ?? _centroidLocal(active),
           startGlobal: baselineGlobal ?? _centroidGlobal(active),
           startSpan: baselineSpan ?? _span(active),
+          firstLocal: baselineFirst,
+          secondLocal: baselineSecond,
         );
         _emitTwoFingerUpdate();
       case IosCanvasGestureState.twoMotion:
@@ -947,6 +1153,7 @@ class IosCanvasGestureStateMachine {
           target.onTap(local, global, timeStamp, pointer: pointer);
         }
         _roundTransform = null;
+        _roundViewport = null;
       case IosCanvasGestureState.singlePan:
         _contacts.remove(pointer);
         _state = IosCanvasGestureState.idle;
@@ -991,6 +1198,7 @@ class IosCanvasGestureStateMachine {
         _contacts.remove(pointer);
         _state = IosCanvasGestureState.idle;
         _roundTransform = null;
+        _roundViewport = null;
       case IosCanvasGestureState.singlePan:
         _contacts.remove(pointer);
         _state = IosCanvasGestureState.idle;
@@ -1087,10 +1295,15 @@ class IosCanvasGestureStateMachine {
       _settleAfterRelease();
       return;
     }
+    // Expiring the right click only revokes click eligibility. The motion
+    // baseline stays anchored at the moment the second finger landed and any
+    // displacement produced while pending is delivered by the first update.
     final active = _activeContacts;
-    final startLocal = _centroidLocal(active);
-    final startGlobal = _centroidGlobal(active);
-    final startSpan = _span(active);
+    final startLocal = _twoBaselineCentroid ?? _centroidLocal(active);
+    final startGlobal = _twoBaselineCentroidGlobal ?? _centroidGlobal(active);
+    final startSpan = _twoBaselineSpan ?? _span(active);
+    final baselineFirst = _twoBaselineFirstLocal;
+    final baselineSecond = _twoBaselineSecondLocal;
     _revokeRightClick();
     if (_downContactCount < 2) {
       _settleAfterRelease();
@@ -1108,7 +1321,10 @@ class IosCanvasGestureStateMachine {
       startLocal: startLocal,
       startGlobal: startGlobal,
       startSpan: startSpan,
+      firstLocal: baselineFirst,
+      secondLocal: baselineSecond,
     );
+    _emitTwoFingerUpdate();
   }
 
   /// Clears all state without emitting gesture ends.
@@ -1122,6 +1338,7 @@ class IosCanvasGestureStateMachine {
     _lastTapUpTime = null;
     _lastTapLocal = null;
     _roundTransform = null;
+    _roundViewport = null;
     _clearRightClickState();
     _clearTwoMotion();
     _lastThreeFocal = null;
@@ -1160,6 +1377,7 @@ class IosCanvasGestureStateMachine {
     if (_contacts.isEmpty) {
       _state = IosCanvasGestureState.idle;
       _roundTransform = null;
+      _roundViewport = null;
     } else {
       _state = IosCanvasGestureState.drain;
     }
@@ -1202,6 +1420,8 @@ class IosCanvasGestureStateMachine {
     _twoFirstDownTime = first.downTime;
     _twoBaselineCentroid = _centroidLocal(contacts);
     _twoBaselineCentroidGlobal = _centroidGlobal(contacts);
+    _twoBaselineFirstLocal = first.lastLocal;
+    _twoBaselineSecondLocal = second.lastLocal;
     _twoBaselineSpan = _span(contacts);
     _rightClickCommitted = false;
     _frozenMidLocal = null;
@@ -1255,6 +1475,7 @@ class IosCanvasGestureStateMachine {
       _revokeRightClick();
       _state = IosCanvasGestureState.idle;
       _roundTransform = null;
+      _roundViewport = null;
       if (valid && midLocal != null && midGlobal != null) {
         final accepted = target.onRightClick(midLocal, midGlobal);
         if (accepted) {
@@ -1271,7 +1492,10 @@ class IosCanvasGestureStateMachine {
       _state = _contacts.isEmpty
           ? IosCanvasGestureState.idle
           : IosCanvasGestureState.drain;
-      if (_contacts.isEmpty) _roundTransform = null;
+      if (_contacts.isEmpty) {
+        _roundTransform = null;
+        _roundViewport = null;
+      }
       return;
     }
     final latest = _contacts.values.toList();
@@ -1283,9 +1507,23 @@ class IosCanvasGestureStateMachine {
   bool _canEnterTwoFingerMotion() {
     final active = _activeContacts;
     if (active.length < 2) return false;
-    if (!_transformUnchanged) return false;
+    if (!_viewportUnchanged) return false;
     for (final contact in active) {
-      if (!_isAllowed(contact.lastLocal, contact.lastGlobal)) return false;
+      if (!_isTwoFingerAllowed(contact.lastLocal, contact.lastGlobal)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _canEnterThreeFingerMotion() {
+    final active = _activeContacts;
+    if (active.length < 3) return false;
+    if (!_viewportUnchanged) return false;
+    for (final contact in active) {
+      if (!_isAllowed(contact.lastLocal, contact.lastGlobal)) {
+        return false;
+      }
     }
     return true;
   }
@@ -1307,10 +1545,14 @@ class IosCanvasGestureStateMachine {
       return;
     }
     if (_state != IosCanvasGestureState.twoMotion) {
+      _twoBaselineFirstLocal = contacts[0].lastLocal;
+      _twoBaselineSecondLocal = contacts[1].lastLocal;
       _enterTwoFingerMotion(
         startLocal: _centroidLocal(contacts),
         startGlobal: _centroidGlobal(contacts),
         startSpan: _span(contacts),
+        firstLocal: _twoBaselineFirstLocal,
+        secondLocal: _twoBaselineSecondLocal,
       );
     }
   }
@@ -1319,12 +1561,15 @@ class IosCanvasGestureStateMachine {
     required Offset startLocal,
     required Offset startGlobal,
     required double? startSpan,
+    Offset? firstLocal,
+    Offset? secondLocal,
   }) {
     final contacts = _activeContacts;
     _twoMotionStartSpan = startSpan ?? _span(contacts);
     _lastTwoFocal = startLocal;
     _state = IosCanvasGestureState.twoMotion;
-    target.onTwoFingerStart(startLocal, startGlobal);
+    target.onTwoFingerStart(startLocal, startGlobal,
+        firstLocal: firstLocal, secondLocal: secondLocal);
   }
 
   void _emitTwoFingerUpdate() {
@@ -1337,7 +1582,14 @@ class IosCanvasGestureStateMachine {
     final startSpan = _twoMotionStartSpan ?? span;
     final scale = startSpan > 0 ? span / startSpan : 1.0;
     _lastTwoFocal = focalLocal;
-    target.onTwoFingerUpdate(focalLocal, focalGlobal, focalLocal - last, scale);
+    target.onTwoFingerUpdate(
+      focalLocal,
+      focalGlobal,
+      focalLocal - last,
+      scale,
+      firstLocal: contacts[0].lastLocal,
+      secondLocal: contacts[1].lastLocal,
+    );
   }
 
   void _clearTwoMotion() {
@@ -1351,14 +1603,15 @@ class IosCanvasGestureStateMachine {
       _startTwoFingerMotion();
       return;
     }
-    if (!_canEnterTwoFingerMotion()) {
+    final wasTwoMotion = _state == IosCanvasGestureState.twoMotion;
+    if (wasTwoMotion) {
+      target.onTwoFingerEnd();
+      _clearTwoMotion();
+    }
+    if (!_canEnterThreeFingerMotion()) {
       _revokeRightClick();
       _settleAfterRelease();
       return;
-    }
-    if (_state == IosCanvasGestureState.twoMotion) {
-      target.onTwoFingerEnd();
-      _clearTwoMotion();
     }
     _clearRightClickState();
     onRightClickTimer?.call(null);
@@ -1389,6 +1642,8 @@ class IosCanvasGestureStateMachine {
     _twoFirstDownTime = null;
     _twoBaselineCentroid = null;
     _twoBaselineCentroidGlobal = null;
+    _twoBaselineFirstLocal = null;
+    _twoBaselineSecondLocal = null;
     _twoBaselineSpan = null;
   }
 
@@ -1481,10 +1736,12 @@ abstract class IosCanvasGestureTarget {
 
   void onMultiFingerDown();
 
-  void onTwoFingerStart(Offset focalLocal, Offset focalGlobal);
+  void onTwoFingerStart(Offset focalLocal, Offset focalGlobal,
+      {Offset? firstLocal, Offset? secondLocal});
 
   void onTwoFingerUpdate(
-      Offset focalLocal, Offset focalGlobal, Offset delta, double scale);
+      Offset focalLocal, Offset focalGlobal, Offset delta, double scale,
+      {Offset? firstLocal, Offset? secondLocal});
 
   void onTwoFingerEnd();
 
@@ -1509,7 +1766,9 @@ class IosCanvasGestureRecognizer extends OneSequenceGestureRecognizer {
   IosCanvasGestureRecognizer({
     required IosCanvasGestureTarget target,
     IosGestureAllowed? isAllowed,
+    IosGestureAllowed? isTwoFingerAllowed,
     Object? Function()? transformSignature,
+    Object? Function()? viewportSignature,
     bool Function(PointerEvent event)? shouldIgnorePointer,
     super.debugOwner,
   })  : _target = target,
@@ -1521,7 +1780,9 @@ class IosCanvasGestureRecognizer extends OneSequenceGestureRecognizer {
     machine = IosCanvasGestureStateMachine(
       target: _gatedTarget,
       isAllowed: isAllowed,
+      isTwoFingerAllowed: isTwoFingerAllowed,
       transformSignature: transformSignature,
+      viewportSignature: viewportSignature,
       onLongPressTimer: _scheduleLongPress,
       onRightClickTimer: _scheduleRightClickExpiry,
     );
@@ -1839,21 +2100,25 @@ class _IosGatedGestureTarget implements IosCanvasGestureTarget {
   }
 
   @override
-  void onTwoFingerStart(Offset focalLocal, Offset focalGlobal) {
+  void onTwoFingerStart(Offset focalLocal, Offset focalGlobal,
+      {Offset? firstLocal, Offset? secondLocal}) {
     _twoFingerStartCancelled = false;
     _recognizer._dispatch(() {
       if (_twoFingerStartCancelled) return;
       _recognizer._twoFingerDispatched = true;
-      _target.onTwoFingerStart(focalLocal, focalGlobal);
+      _target.onTwoFingerStart(focalLocal, focalGlobal,
+          firstLocal: firstLocal, secondLocal: secondLocal);
     });
   }
 
   @override
   void onTwoFingerUpdate(
-      Offset focalLocal, Offset focalGlobal, Offset delta, double scale) {
+      Offset focalLocal, Offset focalGlobal, Offset delta, double scale,
+      {Offset? firstLocal, Offset? secondLocal}) {
     _recognizer._dispatch(() {
       if (!_recognizer._twoFingerDispatched) return;
-      _target.onTwoFingerUpdate(focalLocal, focalGlobal, delta, scale);
+      _target.onTwoFingerUpdate(focalLocal, focalGlobal, delta, scale,
+          firstLocal: firstLocal, secondLocal: secondLocal);
     });
   }
 

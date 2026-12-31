@@ -148,9 +148,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       MethodChannel('rustdesk/ios_files');
   static const Duration _iosPipFrameInterval =
       Duration(milliseconds: 125);
-  static const double _iosInputSensitivityMin = 0.5;
+  static const double _iosInputSensitivityMin = 0.2;
   static const double _iosInputSensitivityMax = 3.0;
-  static const int _iosInputSensitivityDivisions = 25;
+  static const int _iosInputSensitivityDivisions = 28;
   static const String _iosSensitivityScopePrefix =
       'ios-input-sensitivity-scope-';
   static const String _iosScrollSensitivityGlobalKey =
@@ -178,7 +178,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   late final IosCursorSizeController _iosCursorSize;
   int _iosCursorSizeDragGeneration = 0;
   final Set<int> _iosCanvasPhysicalPointers = <int>{};
+  PointerEvent? _iosCanvasLastPointerEvent;
   bool _iosHostChannelRecorded = false;
+  int _iosLastDelaySampleRevision = 0;
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
@@ -294,13 +296,22 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           isCellular: _iosOnCellular,
         );
       };
+      _iosLastDelaySampleRevision =
+          gFFI.qualityMonitorModel.delaySampleRevision;
       _iosTelemetryTimer = Timer.periodic(const Duration(seconds: 1), (_) {
         if (!mounted || _iosDisposed || gFFI.closed) return;
-        final qmData = gFFI.qualityMonitorModel.data;
-        final delayStr = qmData.delay;
+        final qualityMonitor = gFFI.qualityMonitorModel;
+        final revision = qualityMonitor.delaySampleRevision;
+        if (revision == _iosLastDelaySampleRevision) return;
+        _iosLastDelaySampleRevision = revision;
+        final delayStr = qualityMonitor.data.delay;
         final delayMs = delayStr == null ? null : int.tryParse(delayStr.trim());
         if (delayMs != null && delayMs > 0) {
-          unawaited(IosHostGroups.instance.recordRealDelay(widget.id, delayMs));
+          unawaited(IosHostGroups.instance.recordRealDelay(
+            widget.id,
+            delayMs,
+            sampledAtMs: qualityMonitor.lastDelaySampleAtMs,
+          ));
         }
       });
     }
@@ -1001,6 +1012,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _iosFilesState.dispose();
       _iosCursorSize.dispose();
       _iosCanvasPhysicalPointers.clear();
+      _iosCanvasLastPointerEvent = null;
       _galleryPasteEpoch++;
       _keyboardMeasurement?.cancel();
       _rotationTimer?.cancel();
@@ -2694,6 +2706,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           !isIOS ||
           event.kind != ui.PointerDeviceKind.mouse ||
           _iosCanvasPhysicalPointers.contains(event.pointer),
+      shouldForwardPointerEvent: _iosShouldForwardRawPointerEvent,
       // Disable RawKeyFocusScope before the connecting is established.
       // The "Delete" key on the soft keyboard may be grabbed when inputting the password dialog.
       child: gFFI.ffiModel.pi.isSet.isTrue
@@ -2703,6 +2716,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               child: child)
           : child,
     );
+  }
+
+  /// Hover and wheel events only reach the remote when the pointer is over
+  /// the canvas hit-test area, unless a canvas press is already in progress
+  /// (which must still deliver its release).
+  bool _iosShouldForwardRawPointerEvent(PointerEvent event) {
+    if (!isIOS || event.kind != ui.PointerDeviceKind.mouse) return true;
+    if (event is PointerUpEvent || event is PointerCancelEvent) return true;
+    if (_iosCanvasPhysicalPointers.contains(event.pointer) ||
+        inputModel.isIosCanvasStartedMousePointer(event.pointer)) {
+      return true;
+    }
+    return identical(_iosCanvasLastPointerEvent, event.original ?? event);
   }
 
   Widget getBottomAppBar() {
@@ -2880,6 +2906,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     Positioned.fill(
                       child: Listener(
                         behavior: HitTestBehavior.opaque,
+                        onPointerHover: (e) {
+                          if (isIOS &&
+                              e.kind == ui.PointerDeviceKind.mouse) {
+                            _iosCanvasLastPointerEvent = e.original ?? e;
+                          }
+                        },
+                        onPointerSignal: (e) {
+                          if (isIOS) {
+                            _iosCanvasLastPointerEvent = e.original ?? e;
+                          }
+                        },
                         onPointerDown: (e) {
                           if (isIOS &&
                               e.kind == ui.PointerDeviceKind.mouse) {
@@ -3499,7 +3536,11 @@ class ImagePaint extends StatelessWidget {
     final adjust = c.getAdjustY();
     return CustomPaint(
       painter: ImagePainter(
-          image: m.image, x: c.x / s, y: (c.y + adjust) / s, scale: s),
+          image: m.image,
+          x: c.x / s,
+          y: (c.y + adjust) / s,
+          scale: s,
+          subpixel: isIOS),
     );
   }
 }
@@ -3518,11 +3559,13 @@ class CursorPaint extends StatelessWidget {
     double hotx = m.hotx;
     double hoty = m.hoty;
     var image = m.image;
+    int? visibleMaxDim = m.visibleMaxDim;
     if (image == null) {
       if (preDefaultCursor.image != null) {
         image = preDefaultCursor.image;
         hotx = preDefaultCursor.image!.width / 2;
         hoty = preDefaultCursor.image!.height / 2;
+        visibleMaxDim = preDefaultCursor.visibleMaxDim;
       }
     }
     if (preForbiddenCursor.image != null &&
@@ -3532,6 +3575,7 @@ class CursorPaint extends StatelessWidget {
       image = preForbiddenCursor.image;
       hotx = preForbiddenCursor.image!.width / 2;
       hoty = preForbiddenCursor.image!.height / 2;
+      visibleMaxDim = preForbiddenCursor.visibleMaxDim;
     }
     if (image == null) {
       return Offstage();
@@ -3557,6 +3601,7 @@ class CursorPaint extends StatelessWidget {
             canvasX: c.x,
             canvasY: c.y,
             adjustY: adjust,
+            visibleMaxDim: visibleMaxDim,
           );
           return CustomPaint(
             painter: ImagePainter(

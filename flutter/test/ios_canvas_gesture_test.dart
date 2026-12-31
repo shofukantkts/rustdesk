@@ -4,10 +4,13 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common/widgets/ios_canvas_gesture_recognizer.dart';
+import 'package:flutter_hbb/common/widgets/remote_input.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
+import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/utils/ios_mouse_touch_dedup.dart';
+import 'package:uuid/uuid.dart';
 
 class RecordedGestureEvent {
   RecordedGestureEvent(
@@ -105,14 +108,16 @@ class RecordingTarget implements IosCanvasGestureTarget {
   }
 
   @override
-  void onTwoFingerStart(Offset focalLocal, Offset focalGlobal) {
+  void onTwoFingerStart(Offset focalLocal, Offset focalGlobal,
+      {Offset? firstLocal, Offset? secondLocal}) {
     events.add(RecordedGestureEvent('twoFingerStart',
         local: focalLocal, global: focalGlobal));
   }
 
   @override
   void onTwoFingerUpdate(
-      Offset focalLocal, Offset focalGlobal, Offset delta, double scale) {
+      Offset focalLocal, Offset focalGlobal, Offset delta, double scale,
+      {Offset? firstLocal, Offset? secondLocal}) {
     events.add(RecordedGestureEvent('twoFingerUpdate',
         local: focalLocal, global: focalGlobal, delta: delta, scale: scale));
   }
@@ -152,11 +157,17 @@ class RecordingTarget implements IosCanvasGestureTarget {
 }
 
 class MachineHarness {
-  MachineHarness({IosGestureAllowed? isAllowed}) {
+  MachineHarness({
+    IosGestureAllowed? isAllowed,
+    IosGestureAllowed? isTwoFingerAllowed,
+    Object? Function()? viewportSignature,
+  }) {
     machine = IosCanvasGestureStateMachine(
       target: target,
       isAllowed: isAllowed,
+      isTwoFingerAllowed: isTwoFingerAllowed,
       transformSignature: () => transform,
+      viewportSignature: viewportSignature,
       onLongPressTimer: (delay) => longPressDelays.add(delay),
       onRightClickTimer: (delay) => rightClickDelays.add(delay),
     );
@@ -205,6 +216,7 @@ class FakeBridge implements IosCanvasInputBridge {
   bool relative = false;
   bool specialHold = false;
   bool Function(Offset local, Offset global)? blockedAt;
+  bool Function(Offset local, Offset global)? occludedAt;
   Offset? Function(Offset local)? pixelFor;
   Object? transform = 'v1';
 
@@ -240,6 +252,10 @@ class FakeBridge implements IosCanvasInputBridge {
   @override
   bool isBlockedAt(Offset local, Offset global) =>
       blockedAt?.call(local, global) ?? false;
+
+  @override
+  bool isOccludedAt(Offset local, Offset global) =>
+      occludedAt?.call(local, global) ?? false;
 
   @override
   Offset? remotePixelFor(Offset local) =>
@@ -687,21 +703,95 @@ void main() {
       expect(h.target.ofType('hapticSelection'), isEmpty);
     });
 
-    test('timeout to twoMotion keeps the current centroid/span baseline', () {
+    test('timeout keeps the second-finger baseline and emits pending motion',
+        () {
       final h = MachineHarness();
       h.down(1, const Offset(100, 100), 0);
       h.down(2, const Offset(140, 100), 40);
       expect(h.machine.state, IosCanvasGestureState.twoPending);
+      // Slow pinch while still inside right-click jitter limits.
+      h.move(1, const Offset(96, 100), 60);
+      h.move(2, const Offset(144, 100), 80);
       h.machine.handleRightClickTimeout();
       expect(h.machine.state, IosCanvasGestureState.twoMotion);
       expect(h.target.ofType('twoFingerStart').single.local,
           const Offset(120, 100));
 
-      h.move(1, const Offset(101, 100), 80);
+      // The displacement accumulated while pending is delivered on the first
+      // update and measured against the baseline saved at second-finger-down.
+      final first = h.target.ofType('twoFingerUpdate').single;
+      expect(first.local, const Offset(120, 100));
+      expect(first.delta, Offset.zero);
+      expect(first.scale, closeTo(48.0 / 40.0, 0.001));
+
+      h.move(1, const Offset(95, 100), 100);
+      final second = h.target.ofType('twoFingerUpdate')[1];
+      expect(second.local, const Offset(119.5, 100));
+      expect(second.scale, closeTo(49.0 / 40.0, 0.001));
+    });
+
+    test('slow pinch across the 250ms timeout does not lose displacement', () {
+      final h = MachineHarness();
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(200, 100), 40);
+      // 100pt baseline; stay under the 8pt span jitter limit before expiry.
+      h.move(1, const Offset(97, 100), 120);
+      h.move(2, const Offset(203, 100), 160);
+      expect(h.machine.state, IosCanvasGestureState.twoPending);
+      h.machine.handleRightClickTimeout();
       final update = h.target.ofType('twoFingerUpdate').single;
-      expect(update.delta, const Offset(0.5, 0));
-      expect(update.local, const Offset(120.5, 100));
-      expect(update.scale, closeTo(0.975, 0.001));
+      // 106pt from the original 100pt baseline, not restarted at 106pt.
+      expect(update.scale, closeTo(106.0 / 100.0, 0.001));
+    });
+
+    test('local two-finger motion ignores viewOnly and letterbox rejection',
+        () {
+      final h = MachineHarness(
+        isAllowed: (_, __) => false,
+        isTwoFingerAllowed: (_, __) => true,
+      );
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 40);
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+      expect(h.target.ofType('twoFingerStart'), hasLength(1));
+      h.move(1, const Offset(100, 110), 60);
+      h.move(2, const Offset(140, 110), 80);
+      expect(h.target.ofType('twoFingerUpdate'), isNotEmpty);
+    });
+
+    test('two to three fingers ends two fingers before starting three', () {
+      var viewport = 'v1';
+      final h = MachineHarness(viewportSignature: () => viewport);
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 40);
+      h.move(1, const Offset(100, 112), 60);
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+
+      // Canvas zoom/pan changes the full transform but not the viewport.
+      h.transform = 'v2';
+      h.down(3, const Offset(180, 100), 100);
+      expect(h.machine.state, IosCanvasGestureState.threeMotion);
+      final events = h.target.events.map((e) => e.type).toList();
+      final twoIndex = events.lastIndexOf('twoFingerEnd');
+      final threeIndex = events.lastIndexOf('threeFingerStart');
+      expect(twoIndex, isNonNegative);
+      expect(threeIndex, greaterThan(twoIndex));
+      final start = h.target.ofType('threeFingerStart').single;
+      expect(start.local, const Offset(140, 104));
+    });
+
+    test('viewport change still aborts three-finger takeover cleanly', () {
+      var viewport = 'v1';
+      final h = MachineHarness(viewportSignature: () => viewport);
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 40);
+      h.move(1, const Offset(100, 112), 60);
+      viewport = 'rotated';
+      h.down(3, const Offset(180, 100), 100);
+      expect(h.machine.state, IosCanvasGestureState.drain);
+      final events = h.target.events.map((e) => e.type).toList();
+      expect(events.where((e) => e == 'twoFingerEnd'), hasLength(1));
+      expect(h.target.ofType('threeFingerStart'), isEmpty);
     });
 
     test('first finger up then new finger down is two fingers, not three', () {
@@ -1292,8 +1382,10 @@ void main() {
       expect(bounds, isNotNull);
       expect(bounds!.left, 1);
       expect(bounds.top, 1);
-      expect(bounds.right, 99);
-      expect(bounds.bottom, 49);
+      // Visible right/bottom edges are 100.7 / 50.7, so pixels 100 and 50
+      // are partially visible and must stay reachable.
+      expect(bounds.right, 100);
+      expect(bounds.bottom, 50);
       expect(
           clampIosRemotePixelToRect(
               const Offset(0.4, 0.4), display, visible),
@@ -1301,7 +1393,7 @@ void main() {
       expect(
           clampIosRemotePixelToRect(
               const Offset(200, 200), display, visible),
-          const Offset(99, 49));
+          const Offset(100, 50));
       expect(
           iosRemotePixelBounds(
               const Rect.fromLTWH(0, 0, 1280, 720),
@@ -2340,6 +2432,498 @@ void main() {
       expect(events, ['sync@1', 'down@1']);
     });
   });
+
+  group('iOS two-finger intent classification', () {
+    test('centroid drift into scroll can still become pinch before first wheel',
+        () {
+      final tracker = IosTwoFingerGestureTracker();
+      tracker.begin(
+        focalLocal: const Offset(200, 300),
+        firstLocal: const Offset(150, 300),
+        secondLocal: const Offset(250, 300),
+      );
+      // Centroid drifts down 7pt with only a 2pt span change: scroll wins first.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(200, 307),
+          firstLocal: const Offset(151, 307),
+          secondLocal: const Offset(251, 307),
+          isPrimaryAxisPannable: (_) => false,
+        ),
+        IosTwoFingerIntent.verticalScroll,
+      );
+      // Spreading 20pt more clears both pinch thresholds before any wheel step.
+      expect(
+        tracker.isPinchIntent(
+          focalLocal: const Offset(200, 307),
+          firstLocal: const Offset(141, 307),
+          secondLocal: const Offset(261, 307),
+        ),
+        isTrue,
+      );
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(200, 307),
+          firstLocal: const Offset(141, 307),
+          secondLocal: const Offset(261, 307),
+          isPrimaryAxisPannable: (_) => false,
+        ),
+        IosTwoFingerIntent.pinch,
+      );
+    });
+
+    test('pinch requires both a span threshold and centroid dominance', () {
+      final tracker = IosTwoFingerGestureTracker();
+      tracker.begin(
+        focalLocal: const Offset(200, 300),
+        firstLocal: const Offset(150, 300),
+        secondLocal: const Offset(250, 300),
+      );
+      // 3pt span change is under the 4.5pt threshold for a 100pt baseline.
+      expect(
+        tracker.isPinchIntent(
+          focalLocal: const Offset(200, 300),
+          firstLocal: const Offset(148.5, 300),
+          secondLocal: const Offset(251.5, 300),
+        ),
+        isFalse,
+      );
+      // 5pt span change with a 6pt centroid move fails 1.25 * |C|.
+      expect(
+        tracker.isPinchIntent(
+          focalLocal: const Offset(206, 300),
+          firstLocal: const Offset(152.5, 300),
+          secondLocal: const Offset(257.5, 300),
+        ),
+        isFalse,
+      );
+      // 6pt span change with no centroid movement commits pinch.
+      expect(
+        tracker.isPinchIntent(
+          focalLocal: const Offset(200, 300),
+          firstLocal: const Offset(147, 300),
+          secondLocal: const Offset(253, 300),
+        ),
+        isTrue,
+      );
+    });
+
+    test('fingers moving apart along the line commit pinch immediately', () {
+      final tracker = IosTwoFingerGestureTracker();
+      tracker.begin(
+        focalLocal: const Offset(250, 300),
+        firstLocal: const Offset(150, 300),
+        secondLocal: const Offset(350, 300),
+      );
+      // 3pt each way = 6pt total, below the 8pt threshold for a 200pt span.
+      expect(
+        tracker.isPinchIntent(
+          focalLocal: const Offset(250, 300),
+          firstLocal: const Offset(147, 300),
+          secondLocal: const Offset(353, 300),
+        ),
+        isTrue,
+      );
+    });
+
+    test('vertical scroll needs both fingers moving down at least 2pt', () {
+      final tracker = IosTwoFingerGestureTracker();
+      tracker.begin(
+        focalLocal: const Offset(200, 300),
+        firstLocal: const Offset(150, 300),
+        secondLocal: const Offset(250, 300),
+      );
+      // Only one finger moved: centroid is 4.5pt, below the 6pt threshold.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(200, 304.5),
+          firstLocal: const Offset(150, 309),
+          secondLocal: const Offset(250, 300),
+          isPrimaryAxisPannable: (_) => true,
+        ),
+        IosTwoFingerIntent.pending,
+      );
+      // Both fingers moved down 4pt together: centroid is 4pt.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(200, 304),
+          firstLocal: const Offset(150, 304),
+          secondLocal: const Offset(250, 304),
+          isPrimaryAxisPannable: (_) => true,
+        ),
+        IosTwoFingerIntent.pending,
+      );
+      // Both fingers moved down 7pt: vertical scroll.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(200, 307),
+          firstLocal: const Offset(150, 307),
+          secondLocal: const Offset(250, 307),
+          isPrimaryAxisPannable: (_) => true,
+        ),
+        IosTwoFingerIntent.verticalScroll,
+      );
+    });
+
+    test('pan requires a pannable primary axis', () {
+      final tracker = IosTwoFingerGestureTracker();
+      tracker.begin(
+        focalLocal: const Offset(200, 300),
+        firstLocal: const Offset(150, 300),
+        secondLocal: const Offset(250, 300),
+      );
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(208, 300),
+          firstLocal: const Offset(158, 300),
+          secondLocal: const Offset(258, 300),
+          isPrimaryAxisPannable: (_) => false,
+        ),
+        IosTwoFingerIntent.pending,
+      );
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(208, 300),
+          firstLocal: const Offset(158, 300),
+          secondLocal: const Offset(258, 300),
+          isPrimaryAxisPannable: (_) => true,
+        ),
+        IosTwoFingerIntent.pan,
+      );
+    });
+  });
+
+  group('iOS atomic two-finger pinch', () {
+    test('zoom and pan keep the content point under the focal point', () {
+      final result = computeIosTwoFingerPinchTransform(
+        currentScale: 2.0,
+        currentX: 10.0,
+        currentY: 20.0,
+        adjustY: 5.0,
+        scaleFactor: 1.5,
+        minScale: 1.0,
+        maxScale: 4.0,
+        prevLocalFocal: const Offset(100, 100),
+        localFocal: const Offset(110, 105),
+      );
+      double toLocalX(double remoteX) => remoteX * result.scale + result.x;
+      double toLocalY(double remoteY) =>
+          remoteY * result.scale + result.y + 5.0;
+      expect(toLocalX(45.0), closeTo(110.0, 1e-9));
+      expect(toLocalY(37.5), closeTo(105.0, 1e-9));
+      expect(result.scale, closeTo(3.0, 1e-9));
+    });
+
+    test('reversing after hitting min/max scale responds immediately', () {
+      final atMax = computeIosTwoFingerPinchTransform(
+        currentScale: 4.0,
+        currentX: 0,
+        currentY: 0,
+        adjustY: 0,
+        scaleFactor: 1.2,
+        minScale: 1.0,
+        maxScale: 4.0,
+        prevLocalFocal: Offset.zero,
+        localFocal: Offset.zero,
+      );
+      expect(atMax.scale, 4.0);
+      final fromMax = computeIosTwoFingerPinchTransform(
+        currentScale: atMax.scale,
+        currentX: atMax.x,
+        currentY: atMax.y,
+        adjustY: 0,
+        scaleFactor: 0.9,
+        minScale: 1.0,
+        maxScale: 4.0,
+        prevLocalFocal: Offset.zero,
+        localFocal: Offset.zero,
+      );
+      expect(fromMax.scale, closeTo(3.6, 1e-9));
+
+      final atMin = computeIosTwoFingerPinchTransform(
+        currentScale: 1.0,
+        currentX: 0,
+        currentY: 0,
+        adjustY: 0,
+        scaleFactor: 0.8,
+        minScale: 1.0,
+        maxScale: 4.0,
+        prevLocalFocal: Offset.zero,
+        localFocal: Offset.zero,
+      );
+      expect(atMin.scale, 1.0);
+      final fromMin = computeIosTwoFingerPinchTransform(
+        currentScale: atMin.scale,
+        currentX: atMin.x,
+        currentY: atMin.y,
+        adjustY: 0,
+        scaleFactor: 1.25,
+        minScale: 1.0,
+        maxScale: 4.0,
+        prevLocalFocal: Offset.zero,
+        localFocal: Offset.zero,
+      );
+      expect(fromMin.scale, closeTo(1.25, 1e-9));
+    });
+  });
+
+  group('iOS wheel integration', () {
+    test('16pt per step with fractional residue preserved', () {
+      final accumulator = IosWheelAccumulator();
+      expect(accumulator.add(5), 0);
+      expect(accumulator.add(5), 0);
+      expect(accumulator.add(6), 1);
+      expect(accumulator.integral, closeTo(0.0, 1e-9));
+      expect(accumulator.add(-8), 0);
+      expect(accumulator.integral, closeTo(-0.5, 1e-9));
+      expect(accumulator.add(-8), -1);
+    });
+
+    test('scroll sensitivity clamps down to 0.2x', () {
+      IosRemoteInputSensitivity.update(scroll: 0.05, cursor: 0.05);
+      expect(IosRemoteInputSensitivity.scrollMultiplier, 0.2);
+      expect(IosRemoteInputSensitivity.cursorMultiplier, 0.2);
+      IosRemoteInputSensitivity.update(scroll: 9, cursor: 9);
+      expect(IosRemoteInputSensitivity.scrollMultiplier, 3.0);
+      IosRemoteInputSensitivity.update(scroll: 1.0, cursor: 1.0);
+    });
+
+    test('large forward flick then small reverse drops positive backlog', () {
+      final accumulator = IosWheelAccumulator();
+      expect(accumulator.add(64), 4);
+      expect(accumulator.add(-8), 0);
+      expect(accumulator.integral, closeTo(-0.5, 1e-9));
+    });
+  });
+
+  group('iOS slow cursor drag accumulation', () {
+    test('fractional steps accumulate without losing movement', () {
+      var position = const Offset(100, 100);
+      var quantized = quantizeIosRemotePosition(position);
+      for (var i = 0; i < 5; i++) {
+        final step = advanceIosCursorPosition(
+            position, position + const Offset(0.4, 0));
+        position = step.position;
+        quantized += step.delta;
+      }
+      expect(quantized.dx, 102);
+      expect(quantized.dy, 100);
+      expect(position.dx, closeTo(102.0, 1e-9));
+
+      for (var i = 0; i < 5; i++) {
+        final step = advanceIosCursorPosition(
+            position, position + const Offset(-0.4, 0));
+        position = step.position;
+        quantized += step.delta;
+      }
+      expect(quantized.dx, 100);
+      expect(position.dx, closeTo(100.0, 1e-9));
+    });
+  });
+
+  group('iOS two-finger canvas lock policy', () {
+    test('locked canvas keeps remote wheel scroll only', () {
+      expect(
+          iosTwoFingerIntentAllowedWithCanvasLock(
+              canvasLocked: true,
+              intent: IosTwoFingerIntent.verticalScroll),
+          isTrue);
+      expect(
+          iosTwoFingerIntentAllowedWithCanvasLock(
+              canvasLocked: true, intent: IosTwoFingerIntent.pan),
+          isFalse);
+      expect(
+          iosTwoFingerIntentAllowedWithCanvasLock(
+              canvasLocked: true, intent: IosTwoFingerIntent.pinch),
+          isFalse);
+      expect(
+          iosTwoFingerIntentAllowedWithCanvasLock(
+              canvasLocked: false, intent: IosTwoFingerIntent.pan),
+          isTrue);
+    });
+  });
+
+  group('iOS three-finger remote admission', () {
+    test('letterboxed third finger does not start remote three-finger action',
+        () {
+      final h = MachineHarness(
+        isAllowed: (local, global) => local.dx >= 100,
+        isTwoFingerAllowed: (_, __) => true,
+      );
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 40);
+      h.move(1, const Offset(100, 112), 60);
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+
+      h.down(3, const Offset(20, 100), 100);
+      expect(h.target.ofType('twoFingerEnd'), hasLength(1));
+      expect(h.target.ofType('threeFingerStart'), isEmpty);
+      expect(h.machine.state, IosCanvasGestureState.drain);
+    });
+
+    test('unpermitted three fingers do not start remote gesture', () {
+      final h = MachineHarness(
+        isAllowed: (_, __) => false,
+        isTwoFingerAllowed: (_, __) => true,
+      );
+      h.down(1, const Offset(100, 100), 0);
+      h.down(2, const Offset(140, 100), 40);
+      expect(h.machine.state, IosCanvasGestureState.twoMotion);
+      h.down(3, const Offset(180, 100), 100);
+      expect(h.target.ofType('twoFingerEnd'), hasLength(1));
+      expect(h.target.ofType('threeFingerStart'), isEmpty);
+    });
+  });
+
+  group('iOS relative drag letterboxing', () {
+    test('started relative drag keeps sending deltas inside black bars',
+        () async {
+      final bridge = FakeBridge()
+        ..relative = true
+        ..blockedAt = ((local, global) => local.dx < 100)
+        ..occludedAt = ((local, global) => false);
+      final executor = IosCanvasGestureExecutor(bridge: bridge);
+      executor.onPanStart(const Offset(200, 200), const Offset(200, 300));
+      await executor.idle;
+      executor.onPanUpdate(
+          const Offset(50, 200), const Offset(50, 300), const Offset(-10, 0));
+      await executor.idle;
+      expect(bridge.events, contains('relative -10.0,0.0'));
+
+      bridge.occludedAt = (local, global) => true;
+      executor.onPanUpdate(
+          const Offset(50, 200), const Offset(50, 300), const Offset(-5, 0));
+      await executor.idle;
+      expect(bridge.events.where((e) => e.startsWith('relative')), hasLength(1));
+      executor.onPanEnd(const Offset(50, 200), const Offset(50, 300));
+      await executor.idle;
+    });
+  });
+
+  group('iOS reconnect round sync', () {
+    Map<String, dynamic> ready(String round) => {
+          'round': round,
+          'secure': 'true',
+          'direct': 'true',
+          'stream_type': 'lan',
+        };
+
+    test('same-round ready clears reconnect wait after duplicate request', () {
+      final ffi = _RoundFakeFFI();
+      final model = ffi.ffiModel;
+      model.handleConnectionReadyEvent(ready('2'), 'peer');
+      expect(model.rustConnectionRound, 2);
+      expect(model.connectionRound, 0);
+
+      model.onSessionReconnectRequested();
+      model.onSessionReconnectRequested();
+      expect(model.connectionRound, 2);
+      expect(model.rustConnectionRound, 2);
+      expect(model.isIosAwaitingRustReady, isTrue);
+
+      // A permission event still carrying the previous round is dropped.
+      model.updatePermission(
+          {'name': 'permission', 'round': '2', 'audio': 'false'}, 'peer');
+      expect(model.permissions['audio'], isNot(false));
+
+      // Rust was already connecting round 2 and ignored the duplicate request;
+      // its ready(2) must still finish the wait even though Rust is not ahead.
+      model.handleConnectionReadyEvent(ready('2'), 'peer');
+      expect(model.rustConnectionRound, 2);
+      expect(model.isIosAwaitingRustReady, isFalse);
+
+      model.updatePermission(
+          {'name': 'permission', 'round': '2', 'audio': 'false'}, 'peer');
+      expect(model.permissions['audio'], isFalse);
+      expect(ffi.fileModel.fileFetcher.isStaleResponse(2), isFalse);
+    });
+
+    test('ready(3) while Rust is connecting round 3 syncs to 3', () {
+      final ffi = _RoundFakeFFI();
+      final model = ffi.ffiModel;
+      model.handleConnectionReadyEvent(ready('2'), 'peer');
+      expect(model.rustConnectionRound, 2);
+
+      model.onSessionReconnectRequested();
+      expect(model.connectionRound, 1);
+      expect(model.isIosAwaitingRustReady, isTrue);
+
+      // Rust is already connecting round 3 and sends ready(3) after reconnect.
+      model.handleConnectionReadyEvent(ready('3'), 'peer');
+      expect(model.rustConnectionRound, 3);
+      expect(model.isIosAwaitingRustReady, isFalse);
+      expect(model.isRustRoundCurrent(3), isTrue);
+
+      model.updatePermission(
+          {'name': 'permission', 'round': '3', 'audio': 'false'}, 'peer');
+      expect(model.permissions['audio'], isFalse);
+      expect(ffi.fileModel.fileFetcher.isStaleResponse(3), isFalse);
+    });
+
+    test('stale ready(1) is dropped without updating connection type', () {
+      final ffi = _RoundFakeFFI();
+      final model = ffi.ffiModel;
+      model.handleConnectionReadyEvent(ready('2'), 'peer');
+      expect(model.rustConnectionRound, 2);
+      expect(model.cachedPeerData.secure, isTrue);
+      expect(model.cachedPeerData.direct, isTrue);
+      expect(model.cachedPeerData.streamType, 'lan');
+      ffi.qualityMonitorModel.data.loss = 'keep';
+
+      model.handleConnectionReadyEvent({
+        'round': '1',
+        'secure': 'false',
+        'direct': 'false',
+        'stream_type': 'rdp',
+      }, 'peer');
+
+      expect(model.rustConnectionRound, 2);
+      expect(model.cachedPeerData.secure, isTrue);
+      expect(model.cachedPeerData.direct, isTrue);
+      expect(model.cachedPeerData.streamType, 'lan');
+      expect(ffi.qualityMonitorModel.data.loss, 'keep');
+    });
+
+    test('reused FfiModel accepts ready(1) for a new session', () {
+      final ffi = _RoundFakeFFI();
+      final model = ffi.ffiModel;
+      model.handleConnectionReadyEvent(ready('2'), 'peer');
+      expect(model.rustConnectionRound, 2);
+
+      model.resetConnectionRoundsForNewSession();
+      model.bumpConnectionRound();
+      expect(model.rustConnectionRound, 0);
+      expect(model.isIosAwaitingRustReady, isFalse);
+
+      model.handleConnectionReadyEvent(ready('1'), 'peer');
+      expect(model.rustConnectionRound, 1);
+      expect(model.isIosAwaitingRustReady, isFalse);
+      expect(model.isRustRoundCurrent(1), isTrue);
+    });
+  });
+}
+
+final _roundSessionId = UuidValue('00000000-0000-4000-8000-000000000042');
+
+class _RoundFakeFFI implements FFI {
+  @override
+  UuidValue get sessionId => _roundSessionId;
+
+  @override
+  var connType = ConnType.terminal;
+
+  @override
+  late final FfiModel ffiModel = FfiModel(WeakReference(this));
+
+  @override
+  late final QualityMonitorModel qualityMonitorModel =
+      QualityMonitorModel(WeakReference(this));
+
+  @override
+  late final FileModel fileModel = FileModel(WeakReference(this));
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _TogglingRecognizer extends OneSequenceGestureRecognizer {

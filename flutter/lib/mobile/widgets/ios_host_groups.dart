@@ -197,8 +197,14 @@ class HostChannelChoice {
   final int? rttMs;
 
   String get toastText {
-    final suffix =
-        fallback ? '回退' : (rttMs == null ? '直连' : '${rttMs}ms');
+    if (fallback) {
+      return channel.isDirectAddress
+          ? '${channel.label} · 直连探测失败'
+          : '${channel.label} · 直连探测失败，改用 ID';
+    }
+    final suffix = rttMs != null
+        ? '${rttMs}ms'
+        : (channel.isDirectAddress ? '直连' : 'ID 协商');
     return '${channel.label} · $suffix';
   }
 }
@@ -282,6 +288,29 @@ _HostAddress? _parseDirectHostAddress(String peerId) {
 
 bool hostChannelUsesTcpProbe(HostChannel channel) =>
     channel.isDirectAddress && _parseDirectHostAddress(channel.peerId) != null;
+
+String iosHostChannelProbeLabel(
+  HostChannel channel, {
+  required bool probing,
+  HostChannelProbe? probe,
+}) {
+  final freshReal = channel.freshRealDelayMs;
+  if (!channel.isDirectAddress) {
+    final rttPart = freshReal != null ? ' · 上次会话 RTT ${freshReal}ms' : '';
+    return 'ID 协商 · 不支持端口测速$rttPart';
+  }
+  final realPart = freshReal != null ? ' · 实测 ${freshReal}ms' : '';
+  if (probing) return '测速中…';
+  if (probe == null) return '未测速$realPart';
+  switch (probe.state) {
+    case HostProbeState.reachable:
+      return '端口可达 ${probe.rttMs}ms$realPart';
+    case HostProbeState.unreachable:
+      return '不可达$realPart';
+    case HostProbeState.fallback:
+      return '未测速$realPart';
+  }
+}
 
 int hostChannelPriorityRank(
   HostChannel channel, {
@@ -381,6 +410,15 @@ class IosHostGroups extends ChangeNotifier {
   void notifyListeners() {
     revision.value++;
     super.notifyListeners();
+  }
+
+  @visibleForTesting
+  void resetForTest() {
+    _groups.clear();
+    _hostnames.clear();
+    _lastRealDelayPersistAt.clear();
+    _writeQueue = Future<void>.value();
+    _loaded = true;
   }
 
   void _ensureLoaded() {
@@ -693,7 +731,8 @@ class IosHostGroups extends ChangeNotifier {
 
   final Map<String, DateTime> _lastRealDelayPersistAt = <String, DateTime>{};
 
-  Future<void> recordRealDelay(String peerId, int delayMs) async {
+  Future<void> recordRealDelay(String peerId, int delayMs,
+      {int? sampledAtMs}) async {
     if (delayMs <= 0) return;
     _ensureLoaded();
     final group = groupForPeer(peerId);
@@ -702,21 +741,31 @@ class IosHostGroups extends ChangeNotifier {
     if (idx < 0) return;
     final current = group.channels[idx];
     final prev = current.lastRealDelayMs;
+    final prevAt = current.lastRealDelayAtMs;
+    final sampleAt = sampledAtMs ?? DateTime.now().millisecondsSinceEpoch;
+    if (sampleAt <= 0) return;
+    // A cached value polled again must never refresh the timestamp.
+    if (prevAt != null && sampleAt <= prevAt) return;
+    if (sampledAtMs == null && prev == delayMs && prevAt != null) return;
     final now = DateTime.now();
     final lastPersist = _lastRealDelayPersistAt[peerId];
     final significantChange = prev == null || (delayMs - prev).abs() >= 10;
-    final stale =
-        lastPersist == null || now.difference(lastPersist).inSeconds >= 30;
-    if (!significantChange && !stale) return;
-    _lastRealDelayPersistAt[peerId] = now;
+    final persistDue = lastPersist == null ||
+        now.difference(lastPersist).inSeconds >= 30;
+    final shouldPersist = significantChange || persistDue;
+    if (shouldPersist) {
+      _lastRealDelayPersistAt[peerId] = now;
+    }
     final updatedChannels = [...group.channels];
     updatedChannels[idx] = current.copyWith(
       lastRealDelayMs: delayMs,
-      lastRealDelayAtMs: now.millisecondsSinceEpoch,
+      lastRealDelayAtMs: sampleAt,
     );
     _replaceGroup(group.copyWith(channels: updatedChannels));
-    notifyListeners();
-    await _persist();
+    if (shouldPersist) {
+      notifyListeners();
+      await _persist();
+    }
   }
 
   Future<HostChannelChoice?> resolvePeer(
@@ -833,10 +882,17 @@ class IosHostGroups extends ChangeNotifier {
       });
     if (candidates.isNotEmpty) {
       final probe = candidates.first;
+      final anyDirectReachable = probes
+          .any((probe) => probe.state == HostProbeState.reachable);
+      final anyDirectFailed = probes
+          .any((probe) => probe.state != HostProbeState.reachable);
       return HostChannelChoice(
         channel: probe.channel,
         rttMs: probe.rttMs,
-        fallback: probe.state != HostProbeState.reachable,
+        fallback: probe.state != HostProbeState.reachable &&
+            !probe.channel.isDirectAddress &&
+            !anyDirectReachable &&
+            anyDirectFailed,
       );
     }
     return _fallbackChoice(group);
@@ -1817,7 +1873,7 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
       context,
       HostChannelChoice(
         channel: channel,
-        fallback: !channel.isDirectAddress,
+        fallback: false,
         rttMs: probe?.state == HostProbeState.reachable ? probe?.rttMs : null,
       ),
     );
@@ -2018,23 +2074,13 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
   }
 
   String _probeLabel(HostChannel channel) {
-    final freshReal = channel.freshRealDelayMs;
-    final realPart = freshReal != null ? ' · 实测 ${freshReal}ms' : '';
-    if (!channel.isDirectAddress) return '回退$realPart';
-    if (_probingChannels.contains(channel.peerId) ||
-        (_probing && !_probes.containsKey(channel.peerId))) {
-      return '测速中…';
-    }
-    final probe = _probes[channel.peerId];
-    if (probe == null) return '未测速';
-    switch (probe.state) {
-      case HostProbeState.reachable:
-        return '端口可达 ${probe.rttMs}ms$realPart';
-      case HostProbeState.unreachable:
-        return '不可达';
-      case HostProbeState.fallback:
-        return '回退$realPart';
-    }
+    final probing = _probingChannels.contains(channel.peerId) ||
+        (_probing && !_probes.containsKey(channel.peerId));
+    return iosHostChannelProbeLabel(
+      channel,
+      probing: probing,
+      probe: _probes[channel.peerId],
+    );
   }
 
   Color _probeColor(HostChannel channel) {
@@ -2106,23 +2152,24 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                     ],
                   ),
                 ),
-                Tooltip(
-                  message: '重新测速',
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(16),
-                    onTap: () => unawaited(_probeChannel(channel)),
-                    child: Padding(
-                      padding: const EdgeInsets.all(6),
-                      child: Icon(
-                        Icons.speed,
-                        size: 18,
-                        color: _probingChannels.contains(channel.peerId)
-                            ? Colors.white30
-                            : Colors.white60,
+                if (channel.isDirectAddress)
+                  Tooltip(
+                    message: '重新测速',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(16),
+                      onTap: () => unawaited(_probeChannel(channel)),
+                      child: Padding(
+                        padding: const EdgeInsets.all(6),
+                        child: Icon(
+                          Icons.speed,
+                          size: 18,
+                          color: _probingChannels.contains(channel.peerId)
+                              ? Colors.white30
+                              : Colors.white60,
+                        ),
                       ),
                     ),
                   ),
-                ),
                 IconButton(
                   tooltip: '编辑标签',
                   visualDensity: VisualDensity.compact,
@@ -2326,7 +2373,7 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                         minimumSize: const Size(76, 42),
                       ),
                       onPressed: _probing ? null : () => unawaited(_probe()),
-                      child: Text(_probing ? '测速中' : '测速'),
+                      child: Text(_probing ? '测直连地址中' : '测直连地址'),
                     ),
                   ],
                 ),

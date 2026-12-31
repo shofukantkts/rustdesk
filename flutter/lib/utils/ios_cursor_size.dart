@@ -5,6 +5,7 @@ const double kIosCursorSizeMin = 12.0;
 const double kIosCursorSizeMax = 48.0;
 const double kIosCursorSizeDefault = 24.0;
 const int kIosCursorSizeDivisions = 36;
+const double kIosCursorMaxUpscale = 4.0;
 
 const String kIosCursorSizeGlobalKey = 'ios-cursor-size-global';
 const String kIosCursorSizePeerPrefix = 'ios-cursor-size-peer-';
@@ -50,6 +51,59 @@ double resolveIosCursorSize({
 typedef IosLocalOptionReader = String? Function(String key);
 typedef IosLocalOptionWriter = Future<void> Function(String key, String value);
 
+/// Shared persistence state for iOS cursor sizes.
+///
+/// Lives outside [IosCursorSizeController] so reopening a connection page
+/// immediately sees the latest pending value and writes for the same key stay
+/// serialized across controller lifetimes.
+class IosCursorSizeStore {
+  IosCursorSizeStore._();
+
+  static final IosCursorSizeStore instance = IosCursorSizeStore._();
+
+  final Map<String, Future<void>> _writeChains = <String, Future<void>>{};
+  final Map<String, double> _latestValues = <String, double>{};
+  final Map<String, int> _latestWriteIds = <String, int>{};
+  int _nextWriteId = 0;
+
+  double? latestValue(String key) => _latestValues[key];
+
+  void persist(String key, double value, IosLocalOptionWriter writeOption) {
+    final writeId = ++_nextWriteId;
+    _latestValues[key] = value;
+    _latestWriteIds[key] = writeId;
+    final serialized = value.toStringAsFixed(0);
+    final previous = _writeChains[key] ?? Future<void>.value();
+    late final Future<void> next;
+    next = previous.then((_) async {
+      try {
+        await writeOption(key, serialized);
+      } catch (e) {
+        if (_latestWriteIds[key] == writeId) {
+          _latestValues.remove(key);
+        }
+        debugPrint('Failed to persist iOS cursor size ($key): $e');
+      }
+    }).whenComplete(() {
+      if (identical(_writeChains[key], next)) {
+        _writeChains.remove(key);
+        if (_latestWriteIds[key] == writeId) {
+          _latestWriteIds.remove(key);
+          _latestValues.remove(key);
+        }
+      }
+    });
+    _writeChains[key] = next;
+  }
+
+  void resetForTest() {
+    _nextWriteId = 0;
+    _writeChains.clear();
+    _latestValues.clear();
+    _latestWriteIds.clear();
+  }
+}
+
 /// Owns the shared cursor size notifier and persists drag results.
 ///
 /// While dragging, the notifier updates in real time; persistence happens on
@@ -78,8 +132,6 @@ class IosCursorSizeController {
   String? _activeDragKey;
   String? _pendingKey;
   double? _pendingValue;
-  final Map<String, Future<void>> _writeChains = <String, Future<void>>{};
-  final Map<String, double> _latestValues = <String, double>{};
 
   bool get perConnection => _perConnection;
   double get value => notifier.value;
@@ -97,7 +149,7 @@ class IosCursorSizeController {
   }
 
   String? _readLatest(String key) {
-    final latest = _latestValues[key];
+    final latest = IosCursorSizeStore.instance.latestValue(key);
     if (latest != null) return latest.toStringAsFixed(0);
     return readOption(key);
   }
@@ -189,25 +241,7 @@ class IosCursorSizeController {
 
   void _persist(String key, double value) {
     if (_disposed) return;
-    _latestValues[key] = value;
-    final serialized = value.toStringAsFixed(0);
-    final previous = _writeChains[key] ?? Future<void>.value();
-    late final Future<void> next;
-    next = previous.then((_) async {
-      try {
-        await writeOption(key, serialized);
-      } catch (e) {
-        if (_latestValues[key] == value) {
-          _latestValues.remove(key);
-        }
-        debugPrint('Failed to persist iOS cursor size ($key): $e');
-      }
-    }).whenComplete(() {
-      if (identical(_writeChains[key], next)) {
-        _writeChains.remove(key);
-      }
-    });
-    _writeChains[key] = next;
+    IosCursorSizeStore.instance.persist(key, value, writeOption);
   }
 }
 
@@ -227,6 +261,41 @@ class IosCursorGeometry {
   double get top => y * scale;
 }
 
+/// Longest side of the non-transparent pixel bounding box in [rgba].
+///
+/// Returns `null` when the dimensions or buffer length are invalid or the
+/// bitmap is fully transparent.
+int? computeCursorVisibleMaxDim(
+  Uint8List rgba,
+  int width,
+  int height, {
+  int alphaThreshold = 8,
+}) {
+  if (width <= 0 || height <= 0 || rgba.length != width * height * 4) {
+    return null;
+  }
+  var minX = width;
+  var minY = height;
+  var maxX = -1;
+  var maxY = -1;
+  for (var y = 0; y < height; y++) {
+    final rowOffset = y * width * 4;
+    for (var x = 0; x < width; x++) {
+      final alpha = rgba[rowOffset + x * 4 + 3];
+      if (alpha > alphaThreshold) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < 0) return null;
+  final visibleWidth = maxX - minX + 1;
+  final visibleHeight = maxY - minY + 1;
+  return visibleWidth > visibleHeight ? visibleWidth : visibleHeight;
+}
+
 /// Geometry for the cursor drawn on the remote canvas (iOS).
 ///
 /// The long side of the bitmap is [sizePt] logical points. The hotspot stays
@@ -244,9 +313,15 @@ IosCursorGeometry computeIosCanvasCursorGeometry({
   required double canvasX,
   required double canvasY,
   required double adjustY,
+  int? visibleMaxDim,
 }) {
   final maxDim = imageWidth > imageHeight ? imageWidth : imageHeight;
-  final scale = maxDim > 0 ? sizePt / maxDim : 1.0;
+  final effectiveMaxDim =
+      (visibleMaxDim != null && visibleMaxDim > 0 && visibleMaxDim <= maxDim)
+          ? visibleMaxDim
+          : maxDim;
+  final rawScale = effectiveMaxDim > 0 ? sizePt / effectiveMaxDim : 1.0;
+  final scale = rawScale > kIosCursorMaxUpscale ? kIosCursorMaxUpscale : rawScale;
   return IosCursorGeometry(
     scale: scale,
     x: (remoteX * canvasScale + canvasX) / scale - hotx,
@@ -264,8 +339,14 @@ IosCursorGeometry computeIosFloatingCursorGeometry({
   required double hotx,
   required double hoty,
   required double sizePt,
+  int? visibleMaxDim,
 }) {
   final maxDim = imageWidth > imageHeight ? imageWidth : imageHeight;
-  final scale = maxDim > 0 ? sizePt / maxDim : 1.0;
+  final effectiveMaxDim =
+      (visibleMaxDim != null && visibleMaxDim > 0 && visibleMaxDim <= maxDim)
+          ? visibleMaxDim
+          : maxDim;
+  final rawScale = effectiveMaxDim > 0 ? sizePt / effectiveMaxDim : 1.0;
+  final scale = rawScale > kIosCursorMaxUpscale ? kIosCursorMaxUpscale : rawScale;
   return IosCursorGeometry(scale: scale, x: -hotx, y: -hoty);
 }

@@ -906,6 +906,17 @@ class _VirtualJoystickState extends State<VirtualJoystick> {
     if (_useRelativeMouse) {
       widget.inputModel.sendMobileRelativeMouseMove(
           delta.dx * _kRelativeMouseScale, delta.dy * _kRelativeMouseScale);
+    } else if (isIOS) {
+      final round = widget.inputModel.captureIosInputRound();
+      widget.inputModel.iosInputQueue.enqueue(() async {
+        if (!widget.inputModel.isIosInputRoundAlive(round)) return;
+        await widget.cursorModel.updatePan(
+          delta,
+          Offset.zero,
+          false,
+          expectedRound: round.rustConnectionRound,
+        );
+      });
     } else {
       // In absolute mode, use cursorModel.updatePan which tracks position.
       widget.cursorModel.updatePan(delta, Offset.zero, false);
