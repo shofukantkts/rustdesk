@@ -1300,6 +1300,21 @@ class JobController {
     await bind.sessionCancelJob(sessionId: sessionId, actId: id);
   }
 
+  Future<void> cancelJobById(int id) async {
+    final jobIndex = getJob(id);
+    unregisterTransferConflictJob(id);
+    if (jobIndex >= 0) {
+      final job = jobTable[jobIndex];
+      if (job.state != JobState.done) {
+        job.state = JobState.done;
+        job.err = "cancel";
+        job.recvJobRes = true;
+        jobTable.refresh();
+      }
+    }
+    await bind.sessionCancelJob(sessionId: sessionId, actId: id);
+  }
+
   Future<void> cancelTransferConflictBatch(int jobId) async {
     final batchId = _transferConflictJobToBatch[jobId];
     final batchJobIds = batchId == null ? [jobId] : <int>[];

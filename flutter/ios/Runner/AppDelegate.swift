@@ -5,6 +5,7 @@ import AVFoundation
 import AVKit
 import CoreMedia
 import CoreVideo
+import QuickLook
 import UniformTypeIdentifiers
 
 @available(iOS 15.0, *)
@@ -439,11 +440,85 @@ private final class DismissTrackingDocumentPicker:
   }
 }
 
-@available(iOS 14.0, *)
 private final class IosDocumentPickerBridge: NSObject,
   UIDocumentPickerDelegate,
   UIAdaptivePresentationControllerDelegate
 {
+  private final class PreviewSession: NSObject,
+    QLPreviewControllerDataSource,
+    QLPreviewControllerDelegate
+  {
+    let url: URL
+    var result: FlutterResult?
+    var onFinish: (() -> Void)?
+    private var completed = false
+
+    init(url: URL, result: @escaping FlutterResult) {
+      self.url = url
+      self.result = result
+    }
+
+    func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+      1
+    }
+
+    func previewController(
+      _ controller: QLPreviewController,
+      previewItemAt index: Int
+    ) -> QLPreviewItem {
+      url as NSURL
+    }
+
+    func previewControllerDidDismiss(_ controller: QLPreviewController) {
+      complete(true)
+    }
+
+    func complete(_ value: Any?) {
+      guard !completed else { return }
+      completed = true
+      let callback = result
+      result = nil
+      callback?(value)
+      onFinish?()
+      onFinish = nil
+    }
+  }
+
+  private final class ShareSession {
+    let controller: UIActivityViewController
+    var result: FlutterResult?
+    var onFinish: (() -> Void)?
+    private var completed = false
+
+    init(
+      controller: UIActivityViewController,
+      result: @escaping FlutterResult
+    ) {
+      self.controller = controller
+      self.result = result
+    }
+
+    func complete(completed: Bool, error: Error? = nil) {
+      guard !self.completed else { return }
+      self.completed = true
+      let callback = result
+      result = nil
+      if let error = error {
+        callback?(
+          FlutterError(
+            code: "share_failed",
+            message: error.localizedDescription,
+            details: nil
+          )
+        )
+      } else {
+        callback?(completed)
+      }
+      onFinish?()
+      onFinish = nil
+    }
+  }
+
   private final class PendingPicker {
     weak var picker: UIDocumentPickerViewController?
     weak var presenter: UIViewController?
@@ -465,6 +540,8 @@ private final class IosDocumentPickerBridge: NSObject,
   private let channel: FlutterMethodChannel
   private weak var fallbackPresenter: UIViewController?
   private var pending: PendingPicker?
+  private var previewSession: PreviewSession?
+  private var shareSession: ShareSession?
 
   init(viewController: FlutterViewController) {
     channel = FlutterMethodChannel(
@@ -491,25 +568,85 @@ private final class IosDocumentPickerBridge: NSObject,
       cancelPending()
       result(true)
     case "pickFilesToSend":
-      pickFilesToSend(result: result)
+      if #available(iOS 14.0, *) {
+        pickFilesToSend(result: result)
+      } else {
+        rejectUnavailable(result)
+      }
     case "exportFileToFiles":
       guard let arguments = call.arguments as? [String: Any],
         let path = arguments["path"] as? String,
         !path.isEmpty
       else {
-        result(
-          FlutterError(
-            code: "invalid_arguments",
-            message: "Missing file path",
-            details: nil
-          )
-        )
+        rejectInvalidPath(result)
         return
       }
-      exportFileToFiles(path: path, result: result)
+      if #available(iOS 14.0, *) {
+        exportFileToFiles(path: path, result: result)
+      } else {
+        rejectUnavailable(result)
+      }
+    case "previewFile":
+      guard let path = filePath(from: call.arguments) else {
+        rejectInvalidPath(result)
+        return
+      }
+      previewFile(path: path, result: result)
+    case "shareFile":
+      guard let path = filePath(from: call.arguments) else {
+        rejectInvalidPath(result)
+        return
+      }
+      shareFile(
+        path: path,
+        anchor: anchorRect(from: call.arguments),
+        result: result
+      )
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  private func filePath(from arguments: Any?) -> String? {
+    guard let arguments = arguments as? [String: Any],
+      let path = arguments["path"] as? String,
+      !path.isEmpty
+    else {
+      return nil
+    }
+    return path
+  }
+
+  private func anchorRect(from arguments: Any?) -> CGRect? {
+    guard let arguments = arguments as? [String: Any],
+      let x = (arguments["anchorX"] as? NSNumber)?.doubleValue,
+      let y = (arguments["anchorY"] as? NSNumber)?.doubleValue,
+      let width = (arguments["anchorWidth"] as? NSNumber)?.doubleValue,
+      let height = (arguments["anchorHeight"] as? NSNumber)?.doubleValue
+    else {
+      return nil
+    }
+    return CGRect(x: x, y: y, width: width, height: height)
+  }
+
+  private func rejectInvalidPath(_ result: @escaping FlutterResult) {
+    result(
+      FlutterError(
+        code: "invalid_arguments",
+        message: "Missing file path",
+        details: nil
+      )
+    )
+  }
+
+  private func rejectUnavailable(_ result: @escaping FlutterResult) {
+    result(
+      FlutterError(
+        code: "unavailable",
+        message: "This feature requires iOS 14 or later",
+        details: nil
+      )
+    )
   }
 
   /// Settle a pending request whose picker or host has gone away without a
@@ -612,7 +749,7 @@ private final class IosDocumentPickerBridge: NSObject,
     result(
       FlutterError(
         code: "busy",
-        message: "A document picker is already active",
+        message: "A file panel is already active",
         details: nil
       )
     )
@@ -676,8 +813,13 @@ private final class IosDocumentPickerBridge: NSObject,
     }
   }
 
+  private var hasActivePresentation: Bool {
+    pending != nil || previewSession != nil || shareSession != nil
+  }
+
+  @available(iOS 14.0, *)
   private func pickFilesToSend(result: @escaping FlutterResult) {
-    if pending != nil {
+    if hasActivePresentation {
       rejectBusy(result)
       return
     }
@@ -705,11 +847,12 @@ private final class IosDocumentPickerBridge: NSObject,
     present(picker, on: presenter, target: target)
   }
 
+  @available(iOS 14.0, *)
   private func exportFileToFiles(
     path: String,
     result: @escaping FlutterResult
   ) {
-    if pending != nil {
+    if hasActivePresentation {
       rejectBusy(result)
       return
     }
@@ -747,6 +890,130 @@ private final class IosDocumentPickerBridge: NSObject,
     present(picker, on: presenter, target: target)
   }
 
+  private func previewFile(
+    path: String,
+    result: @escaping FlutterResult
+  ) {
+    if hasActivePresentation {
+      rejectBusy(result)
+      return
+    }
+    let url = URL(fileURLWithPath: path)
+    guard FileManager.default.fileExists(atPath: url.path) else {
+      result(
+        FlutterError(
+          code: "file_missing",
+          message: "File does not exist",
+          details: nil
+        )
+      )
+      return
+    }
+    guard let presenter = presentableViewController() else {
+      rejectNoPresenter(result)
+      return
+    }
+    let controller = QLPreviewController()
+    let session = PreviewSession(url: url, result: result)
+    controller.dataSource = session
+    controller.delegate = session
+    controller.modalPresentationStyle =
+      UIDevice.current.userInterfaceIdiom == .pad ? .formSheet : .fullScreen
+    previewSession = session
+    session.onFinish = { [weak self, weak session] in
+      guard let self = self, let session = session else { return }
+      if self.previewSession === session {
+        self.previewSession = nil
+      }
+    }
+    presenter.present(controller, animated: true)
+    if presenter.presentedViewController !== controller {
+      session.complete(
+        FlutterError(
+          code: "present_failed",
+          message: "Quick Look could not be presented",
+          details: nil
+        )
+      )
+    }
+  }
+
+  private func shareFile(
+    path: String,
+    anchor: CGRect?,
+    result: @escaping FlutterResult
+  ) {
+    if hasActivePresentation {
+      rejectBusy(result)
+      return
+    }
+    let url = URL(fileURLWithPath: path)
+    guard FileManager.default.fileExists(atPath: url.path) else {
+      result(
+        FlutterError(
+          code: "file_missing",
+          message: "File does not exist",
+          details: nil
+        )
+      )
+      return
+    }
+    guard let presenter = presentableViewController() else {
+      rejectNoPresenter(result)
+      return
+    }
+    let controller = UIActivityViewController(
+      activityItems: [url],
+      applicationActivities: nil
+    )
+    let session = ShareSession(controller: controller, result: result)
+    shareSession = session
+    session.onFinish = { [weak self, weak session] in
+      guard let self = self, let session = session else { return }
+      if self.shareSession === session {
+        self.shareSession = nil
+      }
+    }
+    controller.completionWithItemsHandler = {
+      [weak session] _, completed, _, error in
+      DispatchQueue.main.async {
+        session?.complete(completed: completed, error: error)
+      }
+    }
+    if let popover = controller.popoverPresentationController {
+      let bounds = presenter.view.bounds
+      let sourceRect: CGRect
+      if let anchor = anchor, !anchor.isNull, !anchor.isEmpty {
+        let x = min(max(anchor.midX, bounds.minX), bounds.maxX)
+        let y = min(max(anchor.midY, bounds.minY), bounds.maxY)
+        sourceRect = CGRect(x: x, y: y, width: 1, height: 1)
+      } else {
+        sourceRect = CGRect(
+          x: bounds.midX,
+          y: bounds.midY,
+          width: 1,
+          height: 1
+        )
+      }
+      popover.sourceView = presenter.view
+      popover.sourceRect = sourceRect
+      popover.permittedArrowDirections = []
+    }
+    presenter.present(controller, animated: true)
+    if presenter.presentedViewController !== controller {
+      session.complete(
+        completed: false,
+        error: NSError(
+          domain: "rustdesk.ios_files",
+          code: 1,
+          userInfo: [
+            NSLocalizedDescriptionKey: "Activity sheet could not be presented"
+          ]
+        )
+      )
+    }
+  }
+
   func documentPicker(
     _ controller: UIDocumentPickerViewController,
     didPickDocumentsAt urls: [URL]
@@ -767,6 +1034,7 @@ private final class IosDocumentPickerBridge: NSObject,
     }
     let fileManager = FileManager.default
     var files: [[String: Any]] = []
+    var copyError: Error?
     for url in urls {
       let accessed = url.startAccessingSecurityScopedResource()
       defer {
@@ -774,17 +1042,61 @@ private final class IosDocumentPickerBridge: NSObject,
           url.stopAccessingSecurityScopedResource()
         }
       }
-      let path = url.path
-      guard fileManager.fileExists(atPath: path) else { continue }
-      let attributes = try? fileManager.attributesOfItem(atPath: path)
-      let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
-      files.append([
-        "path": path,
-        "name": url.lastPathComponent,
-        "size": size,
-      ])
+      guard fileManager.fileExists(atPath: url.path) else { continue }
+      if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ==
+        true
+      {
+        continue
+      }
+      do {
+        let directory = try makeUploadStagingDirectory()
+        let stagedURL = directory.appendingPathComponent(
+          url.lastPathComponent,
+          isDirectory: false
+        )
+        try fileManager.copyItem(at: url, to: stagedURL)
+        let attributes = try? fileManager.attributesOfItem(
+          atPath: stagedURL.path
+        )
+        let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+        files.append([
+          "path": stagedURL.path,
+          "name": url.lastPathComponent,
+          "size": size,
+        ])
+      } catch {
+        copyError = error
+      }
+    }
+    if files.isEmpty && !urls.isEmpty {
+      fail(
+        target,
+        code: "copy_failed",
+        message: copyError?.localizedDescription ??
+          "Selected files could not be copied to app storage"
+      )
+      return
     }
     complete(target, with: files)
+  }
+
+  private func makeUploadStagingDirectory() throws -> URL {
+    let fileManager = FileManager.default
+    let support = try fileManager.url(
+      for: .applicationSupportDirectory,
+      in: .userDomainMask,
+      appropriateFor: nil,
+      create: true
+    )
+    let directory = support
+      .appendingPathComponent("RustDeskTransferStaging", isDirectory: true)
+      .appendingPathComponent("uploads", isDirectory: true)
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try fileManager.createDirectory(
+      at: directory,
+      withIntermediateDirectories: true
+    )
+    return directory
   }
 
   func documentPickerWasCancelled(
@@ -842,7 +1154,6 @@ private final class IosDocumentPickerBridge: NSObject,
     }
   }
 
-  @available(iOS 14.0, *)
   private var iosFilesBridge: IosDocumentPickerBridge? {
     get {
       iosFilesBridgeStorage as? IosDocumentPickerBridge
@@ -869,31 +1180,7 @@ private final class IosDocumentPickerBridge: NSObject,
     else {
       return
     }
-    if #available(iOS 14.0, *) {
-      iosFilesBridge = IosDocumentPickerBridge(viewController: controller)
-      return
-    }
-    let channel = FlutterMethodChannel(
-      name: "rustdesk/ios_files",
-      binaryMessenger: controller.binaryMessenger
-    )
-    channel.setMethodCallHandler { call, result in
-      switch call.method {
-      case "isFilesAvailable":
-        result(false)
-      case "pickFilesToSend", "exportFileToFiles":
-        result(
-          FlutterError(
-            code: "unavailable",
-            message: "Document picker requires iOS 14 or later",
-            details: nil
-          )
-        )
-      default:
-        result(FlutterMethodNotImplemented)
-      }
-    }
-    iosFilesBridgeStorage = channel
+    iosFilesBridge = IosDocumentPickerBridge(viewController: controller)
   }
 
   private func setupIosPip() {

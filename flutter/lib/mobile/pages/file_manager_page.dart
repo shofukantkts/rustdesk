@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_breadcrumb/flutter_breadcrumb.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -11,6 +12,9 @@ import 'package:toggle_switch/toggle_switch.dart';
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
+import '../widgets/ios_transfer_queue.dart';
+
+typedef _IosTransferSource = ({String path, String name, int size});
 
 class FileManagerPage extends StatefulWidget {
   FileManagerPage(
@@ -67,8 +71,12 @@ extension SelectModeExt on Rx<SelectMode> {
 }
 
 class _FileManagerPageState extends State<FileManagerPage> {
+  static const MethodChannel _iosFilesChannel =
+      MethodChannel('rustdesk/ios_files');
+
   final model = gFFI.fileModel;
   final selectMode = SelectMode.none.obs;
+  IosTransferQueue? _iosTransferQueue;
 
   var showLocal = true;
   bool _sessionRegistered = false;
@@ -81,6 +89,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
   FileDirectory get currentDir => currentFileController.directory.value;
   DirectoryOptions get currentOptions => currentFileController.options.value;
   final _uniqueKey = UniqueKey();
+
+  IosTransferQueue get iosTransferQueue =>
+      _iosTransferQueue ??= IosTransferQueue(jobController: model.jobController);
 
   Future<T> _runAndroidDocumentPicker<T>(Future<T> Function() action) async {
     gFFI.ffiModel.beginAndroidDocumentPicker();
@@ -293,6 +304,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
   @override
   void dispose() {
+    _iosTransferQueue?.dispose();
     IosSessionRouteOwner.unregister(gFFI, route: _ownerRoute);
     try {
       super.dispose();
@@ -344,6 +356,485 @@ class _FileManagerPageState extends State<FileManagerPage> {
         WakelockManager.disable(uniqueKey);
       }
     }();
+  }
+
+  List<_IosTransferSource> _iosSources(Iterable<Entry> entries) {
+    return entries
+        .where((entry) => entry.isFile)
+        .map(
+          (entry) => (
+            path: entry.path,
+            name: entry.name,
+            size: entry.size,
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  Future<bool> _confirmIosDestination({
+    required bool sending,
+    required int fileCount,
+    required String sourceDirectory,
+    required String destinationDirectory,
+  }) async {
+    return await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: Text(sending ? '确认发送到电脑' : '确认下载到 iPhone'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('共 $fileCount 个文件'),
+                const SizedBox(height: 12),
+                const Text('来源目录',
+                    style: TextStyle(fontWeight: FontWeight.w600)),
+                SelectableText(sourceDirectory),
+                const SizedBox(height: 12),
+                const Text('目的地',
+                    style: TextStyle(fontWeight: FontWeight.w600)),
+                SelectableText(destinationDirectory),
+                const SizedBox(height: 12),
+                Text(
+                  sending
+                      ? '文件将发送到电脑当前打开目录，两端目录都会保留。'
+                      : '文件完成后会提交到 App 的独立下载目录。',
+                  style: Theme.of(dialogContext)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: Theme.of(dialogContext).hintColor),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: Text(sending ? '发送' : '下载'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
+
+  Future<void> _confirmIosSendToComputer() async {
+    if (gFFI.closed || gFFI.ffiModel.permissions['file'] == false) {
+      showToast('当前会话没有文件传输权限');
+      return;
+    }
+    final selected = _iosSources(model.localController.selectedItems.items);
+    if (selected.isEmpty) {
+      showToast('请先在本地目录选择文件');
+      return;
+    }
+    final destination = model.remoteController.directory.value.path;
+    if (destination.isEmpty) {
+      showToast('电脑目录尚未就绪');
+      return;
+    }
+    final confirmed = await _confirmIosDestination(
+      sending: true,
+      fileCount: selected.length,
+      sourceDirectory: model.localController.directory.value.path,
+      destinationDirectory: destination,
+    );
+    if (!confirmed || !mounted) return;
+    model.localController.selectedItems.clear();
+    selectMode.value = SelectMode.none;
+    setState(() {});
+    await _startIosUploads(
+      selected,
+      destination: destination,
+      batchId: iosTransferQueue.allocateBatchId(),
+    );
+  }
+
+  Future<void> _confirmIosDownloadToIphone() async {
+    if (gFFI.closed || gFFI.ffiModel.permissions['file'] == false) {
+      showToast('当前会话没有文件传输权限');
+      return;
+    }
+    final selected = _iosSources(model.remoteController.selectedItems.items);
+    if (selected.isEmpty) {
+      showToast('请先在电脑目录选择文件');
+      return;
+    }
+    late final Directory downloads;
+    try {
+      downloads = await IosTransferStorage.downloadsDirectory();
+    } catch (error) {
+      debugPrint('Failed to prepare iOS downloads directory: $error');
+      if (mounted) showToast('无法创建 App 下载目录');
+      return;
+    }
+    if (!mounted) return;
+    final confirmed = await _confirmIosDestination(
+      sending: false,
+      fileCount: selected.length,
+      sourceDirectory: model.remoteController.directory.value.path,
+      destinationDirectory: downloads.path,
+    );
+    if (!confirmed || !mounted) return;
+    model.remoteController.selectedItems.clear();
+    selectMode.value = SelectMode.none;
+    setState(() {});
+    await _startIosDownloads(
+      selected,
+      batchId: iosTransferQueue.allocateBatchId(),
+    );
+  }
+
+  Future<void> _startIosUploads(
+    List<_IosTransferSource> sources, {
+    required String destination,
+    required int batchId,
+    int? replaceJobId,
+  }) async {
+    final validSources = sources
+        .where((source) => source.path.isNotEmpty && File(source.path).existsSync())
+        .toList(growable: false);
+    if (validSources.isEmpty) {
+      if (mounted) showToast('待发送文件不存在');
+      return;
+    }
+    final isWindows = model.remoteController.options.value.isWindows;
+    final showHidden = model.remoteController.options.value.showHidden;
+    final sessionGen = gFFI.sessionGeneration;
+    final epoch = gFFI.ffiModel.iosReconnectEpoch;
+    final startRustRound = gFFI.ffiModel.rustConnectionRound;
+    final queue = iosTransferQueue;
+    final jobs = <({_IosTransferSource source, int jobId, String target})>[];
+    for (var index = 0; index < validSources.length; index++) {
+      final source = validSources[index];
+      final entry = Entry()
+        ..name = source.name
+        ..path = source.path
+        ..size = source.size
+        ..entryType = 4;
+      final target = PathUtil.join(destination, source.name, isWindows);
+      final jobId = model.jobController.addTransferJob(entry, false);
+      if (replaceJobId != null && index == 0) {
+        queue.removeRecord(replaceJobId);
+      }
+      queue.registerJob(
+        jobId: jobId,
+        direction: IosTransferDirection.upload,
+        fileName: source.name,
+        source: source.path,
+        target: target,
+        batchId: batchId,
+        totalBytes: source.size,
+      );
+      jobs.add((source: source, jobId: jobId, target: target));
+    }
+    model.jobController
+        .registerTransferConflictBatch(jobs.map((item) => item.jobId));
+    var started = 0;
+    for (final job in jobs) {
+      try {
+        if (gFFI.closed ||
+            gFFI.sessionGeneration != sessionGen ||
+            gFFI.ffiModel.iosReconnectEpoch != epoch ||
+            gFFI.ffiModel.rustConnectionRound != startRustRound) {
+          throw StateError('会话或连接已变更');
+        }
+        await bind.sessionSendFiles(
+          sessionId: gFFI.sessionId,
+          actId: job.jobId,
+          path: job.source.path,
+          to: job.target,
+          fileNum: 0,
+          includeHidden: showHidden,
+          isRemote: false,
+          isDir: false,
+        );
+        started++;
+      } catch (error) {
+        debugPrint('Failed to send ${job.source.name}: $error');
+        model.jobController.updateJobStatus(
+          job.jobId,
+          error: '发送失败：$error',
+        );
+      }
+    }
+    if (mounted) {
+      showToast(started > 0 ? '已开始发送 $started 个文件' : '发送失败');
+    }
+  }
+
+  Future<void> _startIosDownloads(
+    List<_IosTransferSource> sources, {
+    required int batchId,
+    int? replaceJobId,
+  }) async {
+    final sessionGen = gFFI.sessionGeneration;
+    final epoch = gFFI.ffiModel.iosReconnectEpoch;
+    final startRustRound = gFFI.ffiModel.rustConnectionRound;
+    final queue = iosTransferQueue;
+    final jobs =
+        <({_IosTransferSource source, int jobId, String temporaryPath})>[];
+    var prepareFailed = 0;
+    for (var index = 0; index < sources.length; index++) {
+      final source = sources[index];
+      if (source.path.isEmpty) continue;
+      final entry = Entry()
+        ..name = source.name
+        ..path = source.path
+        ..size = source.size
+        ..entryType = 4;
+      final jobId = model.jobController.addTransferJob(entry, true);
+      try {
+        final destination =
+            await IosTransferStorage.prepareDownload(jobId, source.name);
+        if (replaceJobId != null && index == 0) {
+          queue.removeRecord(replaceJobId);
+        }
+        queue.registerJob(
+          jobId: jobId,
+          direction: IosTransferDirection.download,
+          fileName: destination.fileName,
+          source: source.path,
+          target: destination.targetPath,
+          batchId: batchId,
+          totalBytes: source.size,
+          temporaryPath: destination.temporaryPath,
+        );
+        jobs.add(
+          (
+            source: source,
+            jobId: jobId,
+            temporaryPath: destination.temporaryPath,
+          ),
+        );
+      } catch (error) {
+        prepareFailed++;
+        debugPrint('Failed to prepare download ${source.name}: $error');
+        model.jobController.updateJobStatus(
+          jobId,
+          error: '准备下载目录失败：$error',
+        );
+      }
+    }
+    model.jobController
+        .registerTransferConflictBatch(jobs.map((item) => item.jobId));
+    var started = 0;
+    for (final job in jobs) {
+      try {
+        if (gFFI.closed ||
+            gFFI.sessionGeneration != sessionGen ||
+            gFFI.ffiModel.iosReconnectEpoch != epoch ||
+            gFFI.ffiModel.rustConnectionRound != startRustRound) {
+          throw StateError('会话或连接已变更');
+        }
+        await bind.sessionSendFiles(
+          sessionId: gFFI.sessionId,
+          actId: job.jobId,
+          path: job.source.path,
+          to: job.temporaryPath,
+          fileNum: 0,
+          includeHidden: false,
+          isRemote: true,
+          isDir: false,
+        );
+        started++;
+      } catch (error) {
+        debugPrint('Failed to download ${job.source.name}: $error');
+        model.jobController.updateJobStatus(
+          job.jobId,
+          error: '下载失败：$error',
+        );
+      }
+    }
+    if (mounted) {
+      if (prepareFailed > 0 && started == 0) {
+        showToast('下载失败');
+      } else if (started > 0) {
+        showToast('已开始下载 $started 个文件到 RustDeskDownloads');
+      }
+    }
+  }
+
+  Future<void> _retryIosRecord(IosTransferRecord record) async {
+    if (record.status != IosTransferStatus.failed) return;
+    final source = (
+      path: record.source,
+      name: record.fileName,
+      size: record.totalBytes,
+    );
+    if (record.direction == IosTransferDirection.upload) {
+      final destination = model.remoteController.directory.value.path;
+      if (destination.isEmpty) {
+        showToast('电脑当前目录不可用');
+        return;
+      }
+      await _startIosUploads(
+        [source],
+        destination: destination,
+        batchId: record.batchId,
+        replaceJobId: record.jobId,
+      );
+    } else {
+      await _startIosDownloads(
+        [source],
+        batchId: record.batchId,
+        replaceJobId: record.jobId,
+      );
+    }
+  }
+
+  Future<void> _runIosFileAction({
+    required Future<bool> Function(IosFileBridge bridge) action,
+    required String actionName,
+    String? successMessage,
+  }) async {
+    gFFI.ffiModel.beginIosDocumentPicker();
+    try {
+      final completed = await action(IosFileBridge(_iosFilesChannel));
+      if (completed && successMessage != null && mounted) {
+        showToast(successMessage);
+      }
+    } on PlatformException catch (error) {
+      debugPrint('$actionName failed: $error');
+      if (mounted) {
+        showToast(iosFilesBridgeErrorText(error, action: actionName));
+      }
+    } catch (error) {
+      debugPrint('$actionName failed: $error');
+      if (mounted) showToast('$actionName失败');
+    } finally {
+      gFFI.ffiModel.endIosDocumentPicker();
+    }
+  }
+
+  Future<void> _saveIosRecord(
+    IosTransferRecord record,
+    Rect? anchor,
+  ) async {
+    final path = record.readyPath;
+    if (path == null) return;
+    await _runIosFileAction(
+      action: (bridge) => bridge.exportToFiles(path),
+      actionName: '保存到「文件」',
+      successMessage: '已保存到「文件」：${record.fileName}',
+    );
+  }
+
+  Future<void> _previewIosRecord(
+    IosTransferRecord record,
+    Rect? anchor,
+  ) async {
+    final path = record.readyPath;
+    if (path == null) return;
+    await _runIosFileAction(
+      action: (bridge) => bridge.preview(path),
+      actionName: '预览',
+    );
+  }
+
+  Future<void> _shareIosRecord(
+    IosTransferRecord record,
+    Rect? anchor,
+  ) async {
+    final path = record.readyPath;
+    if (path == null) return;
+    await _runIosFileAction(
+      action: (bridge) => bridge.share(path, anchor: anchor),
+      actionName: '分享',
+    );
+  }
+
+  Widget _buildIosQueuePanel() {
+    final queue = iosTransferQueue;
+    return AnimatedBuilder(
+      animation: queue,
+      builder: (context, _) {
+        if (queue.isEmpty) return const SizedBox.shrink();
+        return Material(
+          color: const Color(0xFF1A1A1F),
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
+          clipBehavior: Clip.antiAlias,
+          child: SafeArea(
+            top: false,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(14, 10, 14, 4),
+                  child: Row(
+                    children: [
+                      Icon(Icons.swap_vert_rounded,
+                          color: Colors.white70, size: 18),
+                      SizedBox(width: 8),
+                      Text(
+                        '传输队列',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                IosTransferQueueView(
+                  queue: queue,
+                  maxHeight: 230,
+                  onRetry: _retryIosRecord,
+                  onSave: _saveIosRecord,
+                  onPreview: _previewIosRecord,
+                  onShare: _shareIosRecord,
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildIosActionBar() {
+    return Obx(() {
+      final localCount =
+          model.localController.selectedItems.items.where((e) => e.isFile).length;
+      final remoteCount = model.remoteController.selectedItems.items
+          .where((e) => e.isFile)
+          .length;
+      return Container(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+        decoration: BoxDecoration(
+          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          border: const Border(
+            bottom: BorderSide(color: Color(0x1F000000)),
+          ),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: FilledButton.icon(
+                key: const ValueKey('ios-send-to-computer'),
+                onPressed: _confirmIosSendToComputer,
+                icon: const Icon(Icons.upload_rounded, size: 18),
+                label: Text('发送到电脑${localCount > 0 ? ' ($localCount)' : ''}'),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: OutlinedButton.icon(
+                key: const ValueKey('ios-download-to-iphone'),
+                onPressed: _confirmIosDownloadToIphone,
+                icon: const Icon(Icons.download_rounded, size: 18),
+                label:
+                    Text('下载到 iPhone${remoteCount > 0 ? ' ($remoteCount)' : ''}'),
+              ),
+            ),
+          ],
+        ),
+      );
+    });
   }
 
   @override
@@ -555,15 +1046,22 @@ class _FileManagerPageState extends State<FileManagerPage> {
                 }),
           ],
         ),
-        body: showLocal
-            ? FileManagerView(
-                controller: model.localController,
-                selectMode: selectMode,
-              )
-            : FileManagerView(
-                controller: model.remoteController,
-                selectMode: selectMode,
-              ),
+        body: Column(
+          children: [
+            if (isIOS) _buildIosActionBar(),
+            Expanded(
+              child: showLocal
+                  ? FileManagerView(
+                      controller: model.localController,
+                      selectMode: selectMode,
+                    )
+                  : FileManagerView(
+                      controller: model.remoteController,
+                      selectMode: selectMode,
+                    ),
+            ),
+          ],
+        ),
         bottomSheet: bottomSheet(),
       ));
 
@@ -645,6 +1143,14 @@ class _FileManagerPageState extends State<FileManagerPage> {
                 IconButton(
                   icon: Icon(Icons.paste),
                   onPressed: () {
+                    if (isIOS) {
+                      if (selectedItems.isLocal) {
+                        unawaited(_confirmIosSendToComputer());
+                      } else {
+                        unawaited(_confirmIosDownloadToIphone());
+                      }
+                      return;
+                    }
                     selectMode.value = SelectMode.none;
                     final otherSide = showLocal
                         ? model.remoteController
@@ -658,6 +1164,11 @@ class _FileManagerPageState extends State<FileManagerPage> {
                 )
               ]);
         }
+      }
+
+      if (isIOS) {
+        final _ = jobTable.length;
+        return _buildIosQueuePanel();
       }
 
       if (jobTable.isEmpty) {

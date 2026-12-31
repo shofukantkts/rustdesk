@@ -79,6 +79,6 @@
   <key>NSCameraUsageDescription</key>
   <string>This app needs camera access to scan QR codes</string>
   <key>NSPhotoLibraryUsageDescription</key>
-  <string>This app needs photo library access to paste selected images to the remote clipboard</string>
+  <string>用于从相册选择图片并发送到远控电脑或复制到剪贴板。</string>
 </dict>
 </plist>
