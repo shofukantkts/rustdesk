@@ -1508,8 +1508,9 @@ async fn start_ipv6(
         );
         return Default::default();
     };
-    crate::test_ipv6().await;
-    if let Some((socket, local_addr_v6)) = crate::get_ipv6_socket().await {
+    if let Some((socket, local_addr_v6)) =
+        crate::get_ipv6_socket_wait(Duration::from_millis(750)).await
+    {
         let server = server.clone();
         tokio::spawn(async move {
             allow_err!(

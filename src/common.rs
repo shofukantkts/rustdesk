@@ -91,11 +91,49 @@ pub mod input {
     pub const MOUSE_BUTTON_FORWARD: i32 = 0x10;
 }
 
+struct PublicIpv6State {
+    addr: Option<SocketAddr>,
+    generation: u64,
+    probing: bool,
+    last_success: Option<Instant>,
+    last_failure: Option<Instant>,
+    changed: tokio::sync::watch::Sender<()>,
+}
+
+impl Default for PublicIpv6State {
+    fn default() -> Self {
+        Self {
+            addr: None,
+            generation: 0,
+            probing: false,
+            last_success: None,
+            last_failure: None,
+            changed: tokio::sync::watch::channel(()).0,
+        }
+    }
+}
+
+impl PublicIpv6State {
+    fn publish(&self) {
+        self.changed.send_replace(());
+    }
+
+    fn can_probe(&self) -> bool {
+        !self.probing
+            && !self
+                .last_success
+                .map_or(false, |at| at.elapsed() < PUBLIC_IPV6_TTL)
+            && !self
+                .last_failure
+                .map_or(false, |at| at.elapsed() < PUBLIC_IPV6_FAILURE_BACKOFF)
+    }
+}
+
 lazy_static::lazy_static! {
     pub static ref SOFTWARE_UPDATE_URL: Arc<Mutex<String>> = Default::default();
     pub static ref DEVICE_ID: Arc<Mutex<String>> = Default::default();
     pub static ref DEVICE_NAME: Arc<Mutex<String>> = Default::default();
-    static ref PUBLIC_IPV6_ADDR: Arc<Mutex<(Option<SocketAddr>, Option<Instant>)>> = Default::default();
+    static ref PUBLIC_IPV6_ADDR: Arc<Mutex<PublicIpv6State>> = Default::default();
 }
 
 lazy_static::lazy_static! {
@@ -2825,6 +2863,10 @@ const IPV6_ROUTE_PROBE: std::net::Ipv6Addr =
 /// longer than this: a probe that outlived the minute could write an earlier network's address
 /// over a later probe's.
 const STUN_IPV6_TIMEOUT_MS: u64 = 5_000;
+/// How long a successful probe keeps further probes from starting.
+const PUBLIC_IPV6_TTL: Duration = Duration::from_secs(60);
+/// How long a failed probe keeps further probes from starting.
+const PUBLIC_IPV6_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 
 async fn test_bind_ipv6() -> ResultType<SocketAddr> {
     let local_addr = SocketAddr::from(([0u16; 8], 0)); // [::]:0
@@ -2841,20 +2883,25 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
 
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     {
-        // One look and one claim of the minute, under one lock: two connections arriving
-        // together would otherwise both find it over and both probe.
-        let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
-        if cached
-            .1
-            .map(|x| x.elapsed().as_secs() < 60)
-            .unwrap_or(false)
-        {
+        // One look and one claim, under one lock: two connections arriving together would
+        // otherwise both find it due and both probe.
+        let cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+        if !cached.can_probe() {
             return None;
         }
-        cached.1 = Some(Instant::now());
     }
 
-    match test_bind_ipv6().await {
+    // The local route probe holds no lock, so a cancelled caller cannot leave a probe claimed.
+    let local = test_bind_ipv6().await;
+    let generation = {
+        let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+        if !cached.can_probe() {
+            return None;
+        }
+        cached.probing = true;
+        cached.generation
+    };
+    match local {
         Ok(mut addr) => {
             if let std::net::IpAddr::V6(ip) = addr.ip() {
                 if !ip.is_loopback()
@@ -2863,8 +2910,14 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
                     && (ip.segments()[0] & 0xe000) == 0x2000
                 {
                     addr.set_port(0);
-                    PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
-                    log::debug!("Found public IPv6 address locally: {}", addr);
+                    let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+                    if cached.generation == generation {
+                        cached.addr = Some(addr);
+                        cached.last_success = Some(Instant::now());
+                        cached.last_failure = None;
+                        cached.publish();
+                        log::debug!("Found public IPv6 address locally: {}", addr);
+                    }
                 }
             }
         }
@@ -2902,18 +2955,27 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     });
     */
 
-    Some(tokio::spawn(async {
+    Some(tokio::spawn(async move {
         use hbb_common::futures::future::{select_ok, FutureExt};
         let tests = hbb_common::webrtc::WebRTCStream::default_stun_servers()
             .into_iter()
             .map(|stun| stun_ipv6_test(stun).boxed())
             .collect::<Vec<_>>();
 
-        match hbb_common::timeout(STUN_IPV6_TIMEOUT_MS, select_ok(tests)).await {
+        let result = hbb_common::timeout(STUN_IPV6_TIMEOUT_MS, select_ok(tests)).await;
+        let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+        if cached.generation != generation {
+            return;
+        }
+        cached.probing = false;
+        match result {
             Ok(Ok(res)) => {
                 let mut addr = res.0 .0;
                 addr.set_port(0); // Set port to 0 to avoid conflicts
-                PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
+                cached.addr = Some(addr);
+                cached.last_success = Some(Instant::now());
+                cached.last_failure = None;
+                cached.publish();
                 log::debug!(
                     "Found public IPv6 address via STUN server {}: {}",
                     res.0 .1,
@@ -2921,9 +2983,13 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
                 );
             }
             Ok(Err(e)) => {
+                cached.last_failure = Some(Instant::now());
+                cached.publish();
                 log::error!("Failed to get public IPv6 address: {}", e);
             }
             Err(_) => {
+                cached.last_failure = Some(Instant::now());
+                cached.publish();
                 log::warn!("No STUN server answered for IPv6 within {STUN_IPV6_TIMEOUT_MS}ms");
             }
         };
@@ -3058,13 +3124,23 @@ fn test_ipv6_sync() {
 }
 
 pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
-    let Some(addr) = PUBLIC_IPV6_ADDR.lock().unwrap().0 else {
-        return None;
+    let (addr, generation) = {
+        let cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+        (cached.addr?, cached.generation)
     };
 
     match UdpSocket::bind(addr).await {
         Err(err) => {
             log::warn!("Failed to create UDP socket for IPv6: {err}");
+            let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+            if cached.generation == generation && cached.addr == Some(addr) {
+                cached.addr = None;
+                cached.generation += 1;
+                cached.probing = false;
+                cached.last_success = None;
+                cached.last_failure = None;
+                cached.publish();
+            }
         }
         Ok(socket) => {
             if let Ok(local_addr_v6) = socket.local_addr() {
@@ -3076,6 +3152,38 @@ pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
         }
     }
     None
+}
+
+/// Binds the cached address if it is still usable; otherwise triggers or joins the in-flight
+/// probe and waits up to `timeout` for an address to appear.
+pub async fn get_ipv6_socket_wait(timeout: Duration) -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
+    let deadline = Instant::now() + timeout;
+    let _ = test_ipv6().await;
+    if let Some(socket) = get_ipv6_socket().await {
+        return Some(socket);
+    }
+    let mut changed = PUBLIC_IPV6_ADDR.lock().unwrap().changed.subscribe();
+    loop {
+        if let Some(socket) = get_ipv6_socket().await {
+            return Some(socket);
+        }
+        let _ = test_ipv6().await;
+        let waiting = {
+            let cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+            cached.probing || cached.addr.is_some()
+        };
+        if !waiting {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        match hbb_common::timeout((deadline - now).as_millis() as u64, changed.changed()).await {
+            Ok(Ok(())) => {}
+            _ => return None,
+        }
+    }
 }
 
 // The color is the same to `str2color()` in flutter.
