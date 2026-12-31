@@ -18,6 +18,7 @@ import 'package:flutter_hbb/mobile/widgets/ios_data_usage.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_files_transfer_sheet.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_host_groups.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_linux_wallpaper_sync.dart';
+import 'package:flutter_hbb/mobile/widgets/ios_transfer_queue.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_uu_overlays.dart';
 import 'package:flutter_hbb/mobile/widgets/remote_keyboard_panel.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -1138,6 +1139,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         gFFI.ffiModel.onIosAppResumed();
         _maybeActivateIosLinuxWallpaperSync();
         IosLinuxWallpaperSync.instance.onAppResumed();
+        unawaited(IosTransferQueue.cleanupExpiredUploadStaging());
       }
     }
     if (state == AppLifecycleState.resumed) {
@@ -1557,7 +1559,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       }
       final isMac = gFFI.ffiModel.pi.platform == kPeerPlatformMacOS;
       sendIosQuickChord(inputModel, 'VK_V', ctrl: !isMac, command: isMac);
-      showToast(translate('Copied'));
+      showToast('已请求同步图片并粘贴');
     } catch (e) {
       debugPrint('pasteMediaToRemoteClipboard failed: $e');
     } finally {

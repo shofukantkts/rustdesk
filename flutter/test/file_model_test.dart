@@ -128,6 +128,62 @@ class _RestoreRecordingJobController extends JobController {
   }
 }
 
+class _RestoreSerialJobController extends JobController {
+  _RestoreSerialJobController(
+    super.getSessionID,
+    super.getDialogManager, {
+    super.currentSessionGeneration,
+    super.currentRustRound,
+  });
+
+  final events = <String>[];
+  final added = <int>[];
+  final resumed = <int>[];
+  Completer<void>? addStarted;
+  Completer<void>? addGate;
+  Completer<void>? cancelStarted;
+  Completer<void>? cancelGate;
+
+  @override
+  Future<void> sendRestoreAddJob({
+    required bool isRemote,
+    required bool includeHidden,
+    required int actId,
+    required String path,
+    required String to,
+    required int fileNum,
+  }) async {
+    added.add(actId);
+    events.add('add-start:$actId');
+    if (addStarted != null && !addStarted!.isCompleted) {
+      addStarted!.complete();
+    }
+    final gate = addGate;
+    if (gate != null) await gate.future;
+    events.add('add-end:$actId');
+  }
+
+  @override
+  Future<void> sendRestoreResumeJob({
+    required int actId,
+    required bool isRemote,
+  }) async {
+    resumed.add(actId);
+    events.add('resume:$actId');
+  }
+
+  @override
+  Future<void> sendSessionCancelJob({required int actId}) async {
+    events.add('cancel-start:$actId');
+    if (cancelStarted != null && !cancelStarted!.isCompleted) {
+      cancelStarted!.complete();
+    }
+    final gate = cancelGate;
+    if (gate != null) await gate.future;
+    events.add('cancel:$actId');
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -839,6 +895,105 @@ void main() {
     expect(controller.cancelled, [11]);
     expect(controller.resumed, isEmpty);
     expect(controller.hasTransferConflictJob(11), isFalse);
+  });
+
+  test('cancel waits for an in-flight restoreAddJob before submitting',
+      () async {
+    final controller = _RestoreSerialJobController(
+      () => _sessionId,
+      () => null,
+    );
+    controller.addStarted = Completer<void>();
+    controller.addGate = Completer<void>();
+    final loadFuture = controller.loadLastJob({
+      'value': jsonEncode({
+        'id': 77,
+        'remote': '/remote/serial.bin',
+        'to': '/local/serial.bin',
+        'show_hidden': false,
+        'file_num': 0,
+        'is_remote': true,
+        'auto_start': true,
+      }),
+    });
+    await controller.addStarted!.future;
+    expect(controller.events, ['add-start:77']);
+
+    final cancelFuture = controller.cancelJob(77);
+    await pumpEventQueue();
+    expect(controller.events, ['add-start:77']);
+
+    controller.addGate!.complete();
+    await loadFuture;
+    await cancelFuture;
+    expect(
+      controller.events,
+      ['add-start:77', 'add-end:77', 'cancel-start:77', 'cancel:77'],
+    );
+    expect(controller.added, [77]);
+    expect(controller.resumed, isEmpty);
+  });
+
+  test('queued restoreAddJob skips when the live session round changes',
+      () async {
+    var generation = 1;
+    var round = 1;
+    final controller = _RestoreSerialJobController(
+      () => _sessionId,
+      () => null,
+      currentSessionGeneration: () => generation,
+      currentRustRound: () => round,
+    );
+    controller.addStarted = Completer<void>();
+    controller.addGate = Completer<void>();
+    final first = controller.restoreAddJob(
+      isRemote: true,
+      includeHidden: false,
+      actId: 88,
+      path: '/remote/a.bin',
+      to: '/local/a.bin',
+      fileNum: 0,
+    );
+    await controller.addStarted!.future;
+    final second = controller.restoreAddJob(
+      isRemote: true,
+      includeHidden: false,
+      actId: 88,
+      path: '/remote/a.bin',
+      to: '/local/a.bin',
+      fileNum: 0,
+    );
+    await pumpEventQueue();
+    generation = 2;
+    round = 2;
+    controller.addGate!.complete();
+    await first;
+    await second;
+    expect(controller.added, [88]);
+  });
+
+  test('a cancel submitted first prevents a queued restoreAddJob', () async {
+    final controller = _RestoreSerialJobController(
+      () => _sessionId,
+      () => null,
+    );
+    controller.cancelStarted = Completer<void>();
+    controller.cancelGate = Completer<void>();
+    final cancelFuture = controller.cancelJob(99);
+    await controller.cancelStarted!.future;
+    final addFuture = controller.restoreAddJob(
+      isRemote: true,
+      includeHidden: false,
+      actId: 99,
+      path: '/remote/b.bin',
+      to: '/local/b.bin',
+      fileNum: 0,
+    );
+    controller.cancelGate!.complete();
+    await cancelFuture;
+    await addFuture;
+    expect(controller.added, isEmpty);
+    expect(controller.events, ['cancel-start:99', 'cancel:99']);
   });
 
   test('deferred managed refresh runs after navigation settles even on failure',

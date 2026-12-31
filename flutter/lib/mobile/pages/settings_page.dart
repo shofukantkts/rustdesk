@@ -20,6 +20,7 @@ import '../../models/platform_model.dart';
 import '../widgets/deploy_dialog.dart';
 import '../widgets/dialog.dart';
 import '../widgets/ios_data_usage.dart';
+import '../widgets/ios_server_config_migration.dart';
 import 'home_page.dart';
 
 class SettingsPage extends StatefulWidget implements PageShape {
@@ -205,15 +206,12 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             ),
             ElevatedButton(
               onPressed: () async {
-                await bind.mainSetOption(
-                  key: 'custom-rendezvous-server',
-                  value: hostCtrl.text.trim(),
+                await IosServerConfigMigration.saveIdServer(
+                  rendezvousServer: hostCtrl.text,
+                  key: keyCtrl.text,
+                  writeOption: (key, value) =>
+                      bind.mainSetOption(key: key, value: value),
                 );
-                await bind.mainSetOption(
-                  key: 'key',
-                  value: keyCtrl.text.trim(),
-                );
-                await bind.mainSetOption(key: 'relay-server', value: '');
                 if (dialogCtx.mounted) {
                   Navigator.of(dialogCtx).pop();
                 }

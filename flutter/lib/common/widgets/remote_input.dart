@@ -87,6 +87,25 @@ bool iosTwoFingerIntentAllowedWithCanvasLock({
   return intent == IosTwoFingerIntent.verticalScroll;
 }
 
+bool iosTwoFingerWheelHitsRemote({
+  required bool Function(Offset local) hitsRemote,
+  required Offset? firstLocal,
+  required Offset? secondLocal,
+}) {
+  if (firstLocal == null || secondLocal == null) return false;
+  return hitsRemote(firstLocal) && hitsRemote(secondLocal);
+}
+
+int iosTwoFingerWheelSteps({
+  required bool hitsRemote,
+  required IosWheelAccumulator accumulator,
+  required double dy,
+  required double sensitivity,
+}) {
+  if (!hitsRemote) return 0;
+  return accumulator.add(dy, sensitivity: sensitivity);
+}
+
 class RawTouchGestureDetectorRegion extends StatefulWidget {
   final Widget child;
   final FFI ffi;
@@ -531,10 +550,12 @@ class _RawTouchGestureDetectorRegionState
   }
 
   bool _iosTwoFingersHitRemote(Offset? firstLocal, Offset? secondLocal) {
-    if (firstLocal == null || secondLocal == null) return false;
     final cursorModel = ffi.cursorModel;
-    return cursorModel.getRemotePosInRect(firstLocal) != null &&
-        cursorModel.getRemotePosInRect(secondLocal) != null;
+    return iosTwoFingerWheelHitsRemote(
+      hitsRemote: (local) => cursorModel.getIosRemotePosInRect(local) != null,
+      firstLocal: firstLocal,
+      secondLocal: secondLocal,
+    );
   }
 
   void _updateIosTwoFingerMotion({
@@ -598,9 +619,11 @@ class _RawTouchGestureDetectorRegionState
 
     switch (_iosTwoFingerGesture) {
       case _IosTwoFingerGesture.verticalScroll:
-        if (!_iosTwoFingersHitRemote(firstLocal, secondLocal)) return;
         final dy = firstFrame ? _iosTwoFingerDelta.dy : delta.dy;
-        _scrollFromIosTwoFingerDrag(dy);
+        _scrollFromIosTwoFingerDrag(
+          dy,
+          hitsRemote: _iosTwoFingersHitRemote(firstLocal, secondLocal),
+        );
         return;
       case _IosTwoFingerGesture.pan:
         final effectiveDelta = firstFrame ? _iosTwoFingerDelta : delta;
@@ -1215,7 +1238,7 @@ class _RawTouchGestureDetectorRegionState
     }
   }
 
-  void _scrollFromIosTwoFingerDrag(double dy) {
+  void _scrollFromIosTwoFingerDrag(double dy, {required bool hitsRemote}) {
     final round = _iosTwoFingerRound;
     if (round == null ||
         !_iosGestureBridge.canControl ||
@@ -1224,8 +1247,10 @@ class _RawTouchGestureDetectorRegionState
     }
     // Linear, high-sensitivity accumulation preserving fractional deltas so
     // small two-finger movements feel immediate and steady without stepping jumps.
-    final steps = _iosTwoFingerWheel.add(
-      dy,
+    final steps = iosTwoFingerWheelSteps(
+      hitsRemote: hitsRemote,
+      accumulator: _iosTwoFingerWheel,
+      dy: dy,
       sensitivity: IosRemoteInputSensitivity.scrollMultiplier,
     );
     if (steps != 0) {

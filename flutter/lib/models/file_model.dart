@@ -75,7 +75,14 @@ class FileModel {
     getSessionID = () => parent.target!.sessionId;
     getDialogManager = () => parent.target?.dialogManager;
     fileFetcher = FileFetcher(getSessionID);
-    jobController = JobController(getSessionID, getDialogManager);
+    jobController = JobController(
+      getSessionID,
+      getDialogManager,
+      currentSessionGeneration: () =>
+          parent.target?.sessionGeneration ?? 0,
+      currentRustRound: () =>
+          parent.target?.ffiModel.rustConnectionRound ?? 0,
+    );
     localController = FileController(
         isLocal: true,
         getSessionID: getSessionID,
@@ -1165,6 +1172,39 @@ class FileController {
 
 const _kOneWayFileTransferError = 'one-way-file-transfer-tip';
 
+/// Lets an iOS transfer queue own dispatch and cancellation ordering for the
+/// jobs it tracks.
+abstract class IosTransferCancelCoordinator {
+  bool handlesTransferCancel(int jobId);
+
+  Future<void> cancelTransferJob(int jobId);
+
+  /// Synchronously locks the tracked triplet for [jobId] against new
+  /// dispatches and returns it so cancellation no longer looks it up by raw
+  /// job id after awaiting other work.
+  IosTransferCancelTarget? lockTransferCancel(int jobId);
+
+  /// Submits cancellation for the exact triplet captured by
+  /// [lockTransferCancel].
+  Future<void> cancelTransferTarget(IosTransferCancelTarget target);
+
+  /// True while a cancellation for [jobId] has not settled on a terminal
+  /// event or session close.
+  bool isCancelInFlightForJob(int jobId);
+}
+
+class IosTransferCancelTarget {
+  const IosTransferCancelTarget({
+    required this.jobId,
+    required this.sessionGeneration,
+    required this.rustRound,
+  });
+
+  final int jobId;
+  final int sessionGeneration;
+  final int rustRound;
+}
+
 class JobController {
   @visibleForTesting
   static bool debugForceIosRestoreGuard = false;
@@ -1178,11 +1218,135 @@ class JobController {
   bool? _transferConflictRememberOverrideConfirm;
   final GetSessionID getSessionID;
   final GetDialogManager getDialogManager;
+  final List<IosTransferCancelCoordinator> _iosTransferCancelCoordinators = [];
   SessionID get sessionId => getSessionID();
   OverlayDialogManager? get alogManager => getDialogManager();
   int _lastTimeShowMsgbox = DateTime.now().millisecondsSinceEpoch;
 
-  JobController(this.getSessionID, this.getDialogManager);
+  JobController(
+    this.getSessionID,
+    this.getDialogManager, {
+    int Function()? currentSessionGeneration,
+    int Function()? currentRustRound,
+  })  : _currentSessionGeneration = currentSessionGeneration,
+        _currentRustRound = currentRustRound;
+
+  final int Function()? _currentSessionGeneration;
+  final int Function()? _currentRustRound;
+
+  int? get currentSessionGeneration => _currentSessionGeneration?.call();
+
+  int? get currentRustRound => _currentRustRound?.call();
+
+  final Map<int, Future<void>> _actIdTails = {};
+  final Map<String, int> _actIdPendingCancels = {};
+  final Set<String> _cancelledActIds = {};
+
+  String _actIdCancelKey(int actId, int? generation, int? round) =>
+      '${generation ?? -1}:${round ?? -1}:$actId';
+
+  bool _isLiveSessionRound(int? generation, int? round) {
+    final liveGeneration = currentSessionGeneration;
+    final liveRound = currentRustRound;
+    if (generation != null &&
+        liveGeneration != null &&
+        generation != liveGeneration) {
+      return false;
+    }
+    if (round != null && liveRound != null && round != liveRound) {
+      return false;
+    }
+    return true;
+  }
+
+  bool _isActIdCancelRequested(int actId, int? generation, int? round) {
+    final key = _actIdCancelKey(actId, generation, round);
+    return _cancelledActIds.contains(key) ||
+        (_actIdPendingCancels[key] ?? 0) > 0 ||
+        hasIosTransferCancelInFlight(actId);
+  }
+
+  bool _isActIdCancelledNow(int actId) => _isActIdCancelRequested(
+        actId,
+        currentSessionGeneration,
+        currentRustRound,
+      );
+
+  Future<T> _runActIdSerialized<T>(
+    int actId,
+    Future<T> Function() action,
+  ) async {
+    final previous = _actIdTails[actId] ?? Future<void>.value();
+    final gate = Completer<void>();
+    final tail = gate.future;
+    _actIdTails[actId] = tail;
+    await previous;
+    try {
+      return await action();
+    } finally {
+      gate.complete();
+      if (identical(_actIdTails[actId], tail)) {
+        _actIdTails.remove(actId);
+      }
+    }
+  }
+
+  Future<void> _submitCancelActId(int actId) => _submitCancelActIdAt(
+        actId,
+        currentSessionGeneration,
+        currentRustRound,
+      );
+
+  Future<void> _submitCancelActIdAt(
+    int actId,
+    int? generation,
+    int? round,
+  ) async {
+    final key = _actIdCancelKey(actId, generation, round);
+    _cancelledActIds.add(key);
+    _actIdPendingCancels[key] = (_actIdPendingCancels[key] ?? 0) + 1;
+    try {
+      await _runActIdSerialized(actId, () async {
+        if (!_isLiveSessionRound(generation, round)) return;
+        await sendSessionCancelJob(actId: actId);
+      });
+    } finally {
+      final remaining = (_actIdPendingCancels[key] ?? 1) - 1;
+      if (remaining <= 0) {
+        _actIdPendingCancels.remove(key);
+      } else {
+        _actIdPendingCancels[key] = remaining;
+      }
+    }
+  }
+
+  bool hasIosTransferCancelInFlight(int jobId) {
+    for (final coordinator in _iosTransferCancelCoordinators) {
+      if (coordinator.isCancelInFlightForJob(jobId)) return true;
+    }
+    return false;
+  }
+
+  void registerIosTransferCancelCoordinator(
+    IosTransferCancelCoordinator coordinator,
+  ) {
+    if (!_iosTransferCancelCoordinators.contains(coordinator)) {
+      _iosTransferCancelCoordinators.add(coordinator);
+    }
+  }
+
+  void unregisterIosTransferCancelCoordinator(
+    IosTransferCancelCoordinator coordinator,
+  ) {
+    _iosTransferCancelCoordinators.remove(coordinator);
+  }
+
+  IosTransferCancelCoordinator? _iosTransferCancelCoordinatorFor(int jobId) {
+    for (final coordinator in _iosTransferCancelCoordinators) {
+      if (coordinator.handlesTransferCancel(jobId)) return coordinator;
+    }
+    return null;
+  }
 
   int getJob(int id) {
     return jobTable.indexWhere((element) => element.id == id);
@@ -1424,7 +1588,14 @@ class JobController {
 
   Future<void> cancelJob(int id) async {
     unregisterTransferConflictJob(id);
-    await bind.sessionCancelJob(sessionId: sessionId, actId: id);
+    await _submitCancelActId(id);
+  }
+
+  /// Submits a cancellation request without synthesizing a terminal state in
+  /// [jobTable]. Callers settle on the real job event or session close.
+  Future<void> requestCancelJob(int id) async {
+    unregisterTransferConflictJob(id);
+    await _submitCancelActId(id);
   }
 
   Future<void> cancelJobById(int id) async {
@@ -1439,10 +1610,12 @@ class JobController {
         jobTable.refresh();
       }
     }
-    await bind.sessionCancelJob(sessionId: sessionId, actId: id);
+    await _submitCancelActId(id);
   }
 
   Future<void> cancelTransferConflictBatch(int jobId) async {
+    final generation = currentSessionGeneration;
+    final round = currentRustRound;
     final batchId = _transferConflictJobToBatch[jobId];
     final batchJobIds = batchId == null ? [jobId] : <int>[];
     if (batchId != null) {
@@ -1455,21 +1628,38 @@ class JobController {
         unregisterTransferConflictJob(id);
       }
     }
-    final jobIdsToCancel = batchJobIds.toSet();
-    for (final job in jobTable) {
-      if (!jobIdsToCancel.contains(job.id) || job.state == JobState.done) {
+
+    // Lock every job in the batch before the first await so a queued job
+    // cannot enter sessionSendFiles while an earlier job is still waiting.
+    final cancels = <Future<void> Function()>[];
+    for (final id in batchJobIds) {
+      final coordinator = _iosTransferCancelCoordinatorFor(id);
+      if (coordinator != null) {
+        final target = coordinator.lockTransferCancel(id);
+        if (target != null) {
+          cancels.add(() => coordinator.cancelTransferTarget(target));
+        }
         continue;
       }
-      job.state = JobState.done;
-      job.err = "cancel";
-      job.recvJobRes = true;
+      final jobIndex = getJob(id);
+      if (jobIndex >= 0) {
+        final job = jobTable[jobIndex];
+        if (job.state != JobState.done) {
+          job.state = JobState.done;
+          job.err = "cancel";
+          job.recvJobRes = true;
+        }
+      }
+      cancels.add(
+        () => _submitCancelActIdAt(id, generation, round),
+      );
     }
     jobTable.refresh();
-    for (final id in batchJobIds) {
+    for (final cancel in cancels) {
       try {
-        await bind.sessionCancelJob(sessionId: sessionId, actId: id);
+        await cancel();
       } catch (e) {
-        debugPrint("Failed to cancel transfer job $id in conflict batch: $e");
+        debugPrint("Failed to cancel transfer job in conflict batch: $e");
       }
     }
   }
@@ -1530,6 +1720,11 @@ class JobController {
       }
     }
 
+    if (_isActIdCancelledNow(currJobId)) {
+      debugPrint('Skip restoring job $currJobId: cancel still in flight');
+      return;
+    }
+
     if (!isAutoStart) {
       if (!(isDesktop || isWebDesktop)) {
         // Don't add to job table if not auto start on mobile.
@@ -1553,6 +1748,11 @@ class JobController {
       jobTable.add(jobProgress);
     }
     registerTransferConflictBatch([currJobId]);
+    if (_isActIdCancelledNow(currJobId)) {
+      debugPrint('Skip adding job $currJobId: cancel still in flight');
+      unregisterTransferConflictJob(currJobId);
+      return;
+    }
     await restoreAddJob(
       isRemote: isRemote,
       includeHidden: showHidden,
@@ -1581,11 +1781,43 @@ class JobController {
         }
         return;
       }
+      if (_isActIdCancelledNow(currJobId)) {
+        debugPrint('Skip resuming job $currJobId: cancel still in flight');
+        unregisterTransferConflictJob(currJobId);
+        return;
+      }
       await restoreResumeJob(actId: currJobId, isRemote: isRemote);
     }
   }
 
   Future<void> restoreAddJob({
+    required bool isRemote,
+    required bool includeHidden,
+    required int actId,
+    required String path,
+    required String to,
+    required int fileNum,
+  }) {
+    final generation = currentSessionGeneration;
+    final round = currentRustRound;
+    return _runActIdSerialized(actId, () async {
+      if (!_isLiveSessionRound(generation, round) ||
+          _isActIdCancelRequested(actId, generation, round)) {
+        return;
+      }
+      await sendRestoreAddJob(
+        isRemote: isRemote,
+        includeHidden: includeHidden,
+        actId: actId,
+        path: path,
+        to: to,
+        fileNum: fileNum,
+      );
+    });
+  }
+
+  @protected
+  Future<void> sendRestoreAddJob({
     required bool isRemote,
     required bool includeHidden,
     required int actId,
@@ -1608,6 +1840,22 @@ class JobController {
     required int actId,
     required bool isRemote,
   }) {
+    final generation = currentSessionGeneration;
+    final round = currentRustRound;
+    return _runActIdSerialized(actId, () async {
+      if (!_isLiveSessionRound(generation, round) ||
+          _isActIdCancelRequested(actId, generation, round)) {
+        return;
+      }
+      await sendRestoreResumeJob(actId: actId, isRemote: isRemote);
+    });
+  }
+
+  @protected
+  Future<void> sendRestoreResumeJob({
+    required int actId,
+    required bool isRemote,
+  }) {
     return bind.sessionResumeJob(
       sessionId: sessionId,
       actId: actId,
@@ -1616,6 +1864,11 @@ class JobController {
   }
 
   Future<void> restoreCancelJob({required int actId}) {
+    return _submitCancelActId(actId);
+  }
+
+  @protected
+  Future<void> sendSessionCancelJob({required int actId}) {
     return bind.sessionCancelJob(sessionId: sessionId, actId: actId);
   }
 
@@ -1653,6 +1906,8 @@ class JobController {
     _transferConflictJobToBatch.clear();
     _transferConflictRememberBatchId = null;
     _transferConflictRememberOverrideConfirm = null;
+    _cancelledActIds.clear();
+    _actIdPendingCancels.clear();
     jobResultListener.clear();
   }
 }

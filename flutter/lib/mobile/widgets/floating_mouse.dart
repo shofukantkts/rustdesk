@@ -30,6 +30,16 @@ double? _tryParseCoordinateFromEvt(Map<String, dynamic>? evt, String key) {
   return double.tryParse(coord);
 }
 
+@visibleForTesting
+void scheduleFloatingMouseInit({
+  required bool Function() isMounted,
+  required VoidCallback callback,
+}) {
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (isMounted()) callback();
+  });
+}
+
 class FloatingMouse extends StatefulWidget {
   final FFI ffi;
   final ValueListenable<double>? iosCursorSize;
@@ -41,6 +51,130 @@ class FloatingMouse extends StatefulWidget {
 
   @override
   State<FloatingMouse> createState() => _FloatingMouseState();
+}
+
+class _IosFloatingPress {
+  const _IosFloatingPress({
+    required this.button,
+    required this.token,
+    required this.round,
+    required this.epoch,
+  });
+
+  final MouseButtons button;
+  final int token;
+  final IosInputRound round;
+  final int epoch;
+}
+
+@visibleForTesting
+class IosFloatingPointerTracker {
+  final Map<int, ({MouseButtons button, int? token})> _presses = {};
+
+  void down(int pointer, MouseButtons button, int? token) {
+    _presses[pointer] = (button: button, token: token);
+  }
+
+  ({MouseButtons button, int? token})? up(int pointer) =>
+      _presses.remove(pointer);
+
+  ({MouseButtons button, int token})? upWithToken(int pointer) {
+    final press = _presses.remove(pointer);
+    final token = press?.token;
+    if (press == null || token == null) return null;
+    return (button: press.button, token: token);
+  }
+
+  bool holds(MouseButtons button) =>
+      _presses.values.any((press) => press.button == button);
+}
+
+/// Serializes iOS floating mouse button presses with local interaction epochs.
+class IosFloatingButtonController {
+  IosFloatingButtonController({
+    required IosInputSerialQueue queue,
+    required bool Function() canControl,
+    required bool Function(IosInputRound round) isRoundAlive,
+    required Future<void> Function(IosInputRound round, MouseButtons button)
+        sendDown,
+    required Future<void> Function(IosInputRound round, MouseButtons button)
+        sendUp,
+  })  : _queue = queue,
+        _canControl = canControl,
+        _isRoundAlive = isRoundAlive,
+        _sendDown = sendDown,
+        _sendUp = sendUp;
+
+  final IosInputSerialQueue _queue;
+  final bool Function() _canControl;
+  final bool Function(IosInputRound round) _isRoundAlive;
+  final Future<void> Function(IosInputRound round, MouseButtons button)
+      _sendDown;
+  final Future<void> Function(IosInputRound round, MouseButtons button) _sendUp;
+
+  final Map<MouseButtons, _IosFloatingPress> _latestPresses = {};
+  final Map<int, _IosFloatingPress> _pressesByToken = {};
+  final Map<int, _IosFloatingPress> _activePresses = {};
+  int _nextPressToken = 1;
+  int _epoch = 0;
+
+  int get epoch => _epoch;
+
+  int down(
+    MouseButtons button,
+    IosInputRound round, {
+    required Future<bool> Function() prepare,
+  }) {
+    final press = _IosFloatingPress(
+      button: button,
+      token: _nextPressToken++,
+      round: round,
+      epoch: _epoch,
+    );
+    _latestPresses[button] = press;
+    _pressesByToken[press.token] = press;
+    _queue.enqueue(() async {
+      if (!_isPressCurrent(press) || !_canControl()) return;
+      if (!await prepare()) return;
+      if (!_isPressCurrent(press) || !_canControl()) return;
+      _activePresses[press.token] = press;
+      await _sendDown(press.round, press.button);
+    });
+    return press.token;
+  }
+
+  void up(MouseButtons button, {int? token, bool strict = false}) {
+    if (strict && token == null) return;
+    final press = token != null
+        ? _pressesByToken.remove(token)
+        : _latestPresses.remove(button);
+    if (press == null) return;
+    if (identical(_latestPresses[press.button], press)) {
+      _latestPresses.remove(press.button);
+    }
+    _enqueueUp(press);
+  }
+
+  void _enqueueUp(_IosFloatingPress press) {
+    _queue.enqueue(() async {
+      if (_activePresses.remove(press.token) == null) return;
+      if (!_isRoundAlive(press.round)) return;
+      await _sendUp(press.round, press.button);
+    });
+  }
+
+  /// Invalidates pending presses and releases buttons already sent down.
+  void invalidate() {
+    _epoch++;
+    _latestPresses.clear();
+    _pressesByToken.clear();
+    for (final press in _activePresses.values.toList(growable: false)) {
+      _enqueueUp(press);
+    }
+  }
+
+  bool _isPressCurrent(_IosFloatingPress press) =>
+      press.epoch == _epoch && _isRoundAlive(press.round);
 }
 
 class _CanvasScrollState {
@@ -193,8 +327,7 @@ class _FloatingMouseState extends State<FloatingMouse> {
   final GlobalKey _scrollWheelUpKey = GlobalKey();
   final GlobalKey _scrollWheelDownKey = GlobalKey();
   final GlobalKey _mouseWidgetKey = GlobalKey();
-  final Map<MouseButtons, IosInputRound> _floatingButtonRounds = {};
-  final Set<MouseButtons> _floatingButtonsDown = {};
+  late final IosFloatingButtonController _floatingButtons;
 
   Offset _position = Offset.zero;
   bool _isInitialized = false;
@@ -242,13 +375,25 @@ class _FloatingMouseState extends State<FloatingMouse> {
     super.initState();
     _virtualMouseMode = widget.ffi.ffiModel.virtualMouseMode;
     _virtualMouseMode.addListener(_onVirtualMouseModeChanged);
+    _floatingButtons = IosFloatingButtonController(
+      queue: _inputModel.iosInputQueue,
+      canControl: () => _iosCanControlFloating,
+      isRoundAlive: _inputModel.isIosInputRoundAlive,
+      sendDown: (round, button) => _inputModel.sendIosButton('down', button,
+          expectedRound: round.rustConnectionRound),
+      sendUp: (round, button) => _inputModel.sendIosButton('up', button,
+          expectedRound: round.rustConnectionRound),
+    );
     _canvasScrollState =
         _CanvasScrollState(canvasModel: _canvasModel, onTick: _onCanvasScrollTick);
     _cursorModel.blockEvents = false;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _resetPosition();
-      _resetCollapseTimer();
-    });
+    scheduleFloatingMouseInit(
+      isMounted: () => mounted,
+      callback: () {
+        _resetPosition();
+        _resetCollapseTimer();
+      },
+    );
   }
 
   void _onVirtualMouseModeChanged() {
@@ -303,6 +448,7 @@ class _FloatingMouseState extends State<FloatingMouse> {
   }
 
   void _cancelFloatingInteractions({bool clearBlockedRect = false}) {
+    _invalidateFloatingButtons();
     _canvasScrollState.tryCancel();
     _isScrolling = false;
     _scrollCenter = null;
@@ -311,6 +457,10 @@ class _FloatingMouseState extends State<FloatingMouse> {
     if (clearBlockedRect) {
       _clearBlockedRect();
     }
+  }
+
+  void _invalidateFloatingButtons() {
+    _floatingButtons.invalidate();
   }
 
   void _updateBlockedRect() {
@@ -430,51 +580,31 @@ class _FloatingMouseState extends State<FloatingMouse> {
     return _mapAndMaybeSendHotspot(_position, send: send);
   }
 
-  void _floatingButtonDown(MouseButtons button) {
+  int? _floatingButtonDown(MouseButtons button) {
     if (!isIOS) {
       _inputModel.tapDown(button);
-      return;
+      return null;
     }
-    if (!_iosCanControlFloating) return;
+    if (!_iosCanControlFloating) return null;
     final round = _inputModel.captureIosInputRound();
-    _floatingButtonRounds[button] = round;
     final local = _hotspotLocalFor(_position);
     final global = _hotspotGlobalFor(_position);
-    _inputModel.iosInputQueue.enqueue(() async {
-      if (!_inputModel.isIosInputRoundAlive(round) ||
-          !_iosCanControlFloating) {
-        return;
-      }
+    return _floatingButtons.down(button, round, prepare: () async {
       final pixel = _cursorModel.getIosTapPixel(local);
       if (pixel == null || _cursorModel.shouldBlockGlobal(global)) {
-        return;
+        return false;
       }
-      final moved = await _cursorModel.moveToIosRemotePixel(pixel,
+      return _cursorModel.moveToIosRemotePixel(pixel,
           expectedRound: round.rustConnectionRound);
-      if (!moved ||
-          !_inputModel.isIosInputRoundAlive(round) ||
-          !_iosCanControlFloating) {
-        return;
-      }
-      await _inputModel.sendIosButton('down', button,
-          expectedRound: round.rustConnectionRound);
-      _floatingButtonsDown.add(button);
     });
   }
 
-  void _floatingButtonUp(MouseButtons button) {
+  void _floatingButtonUp(MouseButtons button, int? token) {
     if (!isIOS) {
       _inputModel.tapUp(button);
       return;
     }
-    final round = _floatingButtonRounds.remove(button);
-    if (round == null) return;
-    _inputModel.iosInputQueue.enqueue(() async {
-      if (!_floatingButtonsDown.remove(button)) return;
-      if (!_inputModel.isIosInputRoundAlive(round)) return;
-      await _inputModel.sendIosButton('up', button,
-          expectedRound: round.rustConnectionRound);
-    });
+    _floatingButtons.up(button, token: token, strict: true);
   }
 
   void _onMoveUpdateDelta(Offset delta) {
@@ -779,8 +909,8 @@ class _FloatingMouseState extends State<FloatingMouse> {
               scrollWheelDownKey: _scrollWheelDownKey,
               mouseWidgetKey: _mouseWidgetKey,
               inputModel: _isExpanded ? _inputModel : null,
-              onButtonDown: _floatingButtonDown,
-              onButtonUp: _floatingButtonUp,
+              onButtonDown: isIOS ? _floatingButtonDown : null,
+              onButtonUp: isIOS ? _floatingButtonUp : null,
               scale: _mouseScale,
               resetCollapseTimer: _resetCollapseTimer,
             ),
@@ -841,8 +971,8 @@ class _FloatingMouseState extends State<FloatingMouse> {
                   setCanvasScrollPressed: _canvasScrollState.setPressedSpeed,
                   setCanvasScrollReleased: _canvasScrollState.setReleasedSpeed,
                   inputModel: _isExpanded ? _inputModel : null,
-                  onButtonDown: _floatingButtonDown,
-                  onButtonUp: _floatingButtonUp,
+                  onButtonDown: isIOS ? _floatingButtonDown : null,
+                  onButtonUp: isIOS ? _floatingButtonUp : null,
                   scale: _mouseScale,
                   resetCollapseTimer: _resetCollapseTimer,
                 )),
@@ -862,8 +992,8 @@ class MouseBody extends StatefulWidget {
   final Function()? setCanvasScrollPressed;
   final Function()? setCanvasScrollReleased;
   final InputModel? inputModel;
-  final void Function(MouseButtons button)? onButtonDown;
-  final void Function(MouseButtons button)? onButtonUp;
+  final int? Function(MouseButtons button)? onButtonDown;
+  final void Function(MouseButtons button, int? token)? onButtonUp;
   final double scale;
   final Function()? resetCollapseTimer;
   const MouseBody({
@@ -908,20 +1038,25 @@ class _MouseBodyState extends State<MouseBody> {
   bool _rightDown = false;
   bool _midDown = false;
   bool _dragDown = false;
+  final IosFloatingPointerTracker _pointerTracker = IosFloatingPointerTracker();
 
-  void _tapDown(MouseButtons button) {
+  void _tapDown(int pointer, MouseButtons button) {
     final onButtonDown = widget.onButtonDown;
+    int? token;
     if (onButtonDown != null) {
-      onButtonDown(button);
+      token = onButtonDown(button);
     } else {
       widget.inputModel?.tapDown(button);
     }
+    _pointerTracker.down(pointer, button, token);
   }
 
-  void _tapUp(MouseButtons button) {
+  void _tapUp(int pointer, MouseButtons button) {
+    final press = _pointerTracker.upWithToken(pointer);
     final onButtonUp = widget.onButtonUp;
     if (onButtonUp != null) {
-      onButtonUp(button);
+      if (press == null) return;
+      onButtonUp(button, press.token);
     } else {
       widget.inputModel?.tapUp(button);
     }
@@ -946,15 +1081,15 @@ class _MouseBodyState extends State<MouseBody> {
               widget.resetCollapseTimer?.call();
               setState(() {
                 _midDown = true;
-                _tapDown(MouseButtons.wheel);
+                _tapDown(event.pointer, MouseButtons.wheel);
               });
             }
           : null,
       onPointerUp: widget.inputModel != null
           ? (event) {
               setState(() {
-                _midDown = false;
-                _tapUp(MouseButtons.wheel);
+                _tapUp(event.pointer, MouseButtons.wheel);
+                _midDown = _pointerTracker.holds(MouseButtons.wheel);
                 widget.cancelCanvasScroll?.call();
               });
             }
@@ -962,8 +1097,8 @@ class _MouseBodyState extends State<MouseBody> {
       onPointerCancel: widget.inputModel != null
           ? (event) {
               setState(() {
-                _midDown = false;
-                _tapUp(MouseButtons.wheel);
+                _tapUp(event.pointer, MouseButtons.wheel);
+                _midDown = _pointerTracker.holds(MouseButtons.wheel);
                 widget.cancelCanvasScroll?.call();
               });
             }
@@ -1036,21 +1171,26 @@ class _MouseBodyState extends State<MouseBody> {
                                       widget.resetCollapseTimer?.call();
                                       setState(() {
                                         _leftDown = true;
-                                        _tapDown(MouseButtons.left);
+                                        _tapDown(
+                                            event.pointer, MouseButtons.left);
                                       });
                                     }
                                   : null,
                               onPointerUp: widget.inputModel != null
                                   ? (event) => setState(() {
-                                        _leftDown = false;
-                                        _tapUp(MouseButtons.left);
+                                        _tapUp(
+                                            event.pointer, MouseButtons.left);
+                                        _leftDown = _pointerTracker
+                                            .holds(MouseButtons.left);
                                         widget.cancelCanvasScroll?.call();
                                       })
                                   : null,
                               onPointerCancel: widget.inputModel != null
                                   ? (event) => setState(() {
-                                        _leftDown = false;
-                                        _tapUp(MouseButtons.left);
+                                        _tapUp(
+                                            event.pointer, MouseButtons.left);
+                                        _leftDown = _pointerTracker
+                                            .holds(MouseButtons.left);
                                         widget.cancelCanvasScroll?.call();
                                       })
                                   : null,
@@ -1081,21 +1221,26 @@ class _MouseBodyState extends State<MouseBody> {
                                       widget.resetCollapseTimer?.call();
                                       setState(() {
                                         _rightDown = true;
-                                        _tapDown(MouseButtons.right);
+                                        _tapDown(
+                                            event.pointer, MouseButtons.right);
                                       });
                                     }
                                   : null,
                               onPointerUp: widget.inputModel != null
                                   ? (event) => setState(() {
-                                        _rightDown = false;
-                                        _tapUp(MouseButtons.right);
+                                        _tapUp(event.pointer,
+                                            MouseButtons.right);
+                                        _rightDown = _pointerTracker
+                                            .holds(MouseButtons.right);
                                         widget.cancelCanvasScroll?.call();
                                       })
                                   : null,
                               onPointerCancel: widget.inputModel != null
                                   ? (event) => setState(() {
-                                        _rightDown = false;
-                                        _tapUp(MouseButtons.right);
+                                        _tapUp(event.pointer,
+                                            MouseButtons.right);
+                                        _rightDown = _pointerTracker
+                                            .holds(MouseButtons.right);
                                         widget.cancelCanvasScroll?.call();
                                       })
                                   : null,

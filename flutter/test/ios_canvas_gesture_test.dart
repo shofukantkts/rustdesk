@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common/widgets/ios_canvas_gesture_recognizer.dart';
 import 'package:flutter_hbb/common/widgets/remote_input.dart';
+import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/input_model.dart';
@@ -2430,6 +2431,394 @@ void main() {
       await controller.quickTap();
 
       expect(events, ['sync@1', 'down@1']);
+    });
+  });
+
+  group('iOS floating mouse interaction epoch', () {
+    const round = IosInputRound(
+      sessionId: 'session-1',
+      sessionGeneration: 1,
+      iosReconnectEpoch: 0,
+      rustConnectionRound: 1,
+    );
+
+    IosFloatingButtonController buildController(
+      IosInputSerialQueue queue,
+      List<String> events, {
+      bool Function()? canControl,
+      Completer<void>? downGate,
+    }) {
+      return IosFloatingButtonController(
+        queue: queue,
+        canControl: canControl ?? () => true,
+        isRoundAlive: (value) => value == round,
+        sendDown: (value, button) async {
+          events.add('down-start ${button.name}@${value.rustConnectionRound}');
+          if (downGate != null) {
+            await downGate.future;
+          }
+          events.add('down-end ${button.name}@${value.rustConnectionRound}');
+        },
+        sendUp: (value, button) async {
+          events.add('up ${button.name}@${value.rustConnectionRound}');
+        },
+      );
+    }
+
+    test('hide or collapse invalidates a queued down before FFI', () async {
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final blocker = Completer<void>();
+      queue.enqueue(() => blocker.future);
+      final controller = buildController(queue, events);
+
+      controller.down(MouseButtons.left, round, prepare: () async {
+        events.add('prepare');
+        return true;
+      });
+      controller.invalidate();
+      blocker.complete();
+      await queue.idle;
+
+      expect(events, isEmpty);
+    });
+
+    test('invalidate while preparing stops the pending down', () async {
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final prepareGate = Completer<void>();
+      final controller = buildController(queue, events);
+
+      controller.down(MouseButtons.left, round, prepare: () async {
+        await prepareGate.future;
+        return true;
+      });
+      await pumpEventQueue();
+      controller.invalidate();
+      prepareGate.complete();
+      await queue.idle;
+
+      expect(events, isEmpty);
+    });
+
+    test('invalidate releases a committed button on its original round',
+        () async {
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      var canControl = true;
+      final controller = buildController(
+        queue,
+        events,
+        canControl: () => canControl,
+      );
+
+      controller.down(MouseButtons.left, round, prepare: () async => true);
+      await queue.idle;
+      expect(events, ['down-start left@1', 'down-end left@1']);
+
+      canControl = false;
+      controller.invalidate();
+      await queue.idle;
+      expect(
+        events,
+        ['down-start left@1', 'down-end left@1', 'up left@1'],
+      );
+    });
+
+    test('invalidate during FFI down releases after the down returns',
+        () async {
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final downGate = Completer<void>();
+      final controller = buildController(
+        queue,
+        events,
+        downGate: downGate,
+      );
+
+      controller.down(MouseButtons.left, round, prepare: () async => true);
+      await pumpEventQueue();
+      expect(events, ['down-start left@1']);
+
+      controller.invalidate();
+      await pumpEventQueue();
+      expect(events, ['down-start left@1']);
+
+      downGate.complete();
+      await queue.idle;
+      expect(
+        events,
+        ['down-start left@1', 'down-end left@1', 'up left@1'],
+      );
+    });
+
+    test('fast tap emits down then up even when up arrives first', () async {
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final blocker = Completer<void>();
+      queue.enqueue(() => blocker.future);
+      final controller = buildController(queue, events);
+
+      controller.down(MouseButtons.left, round, prepare: () async {
+        events.add('prepare');
+        return true;
+      });
+      controller.up(MouseButtons.left);
+      blocker.complete();
+      await queue.idle;
+
+      expect(
+        events,
+        ['prepare', 'down-start left@1', 'down-end left@1', 'up left@1'],
+      );
+    });
+
+    test('hiding and immediately pressing again keeps the new press', () async {
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final blocker = Completer<void>();
+      queue.enqueue(() => blocker.future);
+      final controller = buildController(queue, events);
+
+      controller.down(MouseButtons.left, round, prepare: () async => true);
+      controller.invalidate();
+      controller.down(MouseButtons.left, round, prepare: () async => true);
+      blocker.complete();
+      await queue.idle;
+
+      expect(events, ['down-start left@1', 'down-end left@1']);
+
+      controller.up(MouseButtons.left);
+      await queue.idle;
+      expect(
+        events,
+        ['down-start left@1', 'down-end left@1', 'up left@1'],
+      );
+    });
+
+    test('cross-round overwrite still releases each press on its own round',
+        () async {
+      const roundA = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 0,
+        rustConnectionRound: 1,
+      );
+      const roundB = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 2,
+        iosReconnectEpoch: 1,
+        rustConnectionRound: 2,
+      );
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final controller = IosFloatingButtonController(
+        queue: queue,
+        canControl: () => true,
+        isRoundAlive: (value) => value == roundA || value == roundB,
+        sendDown: (value, button) async {
+          events.add('down ${button.name}@${value.rustConnectionRound}');
+        },
+        sendUp: (value, button) async {
+          events.add('up ${button.name}@${value.rustConnectionRound}');
+        },
+      );
+
+      controller.down(MouseButtons.left, roundA, prepare: () async => true);
+      await queue.idle;
+      controller.down(MouseButtons.left, roundB, prepare: () async => true);
+      await queue.idle;
+      expect(events, ['down left@1', 'down left@2']);
+
+      controller.invalidate();
+      await queue.idle;
+      expect(
+        events,
+        ['down left@1', 'down left@2', 'up left@1', 'up left@2'],
+      );
+    });
+
+    test('pointer-bound up releases only its own press token and round',
+        () async {
+      const roundA = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        iosReconnectEpoch: 0,
+        rustConnectionRound: 1,
+      );
+      const roundB = IosInputRound(
+        sessionId: 'session-1',
+        sessionGeneration: 2,
+        iosReconnectEpoch: 1,
+        rustConnectionRound: 2,
+      );
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final controller = IosFloatingButtonController(
+        queue: queue,
+        canControl: () => true,
+        isRoundAlive: (value) => value == roundA || value == roundB,
+        sendDown: (value, button) async {
+          events.add('down ${button.name}@${value.rustConnectionRound}');
+        },
+        sendUp: (value, button) async {
+          events.add('up ${button.name}@${value.rustConnectionRound}');
+        },
+      );
+
+      final tokenA = controller.down(
+        MouseButtons.left,
+        roundA,
+        prepare: () async => true,
+      );
+      final tokenB = controller.down(
+        MouseButtons.left,
+        roundB,
+        prepare: () async => true,
+      );
+      expect(tokenA, isNot(tokenB));
+      await queue.idle;
+      expect(events, ['down left@1', 'down left@2']);
+
+      controller.up(MouseButtons.left, token: tokenA);
+      await queue.idle;
+      expect(events, ['down left@1', 'down left@2', 'up left@1']);
+
+      controller.up(MouseButtons.left, token: tokenB);
+      await queue.idle;
+      expect(
+        events,
+        ['down left@1', 'down left@2', 'up left@1', 'up left@2'],
+      );
+    });
+
+    test('pointer tracker keeps same-button pointers independent', () {
+      final tracker = IosFloatingPointerTracker();
+      tracker.down(1, MouseButtons.left, 11);
+      tracker.down(2, MouseButtons.left, 12);
+      expect(tracker.holds(MouseButtons.left), isTrue);
+
+      final first = tracker.up(1);
+      expect(first?.token, 11);
+      expect(tracker.holds(MouseButtons.left), isTrue);
+
+      final second = tracker.up(2);
+      expect(second?.token, 12);
+      expect(tracker.holds(MouseButtons.left), isFalse);
+      expect(tracker.up(2), isNull);
+    });
+
+    test('null-token touch up does not release another touch press', () async {
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final controller = buildController(queue, events);
+      final token = controller.down(
+        MouseButtons.left,
+        round,
+        prepare: () async => true,
+      );
+      await queue.idle;
+      expect(events, ['down-start left@1', 'down-end left@1']);
+
+      final tracker = IosFloatingPointerTracker();
+      tracker.down(1, MouseButtons.left, null);
+      tracker.down(2, MouseButtons.left, token);
+
+      final ignored = tracker.upWithToken(1);
+      expect(ignored, isNull);
+      expect(tracker.holds(MouseButtons.left), isTrue);
+      controller.up(MouseButtons.left, token: ignored?.token, strict: true);
+      await queue.idle;
+      expect(events, ['down-start left@1', 'down-end left@1']);
+      expect(tracker.holds(MouseButtons.left), isTrue);
+
+      final held = tracker.upWithToken(2);
+      expect(held?.token, token);
+      expect(tracker.holds(MouseButtons.left), isFalse);
+      controller.up(MouseButtons.left, token: held?.token, strict: true);
+      await queue.idle;
+      expect(events, ['down-start left@1', 'down-end left@1', 'up left@1']);
+    });
+
+    test('strict up never falls back to the latest press', () async {
+      final queue = IosInputSerialQueue();
+      final events = <String>[];
+      final controller = buildController(queue, events);
+      final token = controller.down(
+        MouseButtons.left,
+        round,
+        prepare: () async => true,
+      );
+      await queue.idle;
+
+      controller.up(MouseButtons.left, strict: true);
+      await queue.idle;
+      expect(events, ['down-start left@1', 'down-end left@1']);
+
+      controller.up(MouseButtons.left, token: token, strict: true);
+      await queue.idle;
+      expect(events, ['down-start left@1', 'down-end left@1', 'up left@1']);
+    });
+  });
+
+  group('iOS floating mouse init scheduling', () {
+    testWidgets('post-frame init callback respects mounted', (tester) async {
+      var calls = 0;
+      scheduleFloatingMouseInit(
+        isMounted: () => false,
+        callback: () => calls++,
+      );
+      tester.binding.scheduleFrame();
+      await tester.pump();
+      expect(calls, 0);
+
+      scheduleFloatingMouseInit(
+        isMounted: () => true,
+        callback: () => calls++,
+      );
+      tester.binding.scheduleFrame();
+      await tester.pump();
+      expect(calls, 1);
+    });
+  });
+
+  group('iOS two-finger wheel remote hit', () {
+    test('right and bottom edges do not dispatch wheel steps', () {
+      const visible = Rect.fromLTWH(0, 0, 800, 600);
+      bool hitsRemote(Offset local) =>
+          isPointInIosRemoteRect(local, visible, visible);
+      bool hits(Offset? first, Offset? second) => iosTwoFingerWheelHitsRemote(
+            hitsRemote: hitsRemote,
+            firstLocal: first,
+            secondLocal: second,
+          );
+
+      expect(hits(const Offset(0, 0), const Offset(799.5, 599.5)), isTrue);
+      expect(hits(const Offset(800, 100), const Offset(100, 100)), isFalse);
+      expect(hits(const Offset(100, 600), const Offset(100, 100)), isFalse);
+
+      var sends = 0;
+      final accumulator = IosWheelAccumulator();
+      final blocked = iosTwoFingerWheelSteps(
+        hitsRemote: hits(const Offset(800, 100), const Offset(100, 100)),
+        accumulator: accumulator,
+        dy: 40,
+        sensitivity: 1.0,
+      );
+      if (blocked != 0) sends++;
+      expect(blocked, 0);
+      expect(sends, 0);
+      expect(accumulator.integral, 0);
+
+      final allowed = iosTwoFingerWheelSteps(
+        hitsRemote: hits(const Offset(100, 100), const Offset(799, 599)),
+        accumulator: accumulator,
+        dy: 40,
+        sensitivity: 1.0,
+      );
+      if (allowed != 0) sends++;
+      expect(allowed, 2);
+      expect(sends, 1);
     });
   });
 

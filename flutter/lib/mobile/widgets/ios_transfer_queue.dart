@@ -323,6 +323,9 @@ class IosTransferRecord {
     this.error,
     this.finalizing = false,
     this.publishCompleted = false,
+    this.cancelRequested = false,
+    this.sessionGeneration = 0,
+    this.rustRound = 0,
   });
 
   final int jobId;
@@ -343,6 +346,9 @@ class IosTransferRecord {
   final String? error;
   final bool finalizing;
   final bool publishCompleted;
+  final bool cancelRequested;
+  final int sessionGeneration;
+  final int rustRound;
 
   bool get downloadRemoved =>
       direction == IosTransferDirection.download &&
@@ -378,6 +384,7 @@ class IosTransferRecord {
     String? error,
     bool? finalizing,
     bool? publishCompleted,
+    bool? cancelRequested,
     bool clearError = false,
     bool clearReadyPath = false,
     bool clearFileIdentity = false,
@@ -402,6 +409,9 @@ class IosTransferRecord {
       error: clearError ? null : (error ?? this.error),
       finalizing: finalizing ?? this.finalizing,
       publishCompleted: publishCompleted ?? this.publishCompleted,
+      cancelRequested: cancelRequested ?? this.cancelRequested,
+      sessionGeneration: sessionGeneration,
+      rustRound: rustRound,
     );
   }
 }
@@ -417,9 +427,138 @@ typedef IosDownloadPublish = Future<IosPublishedFile> Function(
   int expectedBytes,
 );
 
+class _IosTransferJobState {
+  bool cancelRequested = false;
+  bool dispatchEntered = false;
+  bool dispatchInFlight = false;
+  bool dispatched = false;
+  bool cancelSubmitted = false;
+}
+
+/// Serializes dispatch and cancellation per
+/// `(sessionGeneration, rustRound, jobId)`.
+class IosTransferJobCoordinator {
+  IosTransferJobCoordinator({
+    required Future<void> Function(int jobId) cancelJob,
+  }) : _cancelJob = cancelJob;
+
+  final Future<void> Function(int jobId) _cancelJob;
+  final Map<String, _IosTransferJobState> _states = {};
+  final Map<String, Future<void>> _tails = {};
+  final Map<String, int> _pendingCancelKeys = {};
+  final Map<int, int> _pendingCancelActIds = {};
+
+  static String _key(int sessionGeneration, int rustRound, int jobId) =>
+      '$sessionGeneration:$rustRound:$jobId';
+
+  _IosTransferJobState _state(String key) =>
+      _states.putIfAbsent(key, _IosTransferJobState.new);
+
+  bool isDispatchInFlight(int sessionGeneration, int rustRound, int jobId) =>
+      _states[_key(sessionGeneration, rustRound, jobId)]?.dispatchInFlight ??
+      false;
+
+  bool isDispatched(int sessionGeneration, int rustRound, int jobId) =>
+      _states[_key(sessionGeneration, rustRound, jobId)]?.dispatched ?? false;
+
+  bool isCancelInFlight(int sessionGeneration, int rustRound, int jobId) =>
+      (_pendingCancelKeys[_key(sessionGeneration, rustRound, jobId)] ?? 0) > 0;
+
+  bool isCancelInFlightForJob(int jobId) =>
+      (_pendingCancelActIds[jobId] ?? 0) > 0;
+
+  Future<T> _serialize<T>(String key, Future<T> Function() action) async {
+    final previous = _tails[key] ?? Future<void>.value();
+    final gate = Completer<void>();
+    final tail = gate.future;
+    _tails[key] = tail;
+    await previous;
+    try {
+      return await action();
+    } finally {
+      gate.complete();
+      if (identical(_tails[key], tail)) {
+        _tails.remove(key);
+      }
+    }
+  }
+
+  /// Runs [send] unless cancellation has already been requested for this job.
+  Future<bool> dispatch({
+    required int sessionGeneration,
+    required int rustRound,
+    required int jobId,
+    bool Function()? isActive,
+    required Future<bool> Function() send,
+  }) {
+    final key = _key(sessionGeneration, rustRound, jobId);
+    final state = _state(key);
+    if (state.cancelRequested || state.dispatchEntered || state.dispatched) {
+      return Future<bool>.value(false);
+    }
+    return _serialize(key, () async {
+      if (state.cancelRequested || state.dispatchEntered) return false;
+      if (isActive != null && !isActive()) return false;
+      state.dispatchEntered = true;
+      state.dispatchInFlight = true;
+      try {
+        final dispatched = await send();
+        state.dispatched = dispatched;
+        return dispatched;
+      } finally {
+        state.dispatchInFlight = false;
+      }
+    });
+  }
+
+  /// Submits cancellation after any in-flight dispatch of this job returns.
+  Future<void> cancel({
+    required int sessionGeneration,
+    required int rustRound,
+    required int jobId,
+    required bool Function() isStillCurrent,
+    required Future<void> Function() onSettled,
+  }) async {
+    final key = _key(sessionGeneration, rustRound, jobId);
+    final state = _state(key);
+    state.cancelRequested = true;
+    _pendingCancelKeys[key] = (_pendingCancelKeys[key] ?? 0) + 1;
+    _pendingCancelActIds[jobId] = (_pendingCancelActIds[jobId] ?? 0) + 1;
+    try {
+      await _serialize(key, () async {
+        if (!state.cancelSubmitted && isStillCurrent()) {
+          await _cancelJob(jobId);
+          state.cancelSubmitted = true;
+        }
+        await onSettled();
+      });
+    } finally {
+      final remainingKey = (_pendingCancelKeys[key] ?? 1) - 1;
+      if (remainingKey <= 0) {
+        _pendingCancelKeys.remove(key);
+      } else {
+        _pendingCancelKeys[key] = remainingKey;
+      }
+      final remaining = (_pendingCancelActIds[jobId] ?? 1) - 1;
+      if (remaining <= 0) {
+        _pendingCancelActIds.remove(jobId);
+      } else {
+        _pendingCancelActIds[jobId] = remaining;
+      }
+    }
+  }
+
+  void clear() {
+    _states.clear();
+  }
+}
+
 /// Session-scoped transfer metadata. Job progress still lives in [JobController];
 /// this queue adds the paths and lifecycle guarantees needed by the iOS UI.
-class IosTransferQueue extends ChangeNotifier {
+class IosTransferQueue extends ChangeNotifier
+    implements IosTransferCancelCoordinator {
+  static final Set<IosTransferQueue> _liveQueues = <IosTransferQueue>{};
+
   IosTransferQueue({
     JobController? jobController,
     Future<void> Function(int jobId)? cancelJob,
@@ -436,10 +575,17 @@ class IosTransferQueue extends ChangeNotifier {
                   })
                 : IosTransferStorage.publishDownloadedFile) {
     _cancelJob = cancelJob ??
-        (jobController == null ? (_) async {} : jobController.cancelJobById);
+        (jobController == null
+            ? (_) async {}
+            : jobController.requestCancelJob);
+    _jobCoordinator = IosTransferJobCoordinator(
+      cancelJob: (jobId) => _cancelJob(jobId),
+    );
+    _liveQueues.add(this);
     _managedChanges =
         IosManagedFileCoordinator.shared.changes.listen(_onManagedFileChange);
     if (jobController != null) {
+      jobController.registerIosTransferCancelCoordinator(this);
       _jobSubscription = jobController.jobTable.listen(_applyJobs);
       syncFromJobController();
     }
@@ -448,14 +594,18 @@ class IosTransferQueue extends ChangeNotifier {
   final JobController? _jobController;
   final IosDownloadPublish _publishDownload;
   late final Future<void> Function(int jobId) _cancelJob;
+  late final IosTransferJobCoordinator _jobCoordinator;
   StreamSubscription<List<JobProgress>>? _jobSubscription;
   late final StreamSubscription<IosManagedFileChange> _managedChanges;
   final Map<int, IosTransferRecord> _records = {};
   final Set<int> _queuedDownloadCommits = {};
   final Map<int, Future<void>> _jobBoundaries = {};
-  final Completer<void> _disposeSignal = Completer<void>();
+  final Map<String, int> _dispatchingStagingPaths = {};
+  final Map<String, int> _cancelInFlightStagingPaths = {};
   int _nextBatchId = 1;
   bool _disposed = false;
+  bool _closing = false;
+  bool _sessionClosed = false;
 
   List<IosTransferRecord> get records =>
       List<IosTransferRecord>.unmodifiable(_records.values);
@@ -468,8 +618,228 @@ class IosTransferQueue extends ChangeNotifier {
 
   bool get isDisposed => _disposed;
 
-  bool canDispatch(int jobId) =>
-      !_disposed && _records[jobId]?.status == IosTransferStatus.inProgress;
+  bool get isClosing => _disposed || _closing || _sessionClosed;
+
+  bool canDispatch(int jobId) {
+    final record = _records[jobId];
+    return !isClosing &&
+        record != null &&
+        record.status == IosTransferStatus.inProgress &&
+        !record.cancelRequested;
+  }
+
+  @override
+  bool handlesTransferCancel(int jobId) {
+    final record = _records[jobId];
+    if (record == null) return false;
+    return record.status == IosTransferStatus.inProgress ||
+        record.cancelRequested ||
+        _jobCoordinator.isCancelInFlightForJob(jobId);
+  }
+
+  @override
+  Future<void> cancelTransferJob(int jobId) => cancelJobById(jobId);
+
+  @override
+  IosTransferCancelTarget? lockTransferCancel(int jobId) {
+    final latest = _records[jobId];
+    if (latest == null || latest.status != IosTransferStatus.inProgress) {
+      return null;
+    }
+    if (!latest.cancelRequested) {
+      _records[jobId] = latest.copyWith(
+        cancelRequested: true,
+      );
+      _notify();
+    }
+    return IosTransferCancelTarget(
+      jobId: jobId,
+      sessionGeneration: latest.sessionGeneration,
+      rustRound: latest.rustRound,
+    );
+  }
+
+  @override
+  Future<void> cancelTransferTarget(IosTransferCancelTarget target) async {
+    final latest = _records[target.jobId];
+    if (latest == null ||
+        latest.sessionGeneration != target.sessionGeneration ||
+        latest.rustRound != target.rustRound ||
+        latest.status != IosTransferStatus.inProgress) {
+      return;
+    }
+    if (latest.finalizing || _queuedDownloadCommits.contains(target.jobId)) {
+      await _runInJobBoundary(target.jobId, () async {
+        final current = _records[target.jobId];
+        if (current == null ||
+            current.sessionGeneration != target.sessionGeneration ||
+            current.rustRound != target.rustRound ||
+            current.status != IosTransferStatus.inProgress) {
+          return;
+        }
+        await _cancelJobRecord(current);
+      });
+      return;
+    }
+    await _cancelJobRecord(latest);
+  }
+
+  @override
+  bool isCancelInFlightForJob(int jobId) {
+    final record = _records[jobId];
+    return _jobCoordinator.isCancelInFlightForJob(jobId) ||
+        (record != null && record.cancelRequested);
+  }
+
+  bool _isLiveRoundCurrent(IosTransferRecord record) {
+    final controller = _jobController;
+    final liveGeneration = controller?.currentSessionGeneration;
+    final liveRound = controller?.currentRustRound;
+    if (liveGeneration == null || liveRound == null) return true;
+    return record.sessionGeneration == liveGeneration &&
+        record.rustRound == liveRound;
+  }
+
+  Future<bool> dispatchJob({
+    required int sessionGeneration,
+    required int rustRound,
+    required int jobId,
+    required Future<void> Function() send,
+  }) async {
+    final record = _records[jobId];
+    if (isClosing ||
+        record == null ||
+        !_canDispatchTriplet(record, sessionGeneration, rustRound)) {
+      return false;
+    }
+    final upload = record.direction == IosTransferDirection.upload;
+    final stagingPath =
+        upload ? _normalizeStagingPath(record.source) : null;
+    var dispatched = false;
+    try {
+      dispatched = await _jobCoordinator.dispatch(
+        sessionGeneration: sessionGeneration,
+        rustRound: rustRound,
+        jobId: jobId,
+        isActive: () {
+          if (isClosing) return false;
+          final latest = _records[jobId];
+          return latest != null &&
+              _canDispatchTriplet(latest, sessionGeneration, rustRound);
+        },
+        send: () async {
+          final latest = _records[jobId];
+          if (isClosing ||
+              latest == null ||
+              !_canDispatchTriplet(latest, sessionGeneration, rustRound)) {
+            return false;
+          }
+          if (stagingPath != null) {
+            _dispatchingStagingPaths[stagingPath] =
+                (_dispatchingStagingPaths[stagingPath] ?? 0) + 1;
+          }
+          try {
+            await send();
+            return true;
+          } finally {
+            if (stagingPath != null) {
+              _releaseStagingPath(_dispatchingStagingPaths, stagingPath);
+            }
+            // A terminal event may have arrived while dispatch was still
+            // protected. Retry cleanup now that the protection is released.
+            final finished = _records[jobId];
+            if (finished != null &&
+                finished.sessionGeneration == sessionGeneration &&
+                finished.rustRound == rustRound) {
+              _cleanupTerminalStaging(finished);
+            }
+            _syncLiveQueueRegistration();
+          }
+        },
+      );
+      return dispatched;
+    } finally {
+      if (!dispatched && isClosing) {
+        _settleUndispatchedJob(jobId, sessionGeneration, rustRound);
+        _syncLiveQueueRegistration();
+      }
+    }
+  }
+
+  bool _hasEnteredDispatch(IosTransferRecord record) =>
+      _jobCoordinator.isDispatched(
+        record.sessionGeneration,
+        record.rustRound,
+        record.jobId,
+      ) ||
+      _jobCoordinator.isDispatchInFlight(
+        record.sessionGeneration,
+        record.rustRound,
+        record.jobId,
+      );
+
+  bool _isProtectedInFlight(IosTransferRecord record) =>
+      _hasEnteredDispatch(record) ||
+      record.finalizing ||
+      _queuedDownloadCommits.contains(record.jobId);
+
+  void _settleUndispatchedJob(
+    int jobId,
+    int sessionGeneration,
+    int rustRound,
+  ) {
+    final current = _records[jobId];
+    if (current == null ||
+        current.sessionGeneration != sessionGeneration ||
+        current.rustRound != rustRound ||
+        current.status != IosTransferStatus.inProgress ||
+        _isProtectedInFlight(current)) {
+      return;
+    }
+    final settled = current.copyWith(
+      status: IosTransferStatus.cancelled,
+      finalizing: false,
+      cancelRequested: false,
+    );
+    _records[jobId] = settled;
+    IosDownloadJobRegistry.unregister(jobId, ownerToken: this);
+    _notify();
+    _cleanupTerminalStaging(settled);
+  }
+
+  void _cleanupTerminalStaging(IosTransferRecord record) {
+    if (record.status == IosTransferStatus.inProgress) return;
+    if (record.direction == IosTransferDirection.upload) {
+      unawaited(_deleteUploadStagingIfUnprotected(record.source));
+      return;
+    }
+    final temporaryPath = record.temporaryPath;
+    if (temporaryPath != null &&
+        record.status == IosTransferStatus.cancelled) {
+      unawaited(_deleteDownloadStagingIfUnreferenced(temporaryPath));
+    }
+  }
+
+  void _cleanupSnapshotStaging(IosTransferRecord snapshot) {
+    if (snapshot.direction == IosTransferDirection.upload) {
+      unawaited(_deleteUploadStagingIfUnprotected(snapshot.source));
+      return;
+    }
+    final temporaryPath = snapshot.temporaryPath;
+    if (temporaryPath != null) {
+      unawaited(_deleteDownloadStagingIfUnreferenced(temporaryPath));
+    }
+  }
+
+  bool _canDispatchTriplet(
+    IosTransferRecord record,
+    int sessionGeneration,
+    int rustRound,
+  ) =>
+      record.status == IosTransferStatus.inProgress &&
+      !record.cancelRequested &&
+      record.sessionGeneration == sessionGeneration &&
+      record.rustRound == rustRound;
 
   bool registerJob({
     required int jobId,
@@ -482,10 +852,20 @@ class IosTransferQueue extends ChangeNotifier {
     bool isDirectory = false,
     int totalBytes = 0,
     String? temporaryPath,
+    int sessionGeneration = 0,
+    int rustRound = 0,
   }) {
-    if (_disposed) return false;
+    if (isClosing) return false;
     final current = _records[jobId];
-    if (current?.status == IosTransferStatus.cancelled) return false;
+    if (_jobCoordinator.isCancelInFlightForJob(jobId)) return false;
+    if (current != null) {
+      final sameTriplet = current.sessionGeneration == sessionGeneration &&
+          current.rustRound == rustRound;
+      if (sameTriplet && current.status == IosTransferStatus.cancelled) {
+        return false;
+      }
+      if (current.cancelRequested) return false;
+    }
     _records[jobId] = IosTransferRecord(
       jobId: jobId,
       direction: direction,
@@ -498,6 +878,8 @@ class IosTransferQueue extends ChangeNotifier {
       status: IosTransferStatus.inProgress,
       totalBytes: totalBytes,
       temporaryPath: temporaryPath,
+      sessionGeneration: sessionGeneration,
+      rustRound: rustRound,
     );
     final controller = _jobController;
     final sessionId = controller?.sessionId;
@@ -570,7 +952,6 @@ class IosTransferQueue extends ChangeNotifier {
             (current.publishCompleted || current.readyPath != null)) {
       return false;
     }
-
     final nextStatus = _statusForJob(job);
     final total = job.totalSize > 0 ? job.totalSize : current.totalBytes;
     var transferred =
@@ -587,6 +968,9 @@ class IosTransferQueue extends ChangeNotifier {
             current.readyPath == null &&
             nextStatus != IosTransferStatus.cancelled &&
             nextStatus != IosTransferStatus.failed;
+    final terminal = nextStatus == IosTransferStatus.done ||
+        nextStatus == IosTransferStatus.cancelled ||
+        nextStatus == IosTransferStatus.failed;
     final updated = current.copyWith(
       status: needsDownloadCommit ? IosTransferStatus.inProgress : nextStatus,
       totalBytes: total,
@@ -597,23 +981,24 @@ class IosTransferQueue extends ChangeNotifier {
           : null,
       clearError: nextStatus != IosTransferStatus.failed,
       finalizing: needsDownloadCommit,
+      cancelRequested:
+          terminal && !needsDownloadCommit ? false : null,
     );
     final changed = !_sameState(current, updated);
     if (changed) {
       _records[job.id] = updated;
       if (notify) _notify();
-      if (current.status == IosTransferStatus.inProgress &&
-          (nextStatus == IosTransferStatus.done ||
-              nextStatus == IosTransferStatus.cancelled) &&
-          current.direction == IosTransferDirection.upload) {
-        unawaited(
-          IosTransferStorage.deleteUploadStagingFile(current.source),
-        );
+      if (terminal && !needsDownloadCommit) {
+        if (_sessionClosed || _disposed) {
+          IosDownloadJobRegistry.unregister(job.id, ownerToken: this);
+        }
+        _cleanupTerminalStaging(updated);
       }
     }
     if (needsDownloadCommit && !_queuedDownloadCommits.contains(job.id)) {
       unawaited(_finishDownload(job.id));
     }
+    if (_disposed || _sessionClosed) _syncLiveQueueRegistration();
     return changed;
   }
 
@@ -643,7 +1028,225 @@ class IosTransferQueue extends ChangeNotifier {
         a.readyPath == b.readyPath &&
         a.fileIdentity == b.fileIdentity &&
         a.target == b.target &&
-        a.publishCompleted == b.publishCompleted;
+        a.publishCompleted == b.publishCompleted &&
+        a.cancelRequested == b.cancelRequested;
+  }
+
+  Future<void> cancelJobById(int jobId) async {
+    final current = _records[jobId];
+    if (current == null || current.status != IosTransferStatus.inProgress) {
+      return;
+    }
+    if (current.finalizing || _queuedDownloadCommits.contains(jobId)) {
+      await _runInJobBoundary(jobId, () async {
+        final latest = _records[jobId];
+        if (latest == null ||
+            latest.status != IosTransferStatus.inProgress) {
+          return;
+        }
+        await _cancelJobRecord(latest);
+      });
+      return;
+    }
+    await _cancelJobRecord(current);
+  }
+
+  bool _isSameTriplet(IosTransferRecord a, IosTransferRecord b) =>
+      a.jobId == b.jobId &&
+      a.sessionGeneration == b.sessionGeneration &&
+      a.rustRound == b.rustRound;
+
+  Future<void> _cancelJobRecord(IosTransferRecord snapshot) async {
+    final jobId = snapshot.jobId;
+    final latest = _records[jobId];
+    if (latest == null || !_isSameTriplet(latest, snapshot)) return;
+    if (latest.status != IosTransferStatus.inProgress) return;
+    if (!latest.cancelRequested) {
+      _records[jobId] = latest.copyWith(
+        cancelRequested: true,
+        finalizing: false,
+      );
+      _notify();
+    }
+    final upload = snapshot.direction == IosTransferDirection.upload;
+    final stagingPath = upload ? _normalizeStagingPath(snapshot.source) : null;
+    if (stagingPath != null) {
+      _cancelInFlightStagingPaths[stagingPath] =
+          (_cancelInFlightStagingPaths[stagingPath] ?? 0) + 1;
+    }
+    try {
+      await _jobCoordinator.cancel(
+        sessionGeneration: snapshot.sessionGeneration,
+        rustRound: snapshot.rustRound,
+        jobId: jobId,
+        isStillCurrent: () {
+          final now = _records[jobId];
+          return now != null &&
+              _isSameTriplet(now, snapshot) &&
+              now.status == IosTransferStatus.inProgress &&
+              _isLiveRoundCurrent(now);
+        },
+        onSettled: () async {
+          final now = _records[jobId];
+          if (now == null || !_isSameTriplet(now, snapshot)) return;
+          if (now.status != IosTransferStatus.inProgress &&
+              now.cancelRequested) {
+            _records[jobId] = now.copyWith(cancelRequested: false);
+            _notify();
+          }
+        },
+      );
+    } finally {
+      if (stagingPath != null) {
+        _releaseStagingPath(_cancelInFlightStagingPaths, stagingPath);
+      }
+      final latestAfter = _records[jobId];
+      if (latestAfter != null && _isSameTriplet(latestAfter, snapshot)) {
+        _cleanupTerminalStaging(latestAfter);
+      } else {
+        _cleanupSnapshotStaging(snapshot);
+      }
+      _syncLiveQueueRegistration();
+    }
+  }
+
+  static String _normalizeStagingPath(String path) =>
+      p.normalize(p.absolute(path));
+
+  static void _releaseStagingPath(Map<String, int> paths, String path) {
+    final remaining = (paths[path] ?? 1) - 1;
+    if (remaining <= 0) {
+      paths.remove(path);
+    } else {
+      paths[path] = remaining;
+    }
+  }
+
+  /// Returns true while an upload staging copy may still be read by a pending
+  /// dispatch, a live transfer, an unconfirmed cancellation or a valid retry.
+  static bool isUploadStagingProtected(String path) {
+    final normalized = _normalizeStagingPath(path);
+    for (final queue in _liveQueues) {
+      if (queue._protectsUploadStagingPath(
+        normalized,
+        forDisposedQueue: queue._disposed,
+      )) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _protectsUploadStagingPath(
+    String normalized, {
+    bool forDisposedQueue = false,
+  }) {
+    if ((_dispatchingStagingPaths[normalized] ?? 0) > 0) return true;
+    if ((_cancelInFlightStagingPaths[normalized] ?? 0) > 0) return true;
+    for (final record in _records.values) {
+      if (record.direction != IosTransferDirection.upload) continue;
+      if (_normalizeStagingPath(record.source) != normalized) continue;
+      if (record.cancelRequested) return true;
+      if (record.status == IosTransferStatus.inProgress) {
+        if (!forDisposedQueue ||
+            _jobCoordinator.isDispatched(
+              record.sessionGeneration,
+              record.rustRound,
+              record.jobId,
+            ) ||
+            _jobCoordinator.isDispatchInFlight(
+              record.sessionGeneration,
+              record.rustRound,
+              record.jobId,
+            )) {
+          return true;
+        }
+      }
+      if (!forDisposedQueue) {
+        final retryable = record.status == IosTransferStatus.failed &&
+            record.destination != null &&
+            record.destination!.isNotEmpty;
+        if (retryable) return true;
+      }
+    }
+    return false;
+  }
+
+  bool get _hasProtectedUploadStaging {
+    if (_dispatchingStagingPaths.isNotEmpty) return true;
+    if (_cancelInFlightStagingPaths.isNotEmpty) return true;
+    for (final record in _records.values) {
+      if (record.direction != IosTransferDirection.upload) continue;
+      if (_protectsUploadStagingPath(
+        _normalizeStagingPath(record.source),
+        forDisposedQueue: true,
+      )) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool get _hasPendingInFlightTransfers {
+    for (final record in _records.values) {
+      if (record.status == IosTransferStatus.inProgress &&
+          _isProtectedInFlight(record)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _syncLiveQueueRegistration() {
+    if (!_disposed && !_sessionClosed) return;
+    if (_hasPendingInFlightTransfers) return;
+    if (_hasProtectedUploadStaging) return;
+    unawaited(_jobSubscription?.cancel());
+    _jobSubscription = null;
+    unawaited(_managedChanges.cancel());
+    _liveQueues.remove(this);
+  }
+
+  static Future<void> _deleteUploadStagingIfUnprotected(String source) {
+    return IosTransferStorage.deleteUploadStagingFile(
+      source,
+      isProtected: isUploadStagingProtected,
+    );
+  }
+
+  static Future<int> cleanupExpiredUploadStaging({int? nowMs}) {
+    return IosTransferStorage.cleanupExpiredUploadStaging(
+      isProtected: isUploadStagingProtected,
+      nowMs: nowMs,
+    );
+  }
+
+  void _discardUploadStagingForDispose() {
+    for (final record in _records.values.toList(growable: false)) {
+      if (record.direction != IosTransferDirection.upload) continue;
+      unawaited(_deleteUploadStagingIfUnprotected(record.source));
+    }
+  }
+
+  bool _isDownloadStagingReferenced(String temporaryPath) {
+    final normalized = p.normalize(p.absolute(temporaryPath));
+    for (final queue in _liveQueues) {
+      for (final record in queue._records.values) {
+        if (record.direction != IosTransferDirection.download) continue;
+        if (record.status != IosTransferStatus.inProgress) continue;
+        final path = record.temporaryPath;
+        if (path == null) continue;
+        if (p.normalize(p.absolute(path)) == normalized) return true;
+      }
+    }
+    return false;
+  }
+
+  Future<void> _deleteDownloadStagingIfUnreferenced(
+    String temporaryPath,
+  ) async {
+    if (_isDownloadStagingReferenced(temporaryPath)) return;
+    await _deleteDownloadStaging(temporaryPath);
   }
 
   Future<void> _finishDownload(int jobId) async {
@@ -652,8 +1255,7 @@ class IosTransferQueue extends ChangeNotifier {
       await _runInJobBoundary(jobId, () async {
         final current = _records[jobId];
         final temporaryPath = current?.temporaryPath;
-        if (_disposed ||
-            current == null ||
+        if (current == null ||
             temporaryPath == null ||
             current.status != IosTransferStatus.inProgress ||
             !current.finalizing ||
@@ -665,8 +1267,7 @@ class IosTransferQueue extends ChangeNotifier {
           return;
         }
         final latestBeforePublish = _records[jobId];
-        if (_disposed ||
-            latestBeforePublish == null ||
+        if (latestBeforePublish == null ||
             latestBeforePublish.status != IosTransferStatus.inProgress ||
             !latestBeforePublish.finalizing) {
           publishLease.release();
@@ -685,18 +1286,17 @@ class IosTransferQueue extends ChangeNotifier {
           preserveStaging =
               error is IosExclusivePublishException &&
               error.isRecoverableConflict;
-          if (!_disposed) {
-            final latest = _records[jobId];
-            if (latest != null &&
-                latest.status == IosTransferStatus.inProgress &&
-                latest.finalizing) {
-              _records[jobId] = latest.copyWith(
-                status: IosTransferStatus.failed,
-                error: '保存下载文件失败：$error',
-                finalizing: false,
-              );
-              _notify();
-            }
+          final latest = _records[jobId];
+          if (latest != null &&
+              latest.status == IosTransferStatus.inProgress &&
+              latest.finalizing) {
+            _records[jobId] = latest.copyWith(
+              status: IosTransferStatus.failed,
+              error: '保存下载文件失败：$error',
+              finalizing: false,
+              cancelRequested: false,
+            );
+            _notify();
           }
           IosDownloadJobRegistry.unregister(jobId, ownerToken: this);
           if (!preserveStaging) {
@@ -707,7 +1307,6 @@ class IosTransferQueue extends ChangeNotifier {
           publishLease.release();
         }
 
-        if (_disposed) return;
         final latest = _records[jobId];
         if (latest == null ||
             latest.status != IosTransferStatus.inProgress ||
@@ -721,6 +1320,7 @@ class IosTransferQueue extends ChangeNotifier {
           fileIdentity: published.identity,
           finalizing: false,
           publishCompleted: true,
+          cancelRequested: false,
         );
         IosDownloadJobRegistry.unregister(jobId, ownerToken: this);
         _notify();
@@ -728,30 +1328,8 @@ class IosTransferQueue extends ChangeNotifier {
       });
     } finally {
       _queuedDownloadCommits.remove(jobId);
+      _syncLiveQueueRegistration();
     }
-  }
-
-  Future<void> cancelJobById(int jobId) async {
-    await _runInJobBoundary(jobId, () async {
-      final current = _records[jobId];
-      if (current == null || current.status != IosTransferStatus.inProgress) {
-        return;
-      }
-      _records[jobId] = current.copyWith(
-        status: IosTransferStatus.cancelled,
-        finalizing: false,
-      );
-      IosDownloadJobRegistry.unregister(jobId, ownerToken: this);
-      _notify();
-      final temporaryPath = current.temporaryPath;
-      if (temporaryPath != null) {
-        await _deleteDownloadStaging(temporaryPath);
-      }
-      if (current.direction == IosTransferDirection.upload) {
-        await IosTransferStorage.deleteUploadStagingFile(current.source);
-      }
-      await _cancelJob(jobId);
-    });
   }
 
   Future<void> _runInJobBoundary(
@@ -777,7 +1355,7 @@ class IosTransferQueue extends ChangeNotifier {
     String desiredPath,
   ) async {
     final operations = IosManagedFileOperations.shared;
-    while (!_disposed) {
+    while (true) {
       final lease = operations.beginPublish(desiredPath);
       if (lease != null) return lease;
       final retry = Completer<void>();
@@ -789,15 +1367,11 @@ class IosTransferQueue extends ChangeNotifier {
       try {
         final second = operations.beginPublish(desiredPath);
         if (second != null) return second;
-        await Future.any<void>([
-          retry.future,
-          _disposeSignal.future,
-        ]);
+        await retry.future;
       } finally {
         operations.removeListener(onChanged);
       }
     }
-    return null;
   }
 
   Future<void> _deleteDownloadStaging(String temporaryPath) async {
@@ -943,15 +1517,58 @@ class IosTransferQueue extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  /// Settles transfers that can no longer receive events because their session
+  /// closed, then releases listeners and cleans up orphaned staging copies that
+  /// are not referenced by another live session.
+  void onSessionClosed() {
+    if (_sessionClosed) return;
+    _sessionClosed = true;
+    _closing = true;
+    _jobController?.unregisterIosTransferCancelCoordinator(this);
+    var changed = false;
+    for (final record in _records.values.toList(growable: false)) {
+      if (record.status != IosTransferStatus.inProgress) continue;
+      if (_isProtectedInFlight(record)) continue;
+      _records[record.jobId] = record.copyWith(
+        status: IosTransferStatus.cancelled,
+        finalizing: false,
+        cancelRequested: false,
+      );
+      IosDownloadJobRegistry.unregister(record.jobId, ownerToken: this);
+      changed = true;
+    }
+    if (changed) _notify();
+    for (final record in _records.values.toList(growable: false)) {
+      if (record.status == IosTransferStatus.inProgress) continue;
+      final retryable = record.direction == IosTransferDirection.upload &&
+          record.status == IosTransferStatus.failed &&
+          record.destination != null &&
+          record.destination!.isNotEmpty;
+      if (retryable) continue;
+      _cleanupTerminalStaging(record);
+    }
+    _syncLiveQueueRegistration();
+  }
+
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
-    IosDownloadJobRegistry.unregisterOwnedBy(this);
-    if (!_disposeSignal.isCompleted) {
-      _disposeSignal.complete();
+    _closing = true;
+    _jobController?.unregisterIosTransferCancelCoordinator(this);
+    final protectedRecords =
+        _records.values.where(_isProtectedInFlight).toList(growable: false);
+    if (protectedRecords.isEmpty) {
+      IosDownloadJobRegistry.unregisterOwnedBy(this);
+    } else {
+      for (final record in _records.values) {
+        if (!_isProtectedInFlight(record)) {
+          IosDownloadJobRegistry.unregister(record.jobId, ownerToken: this);
+        }
+      }
     }
-    unawaited(_jobSubscription?.cancel());
-    unawaited(_managedChanges.cancel());
+    _discardUploadStagingForDispose();
+    _syncLiveQueueRegistration();
     super.dispose();
   }
 }
@@ -1240,7 +1857,14 @@ class IosTransferStorage {
     );
     await stagingDirectory.create(recursive: true);
     final destination = p.join(stagingDirectory.path, safeName);
-    await source.copy(destination);
+    try {
+      await source.copy(destination);
+    } catch (_) {
+      try {
+        await stagingDirectory.delete(recursive: true);
+      } catch (_) {}
+      rethrow;
+    }
     return destination;
   }
 
@@ -1569,25 +2193,137 @@ class IosTransferStorage {
       !name.contains('/') &&
       !name.contains('\x00');
 
-  static Future<void> deleteUploadStagingFile(String sourcePath) async {
+  static bool isUploadStagingPath(String path) {
+    final segments = p.split(p.normalize(p.absolute(path)));
+    for (var index = 1; index < segments.length; index++) {
+      if (segments[index - 1] == 'RustDeskTransferStaging' &&
+          segments[index] == 'uploads') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static Future<void> deleteUploadStagingFile(
+    String sourcePath, {
+    bool Function(String normalizedPath)? isProtected,
+  }) async {
+    if (!isUploadStagingPath(sourcePath)) return;
+    bool protectedNow(String path) => isProtected?.call(path) ?? false;
+    try {
+      final earlyPath = p.normalize(p.absolute(sourcePath));
+      if (protectedNow(earlyPath)) return;
+      final support = await getApplicationSupportDirectory();
+      final uploadRoot = p.normalize(
+        p.join(support.path, 'RustDeskTransferStaging', 'uploads'),
+      );
+      final stagedPath = earlyPath;
+      if (!p.isWithin(uploadRoot, stagedPath)) return;
+      if (protectedNow(stagedPath)) return;
+      final staged = File(stagedPath);
+      if (await staged.exists()) {
+        if (protectedNow(stagedPath)) return;
+        await staged.delete();
+      }
+      final parent = staged.parent;
+      if (p.isWithin(uploadRoot, parent.path) && await parent.exists()) {
+        try {
+          if (await parent.list(followLinks: false).isEmpty &&
+              !protectedNow(stagedPath)) {
+            await parent.delete();
+          }
+        } on FileSystemException {
+          // Another cleanup may have removed the directory concurrently.
+        }
+      }
+    } catch (error) {
+      debugPrint('Failed to remove upload staging $sourcePath: $error');
+    }
+  }
+
+  static const Duration uploadStagingMaxAge = Duration(hours: 24);
+
+  static Future<void> discardUploadStagingFiles(Iterable<String> paths) async {
+    for (final path in paths.toList(growable: false)) {
+      await deleteUploadStagingFile(path);
+    }
+  }
+
+  /// Deletes upload staging copies older than [uploadStagingMaxAge], skipping
+  /// paths still referenced by active tasks or valid retries.
+  static Future<int> cleanupExpiredUploadStaging({
+    Set<String> protectedPaths = const <String>{},
+    bool Function(String normalizedPath)? isProtected,
+    int? nowMs,
+  }) async {
     try {
       final support = await getApplicationSupportDirectory();
       final uploadRoot = p.normalize(
         p.join(support.path, 'RustDeskTransferStaging', 'uploads'),
       );
-      final stagedPath = p.normalize(p.absolute(sourcePath));
-      if (!p.isWithin(uploadRoot, stagedPath)) return;
-      final staged = File(stagedPath);
-      if (await staged.exists()) {
-        await staged.delete();
+      final root = Directory(uploadRoot);
+      if (!await root.exists()) return 0;
+      final protectedNormalized = <String>{
+        for (final path in protectedPaths) p.normalize(p.absolute(path)),
+      };
+      bool protectedNow(String normalizedPath) =>
+          protectedNormalized.contains(normalizedPath) ||
+          (isProtected?.call(normalizedPath) ?? false);
+      final cutoff = (nowMs ?? DateTime.now().millisecondsSinceEpoch) -
+          uploadStagingMaxAge.inMilliseconds;
+      final directoriesToCheck = <String>{};
+      var removed = 0;
+      await for (final entity in root.list(recursive: true, followLinks: false)) {
+        if (entity is Directory) {
+          try {
+            final stat = await entity.stat();
+            if (stat.modified.millisecondsSinceEpoch < cutoff) {
+              directoriesToCheck.add(entity.path);
+            }
+          } catch (error) {
+            debugPrint(
+              'Failed to inspect upload staging directory ${entity.path}: $error',
+            );
+          }
+          continue;
+        }
+        if (entity is! File) continue;
+        final normalized = p.normalize(p.absolute(entity.path));
+        if (protectedNow(normalized)) continue;
+        try {
+          final stat = await entity.stat();
+          if (stat.modified.millisecondsSinceEpoch >= cutoff) continue;
+          if (protectedNow(normalized)) continue;
+          await entity.delete();
+          removed++;
+          directoriesToCheck.add(entity.parent.path);
+        } catch (error) {
+          debugPrint(
+            'Failed to remove expired upload staging ${entity.path}: $error',
+          );
+        }
       }
-      final parent = staged.parent;
-      if (p.isWithin(uploadRoot, parent.path) &&
-          await parent.list(followLinks: false).isEmpty) {
-        await parent.delete();
+      final directories = directoriesToCheck.toList(growable: false)
+        ..sort((a, b) => b.length.compareTo(a.length));
+      for (final path in directories) {
+        if (!p.isWithin(uploadRoot, path)) continue;
+        if (protectedNow(path)) continue;
+        final directory = Directory(path);
+        try {
+          if (await directory.exists() &&
+              await directory.list(followLinks: false).isEmpty) {
+            await directory.delete();
+          }
+        } catch (error) {
+          debugPrint(
+            'Failed to remove empty upload staging directory $path: $error',
+          );
+        }
       }
+      return removed;
     } catch (error) {
-      debugPrint('Failed to remove upload staging $sourcePath: $error');
+      debugPrint('Failed to clean expired upload staging: $error');
+      return 0;
     }
   }
 }
@@ -1835,37 +2571,49 @@ Future<int> dispatchIosDownloadBatch<T>(
     void Function() markSubmitted,
   ) send,
   required void Function(T job, Object error) onError,
+  int Function(T job)? sessionGenerationOf,
+  int Function(T job)? rustRoundOf,
 }) async {
   var started = 0;
   for (var index = 0; index < jobs.length; index++) {
     final job = jobs[index];
-    if (!queue.canDispatch(jobIdOf(job))) {
-      for (final pending in jobs.skip(index)) {
-        IosDownloadJobRegistry.unregister(
-          jobIdOf(pending),
-          ownerToken: queue,
-        );
-        jobController.updateJobStatus(
-          jobIdOf(pending),
-          error: '下载队列已关闭；已取消本次下载',
-        );
-        await IosTransferStorage.discardDownloadStaging(
-          temporaryPathOf(pending),
-        );
+    final jobId = jobIdOf(job);
+    if (!queue.canDispatch(jobId)) {
+      if (queue.isClosing) {
+        for (final pending in jobs.skip(index)) {
+          IosDownloadJobRegistry.unregister(
+            jobIdOf(pending),
+            ownerToken: queue,
+          );
+          jobController.updateJobStatus(
+            jobIdOf(pending),
+            error: '下载队列已关闭；已取消本次下载',
+          );
+          await IosTransferStorage.discardDownloadStaging(
+            temporaryPathOf(pending),
+          );
+        }
       }
-      break;
+      continue;
     }
     var submitted = false;
     try {
-      await send(job, () {
-        submitted = true;
-      });
-      started++;
+      final record = queue.recordFor(jobId);
+      final dispatched = await queue.dispatchJob(
+        sessionGeneration:
+            sessionGenerationOf?.call(job) ?? record?.sessionGeneration ?? 0,
+        rustRound: rustRoundOf?.call(job) ?? record?.rustRound ?? 0,
+        jobId: jobId,
+        send: () => send(job, () {
+          submitted = true;
+        }),
+      );
+      if (dispatched) started++;
     } catch (error) {
       onError(job, error);
       if (!submitted) {
         IosDownloadJobRegistry.unregister(
-          jobIdOf(job),
+          jobId,
           ownerToken: queue,
         );
         await IosTransferStorage.discardDownloadStaging(

@@ -376,6 +376,7 @@ class _FileManagerPageState extends State<FileManagerPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && isIOS) {
+      unawaited(IosTransferQueue.cleanupExpiredUploadStaging());
       unawaited(_reconcileIosManagedDownloads());
       final controller = model.localController;
       if (_isManagedDownloadsPath(controller.directory.value.path)) {
@@ -386,6 +387,7 @@ class _FileManagerPageState extends State<FileManagerPage>
 
   void _startSessionTeardown() {
     if (_sessionTeardownFuture != null) return;
+    _iosTransferQueue?.onSessionClosed();
     final closingSessionId = gFFI.sessionId;
     final closingGeneration = _sessionGeneration;
     final registered = _sessionRegistered;
@@ -973,6 +975,8 @@ class _FileManagerPageState extends State<FileManagerPage>
         destination: destination,
         isDirectory: source.isDirectory,
         totalBytes: source.size,
+        sessionGeneration: sessionGen,
+        rustRound: startRustRound,
       );
       jobs.add((source: source, jobId: jobId, target: target));
     }
@@ -987,20 +991,22 @@ class _FileManagerPageState extends State<FileManagerPage>
             gFFI.ffiModel.rustConnectionRound != startRustRound) {
           throw StateError('会话或连接已变更');
         }
-        if (!queue.canDispatch(job.jobId)) {
-          continue;
-        }
-        await bind.sessionSendFiles(
-          sessionId: gFFI.sessionId,
-          actId: job.jobId,
-          path: job.source.path,
-          to: job.target,
-          fileNum: 0,
-          includeHidden: showHidden,
-          isRemote: false,
-          isDir: job.source.isDirectory,
+        final dispatched = await queue.dispatchJob(
+          sessionGeneration: sessionGen,
+          rustRound: startRustRound,
+          jobId: job.jobId,
+          send: () => bind.sessionSendFiles(
+            sessionId: gFFI.sessionId,
+            actId: job.jobId,
+            path: job.source.path,
+            to: job.target,
+            fileNum: 0,
+            includeHidden: showHidden,
+            isRemote: false,
+            isDir: job.source.isDirectory,
+          ),
         );
-        started++;
+        if (dispatched) started++;
       } catch (error) {
         debugPrint('Failed to send ${job.source.name}: $error');
         model.jobController.updateJobStatus(
@@ -1061,6 +1067,8 @@ class _FileManagerPageState extends State<FileManagerPage>
           totalBytes: source.size,
           temporaryPath: temporaryPath,
           isDirectory: source.isDirectory,
+          sessionGeneration: sessionGen,
+          rustRound: startRustRound,
         );
         if (!registered) {
           await IosTransferStorage.discardDownloadStaging(temporaryPath);
@@ -1068,7 +1076,7 @@ class _FileManagerPageState extends State<FileManagerPage>
             jobId,
             error: '下载队列已关闭；已取消本次下载',
           );
-          if (queue.isDisposed) {
+          if (queue.isClosing) {
             for (final pending in jobs) {
               await IosTransferStorage.discardDownloadStaging(
                 pending.temporaryPath,
@@ -1109,6 +1117,8 @@ class _FileManagerPageState extends State<FileManagerPage>
       jobs: jobs,
       jobIdOf: (job) => job.jobId,
       temporaryPathOf: (job) => job.temporaryPath,
+      sessionGenerationOf: (_) => sessionGen,
+      rustRoundOf: (_) => startRustRound,
       send: (job, markSubmitted) async {
         if (gFFI.closed ||
             gFFI.sessionGeneration != sessionGen ||

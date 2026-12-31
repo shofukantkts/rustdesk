@@ -3828,7 +3828,12 @@ private final class IosDocumentPickerBridge: NSObject,
           url.lastPathComponent,
           isDirectory: false
         )
-        try fileManager.copyItem(at: url, to: stagedURL)
+        do {
+          try fileManager.copyItem(at: url, to: stagedURL)
+        } catch {
+          try? fileManager.removeItem(at: directory)
+          throw error
+        }
         let attributes = try? fileManager.attributesOfItem(
           atPath: stagedURL.path
         )

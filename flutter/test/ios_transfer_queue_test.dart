@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -33,6 +34,136 @@ JobProgress _transferJob({
     ..fileName = 'file-$id.bin';
 }
 
+void _emitTransferTerminal(
+  JobController controller,
+  int id, {
+  JobState state = JobState.error,
+  String err = 'cancel',
+}) {
+  final job = controller.jobTable.firstWhere((job) => job.id == id);
+  job.state = state;
+  job.err = err;
+  controller.jobTable.refresh();
+}
+
+Future<void> _waitForFileGone(String path) async {
+  for (var i = 0; i < 100 && await File(path).exists(); i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+}
+
+class _RestoreRecordingJobController extends JobController {
+  _RestoreRecordingJobController(
+    GetSessionID getSessionID,
+    GetDialogManager getDialogManager, {
+    int Function()? currentSessionGeneration,
+    int Function()? currentRustRound,
+  }) : super(
+          getSessionID,
+          getDialogManager,
+          currentSessionGeneration: currentSessionGeneration,
+          currentRustRound: currentRustRound,
+        );
+
+  final added = <int>[];
+  final resumed = <int>[];
+  final cancelled = <int>[];
+  final cancelRequests = <int>[];
+  Future<void> Function(int actId)? onAdd;
+  Future<void> Function(int actId)? onCancelRequest;
+
+  @override
+  Future<void> restoreAddJob({
+    required bool isRemote,
+    required bool includeHidden,
+    required int actId,
+    required String path,
+    required String to,
+    required int fileNum,
+  }) async {
+    added.add(actId);
+    final hook = onAdd;
+    if (hook != null) await hook(actId);
+  }
+
+  @override
+  Future<void> restoreResumeJob({
+    required int actId,
+    required bool isRemote,
+  }) async {
+    resumed.add(actId);
+  }
+
+  @override
+  Future<void> restoreCancelJob({required int actId}) async {
+    cancelled.add(actId);
+  }
+
+  @override
+  Future<void> requestCancelJob(int id) async {
+    cancelRequests.add(id);
+    final hook = onCancelRequest;
+    if (hook != null) await hook(id);
+  }
+}
+
+class _RestoreSerialJobController extends JobController {
+  _RestoreSerialJobController(
+    super.getSessionID,
+    super.getDialogManager,
+  );
+
+  final events = <String>[];
+  final addStarted = Completer<void>();
+  final addGate = Completer<void>();
+
+  @override
+  Future<void> sendRestoreAddJob({
+    required bool isRemote,
+    required bool includeHidden,
+    required int actId,
+    required String path,
+    required String to,
+    required int fileNum,
+  }) async {
+    events.add('add:$actId');
+    if (!addStarted.isCompleted) addStarted.complete();
+    await addGate.future;
+    events.add('add-return:$actId');
+  }
+
+  @override
+  Future<void> sendSessionCancelJob({required int actId}) async {
+    events.add('cancel:$actId');
+  }
+}
+
+Future<({Directory root, Directory support, Directory documents})>
+    _enableStagingDirectories() async {
+  final root = await Directory.systemTemp.createTemp('ios_staging_fixture_');
+  const channel = MethodChannel('plugins.flutter.io/path_provider');
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final support = Directory(p.join(root.path, 'support'));
+  final documents = Directory(p.join(root.path, 'documents'));
+  await support.create(recursive: true);
+  await documents.create(recursive: true);
+  messenger.setMockMethodCallHandler(channel, (call) async {
+    switch (call.method) {
+      case 'getApplicationDocumentsDirectory':
+        return documents.path;
+      case 'getApplicationSupportDirectory':
+        return support.path;
+    }
+    return null;
+  });
+  addTearDown(() async {
+    messenger.setMockMethodCallHandler(channel, null);
+    await root.delete(recursive: true);
+  });
+  return (root: root, support: support, documents: documents);
+}
+
 const _identity = IosFileIdentity(
   device: 1,
   inode: 42,
@@ -40,6 +171,18 @@ const _identity = IosFileIdentity(
   mtimeSec: 1700000000,
   mtimeNsec: 123456789,
 );
+
+Future<String> _stageUploadFixture(String name) async {
+  final externalDir = await Directory.systemTemp.createTemp('ios_external_');
+  addTearDown(() async {
+    if (await externalDir.exists()) {
+      await externalDir.delete(recursive: true);
+    }
+  });
+  final external = File(p.join(externalDir.path, name));
+  await external.writeAsString('data');
+  return IosTransferStorage.stagePickedFile(external.path, name);
+}
 
 Future<IosTransferQueue> _queueWithPublishedDownload({
   required String readyPath,
@@ -185,13 +328,15 @@ void main() {
     expect(queue.records.map((record) => record.jobId), [1, 2]);
     expect(
       queue.recordFor(1)?.status,
-      IosTransferStatus.cancelled,
+      IosTransferStatus.inProgress,
     );
+    expect(queue.recordFor(1)?.cancelRequested, isTrue);
     expect(
       queue.recordFor(2)?.status,
       IosTransferStatus.inProgress,
     );
 
+    _emitTransferTerminal(controller, 1);
     first
       ..state = JobState.done
       ..finishedSize = 100;
@@ -1666,5 +1811,1628 @@ void main() {
       messenger.setMockMethodCallHandler(channel, null);
       await root.delete(recursive: true);
     }
+  });
+
+  group('iOS transfer dispatch and cancel coordination', () {
+    test('cancel before dispatch blocks FFI dispatch and cleans staging',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final sent = <int>[];
+      final events = <String>[];
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          sent.add(jobId);
+          events.add('cancel:$jobId');
+        },
+      );
+      final external = File(p.join(
+        (await Directory.systemTemp.createTemp('ios_external_')).path,
+        'external.bin',
+      ));
+      addTearDown(() async {
+        if (await external.parent.exists()) {
+          await external.parent.delete(recursive: true);
+        }
+      });
+      await external.writeAsString('data');
+      final staged =
+          await IosTransferStorage.stagePickedFile(external.path, 'first.bin');
+      expect(await File(staged).exists(), isTrue);
+
+      controller.jobTable.add(_transferJob(id: 401, totalSize: 4));
+      expect(
+        queue.registerJob(
+          jobId: 401,
+          direction: IosTransferDirection.upload,
+          fileName: 'first.bin',
+          source: staged,
+          target: '/remote/first.bin',
+          destination: '/remote',
+          batchId: 1,
+          totalBytes: 4,
+          sessionGeneration: 3,
+          rustRound: 2,
+        ),
+        isTrue,
+      );
+
+      await queue.cancelJobById(401);
+      expect(queue.recordFor(401)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(401)?.cancelRequested, isTrue);
+      expect(sent, [401]);
+      expect(events, ['cancel:401']);
+      expect(await File(staged).exists(), isTrue);
+
+      var dispatchCalls = 0;
+      final dispatched = await queue.dispatchJob(
+        sessionGeneration: 3,
+        rustRound: 2,
+        jobId: 401,
+        send: () async {
+          dispatchCalls++;
+        },
+      );
+      expect(dispatched, isFalse);
+      expect(dispatchCalls, 0);
+
+      _emitTransferTerminal(controller, 401);
+      expect(queue.recordFor(401)?.status, IosTransferStatus.cancelled);
+      expect(queue.recordFor(401)?.cancelRequested, isFalse);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      queue.dispose();
+    });
+
+    test('cancel during in-flight dispatch waits before sessionCancelJob',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final events = <String>[];
+      final dispatchStarted = Completer<void>();
+      final dispatchGate = Completer<void>();
+      final externalDir =
+          await Directory.systemTemp.createTemp('ios_external_');
+      addTearDown(() => externalDir.delete(recursive: true));
+      final external = File(p.join(externalDir.path, 'second.bin'));
+      await external.writeAsString('data');
+      final staged =
+          await IosTransferStorage.stagePickedFile(external.path, 'second.bin');
+
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          events.add('cancel:$jobId');
+          events.add('staging-exists:${await File(staged).exists()}');
+        },
+      );
+      controller.jobTable.add(_transferJob(id: 402, totalSize: 4));
+      expect(
+        queue.registerJob(
+          jobId: 402,
+          direction: IosTransferDirection.upload,
+          fileName: 'second.bin',
+          source: staged,
+          target: '/remote/second.bin',
+          destination: '/remote',
+          batchId: 1,
+          totalBytes: 4,
+          sessionGeneration: 7,
+          rustRound: 5,
+        ),
+        isTrue,
+      );
+
+      final dispatchFuture = queue.dispatchJob(
+        sessionGeneration: 7,
+        rustRound: 5,
+        jobId: 402,
+        send: () async {
+          events.add('dispatch-enter');
+          dispatchStarted.complete();
+          await dispatchGate.future;
+          events.add('dispatch-return');
+        },
+      );
+      await dispatchStarted.future;
+
+      final cancelFuture = queue.cancelJobById(402);
+      expect(queue.recordFor(402)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(402)?.cancelRequested, isTrue);
+      await pumpEventQueue();
+      expect(events, ['dispatch-enter']);
+      expect(await File(staged).exists(), isTrue);
+
+      dispatchGate.complete();
+      expect(await dispatchFuture, isTrue);
+      await cancelFuture;
+      expect(
+        events,
+        [
+          'dispatch-enter',
+          'dispatch-return',
+          'cancel:402',
+          'staging-exists:true',
+        ],
+      );
+      // Submitting the cancel request is not a terminal state.
+      expect(await File(staged).exists(), isTrue);
+      expect(queue.recordFor(402)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(402)?.cancelRequested, isTrue);
+
+      _emitTransferTerminal(controller, 402);
+      expect(queue.recordFor(402)?.status, IosTransferStatus.cancelled);
+      expect(queue.recordFor(402)?.cancelRequested, isFalse);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      queue.dispose();
+    });
+
+    test('cancel after dispatch returns submits cancel immediately', () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final events = <String>[];
+      final externalDir =
+          await Directory.systemTemp.createTemp('ios_external_');
+      addTearDown(() => externalDir.delete(recursive: true));
+      final external = File(p.join(externalDir.path, 'third.bin'));
+      await external.writeAsString('data');
+      final staged =
+          await IosTransferStorage.stagePickedFile(external.path, 'third.bin');
+
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          events.add('cancel:$jobId');
+        },
+      );
+      controller.jobTable.add(_transferJob(id: 403, totalSize: 4));
+      queue.registerJob(
+        jobId: 403,
+        direction: IosTransferDirection.upload,
+        fileName: 'third.bin',
+        source: staged,
+        target: '/remote/third.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 8,
+        rustRound: 6,
+      );
+
+      final dispatched = await queue.dispatchJob(
+        sessionGeneration: 8,
+        rustRound: 6,
+        jobId: 403,
+        send: () async {
+          events.add('dispatch');
+        },
+      );
+      expect(dispatched, isTrue);
+      await queue.cancelJobById(403);
+      expect(events, ['dispatch', 'cancel:403']);
+      expect(queue.recordFor(403)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(403)?.cancelRequested, isTrue);
+      expect(await File(staged).exists(), isTrue);
+
+      _emitTransferTerminal(controller, 403);
+      expect(queue.recordFor(403)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      queue.dispose();
+    });
+
+    test('cancel during download dispatch cleans staging after dispatch',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final events = <String>[];
+      final dispatchStarted = Completer<void>();
+      final dispatchGate = Completer<void>();
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          events.add('cancel:$jobId');
+        },
+      );
+      controller.jobTable.add(_transferJob(id: 404, totalSize: 4));
+      final destination =
+          await IosTransferStorage.prepareDownload(404, 'download.bin');
+      final stagingFile = File(destination.temporaryPath);
+      await stagingFile.writeAsString('data');
+      expect(
+        queue.registerJob(
+          jobId: 404,
+          direction: IosTransferDirection.download,
+          fileName: destination.fileName,
+          source: '/remote/download.bin',
+          target: destination.targetPath,
+          batchId: 1,
+          totalBytes: 4,
+          temporaryPath: destination.temporaryPath,
+          sessionGeneration: 9,
+          rustRound: 3,
+        ),
+        isTrue,
+      );
+
+      final dispatchFuture = queue.dispatchJob(
+        sessionGeneration: 9,
+        rustRound: 3,
+        jobId: 404,
+        send: () async {
+          events.add('dispatch-enter');
+          dispatchStarted.complete();
+          await dispatchGate.future;
+          events.add('dispatch-return');
+        },
+      );
+      await dispatchStarted.future;
+      final cancelFuture = queue.cancelJobById(404);
+      expect(queue.recordFor(404)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(404)?.cancelRequested, isTrue);
+      await pumpEventQueue();
+      expect(events, ['dispatch-enter']);
+      expect(await stagingFile.exists(), isTrue);
+
+      dispatchGate.complete();
+      expect(await dispatchFuture, isTrue);
+      await cancelFuture;
+      expect(events, ['dispatch-enter', 'dispatch-return', 'cancel:404']);
+      expect(await stagingFile.exists(), isTrue);
+      expect(queue.recordFor(404)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(404)?.cancelRequested, isTrue);
+
+      _emitTransferTerminal(controller, 404);
+      expect(queue.recordFor(404)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(destination.temporaryPath);
+      expect(await stagingFile.exists(), isFalse);
+      queue.dispose();
+    });
+
+    test('batch download dispatch skips a cancelled queued job', () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (_) async {},
+      );
+      final jobs = <({int jobId, String temporaryPath})>[];
+      for (final jobId in [601, 602]) {
+        controller.jobTable.add(_transferJob(id: jobId, totalSize: 4));
+        final destination =
+            await IosTransferStorage.prepareDownload(jobId, 'file-$jobId.bin');
+        await File(destination.temporaryPath).writeAsString('pending');
+        expect(
+          queue.registerJob(
+            jobId: jobId,
+            direction: IosTransferDirection.download,
+            fileName: destination.fileName,
+            source: '/remote/file-$jobId.bin',
+            target: destination.targetPath,
+            batchId: 20,
+            totalBytes: 4,
+            temporaryPath: destination.temporaryPath,
+            sessionGeneration: 4,
+            rustRound: 2,
+          ),
+          isTrue,
+        );
+        jobs.add((jobId: jobId, temporaryPath: destination.temporaryPath));
+      }
+      await queue.cancelJobById(601);
+      expect(queue.recordFor(601)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(601)?.cancelRequested, isTrue);
+      expect(await File(jobs.first.temporaryPath).exists(), isTrue);
+      _emitTransferTerminal(controller, 601);
+      expect(queue.recordFor(601)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(jobs.first.temporaryPath);
+      expect(await File(jobs.first.temporaryPath).exists(), isFalse);
+
+      final sent = <int>[];
+      final started = await dispatchIosDownloadBatch(
+        queue,
+        jobController: controller,
+        jobs: jobs,
+        jobIdOf: (job) => job.jobId,
+        temporaryPathOf: (job) => job.temporaryPath,
+        sessionGenerationOf: (_) => 4,
+        rustRoundOf: (_) => 2,
+        send: (job, markSubmitted) async {
+          markSubmitted();
+          sent.add(job.jobId);
+        },
+        onError: (_, __) {},
+      );
+      expect(started, 1);
+      expect(sent, [602]);
+      queue.dispose();
+    });
+
+    test('retry allocates a new job id and keeps the original destination',
+        () async {
+      final controller = _controller();
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (_) async {},
+      );
+      final failedJob = _transferJob(id: 410, state: JobState.error, totalSize: 4)
+        ..err = 'network';
+      controller.jobTable.add(failedJob);
+      queue.registerJob(
+        jobId: 410,
+        direction: IosTransferDirection.upload,
+        fileName: 'retry.bin',
+        source: '/staged/retry.bin',
+        target: '/remote/original/retry.bin',
+        destination: '/remote/original',
+        batchId: 12,
+        totalBytes: 4,
+        sessionGeneration: 2,
+        rustRound: 1,
+      );
+      queue.syncFromJobController();
+      expect(queue.recordFor(410)?.status, IosTransferStatus.failed);
+
+      final retryId = controller.addTransferJob(
+        Entry()
+          ..name = 'retry.bin'
+          ..path = '/staged/retry.bin'
+          ..size = 4
+          ..entryType = 4,
+        false,
+      );
+      expect(retryId, isNot(410));
+      final failed = queue.recordFor(410)!;
+      queue.removeRecord(410);
+      expect(
+        queue.registerJob(
+          jobId: retryId,
+          direction: IosTransferDirection.upload,
+          fileName: 'retry.bin',
+          source: '/staged/retry.bin',
+          target: failed.target,
+          destination: failed.destination,
+          batchId: failed.batchId,
+          totalBytes: 4,
+          sessionGeneration: 2,
+          rustRound: 1,
+        ),
+        isTrue,
+      );
+      expect(queue.recordFor(retryId)?.destination, '/remote/original');
+      expect(queue.recordFor(410), isNull);
+      var sent = false;
+      final dispatched = await queue.dispatchJob(
+        sessionGeneration: 2,
+        rustRound: 1,
+        jobId: retryId,
+        send: () async {
+          sent = true;
+        },
+      );
+      expect(dispatched, isTrue);
+      expect(sent, isTrue);
+      queue.dispose();
+    });
+
+    test('new round cannot reuse an actId while an old cancel is in flight',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final events = <String>[];
+      final dispatchStarted = Completer<void>();
+      final dispatchGate = Completer<void>();
+      final stagedA = await _stageUploadFixture('round-a.bin');
+      final stagedB = await _stageUploadFixture('round-b.bin');
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          events.add('cancel:$jobId');
+        },
+      );
+      controller.jobTable.add(_transferJob(id: 501, totalSize: 4));
+      expect(
+        queue.registerJob(
+          jobId: 501,
+          direction: IosTransferDirection.upload,
+          fileName: 'round-a.bin',
+          source: stagedA,
+          target: '/remote/round-a.bin',
+          destination: '/remote',
+          batchId: 1,
+          totalBytes: 4,
+          sessionGeneration: 1,
+          rustRound: 1,
+        ),
+        isTrue,
+      );
+      final dispatchFuture = queue.dispatchJob(
+        sessionGeneration: 1,
+        rustRound: 1,
+        jobId: 501,
+        send: () async {
+          events.add('dispatch@1');
+          dispatchStarted.complete();
+          await dispatchGate.future;
+          events.add('dispatch@1:return');
+        },
+      );
+      await dispatchStarted.future;
+
+      final cancelFuture = queue.cancelJobById(501);
+      expect(queue.recordFor(501)?.rustRound, 1);
+      expect(queue.recordFor(501)?.cancelRequested, isTrue);
+      expect(
+        queue.registerJob(
+          jobId: 501,
+          direction: IosTransferDirection.upload,
+          fileName: 'round-b.bin',
+          source: stagedB,
+          target: '/remote/round-b.bin',
+          destination: '/remote',
+          batchId: 2,
+          totalBytes: 4,
+          sessionGeneration: 2,
+          rustRound: 2,
+        ),
+        isFalse,
+      );
+      expect(queue.recordFor(501)?.rustRound, 1);
+
+      dispatchGate.complete();
+      expect(await dispatchFuture, isTrue);
+      await cancelFuture;
+      expect(events, ['dispatch@1', 'dispatch@1:return', 'cancel:501']);
+      expect(queue.recordFor(501)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(501)?.cancelRequested, isTrue);
+      expect(await File(stagedA).exists(), isTrue);
+
+      _emitTransferTerminal(controller, 501);
+      expect(queue.recordFor(501)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(stagedA);
+      expect(await File(stagedA).exists(), isFalse);
+      final previousJob =
+          controller.jobTable.firstWhere((job) => job.id == 501);
+      previousJob.state = JobState.inProgress;
+      previousJob.err = '';
+      controller.jobTable.refresh();
+
+      expect(
+        queue.registerJob(
+          jobId: 501,
+          direction: IosTransferDirection.upload,
+          fileName: 'round-b.bin',
+          source: stagedB,
+          target: '/remote/round-b.bin',
+          destination: '/remote',
+          batchId: 2,
+          totalBytes: 4,
+          sessionGeneration: 2,
+          rustRound: 2,
+        ),
+        isTrue,
+      );
+      var newRoundDispatched = false;
+      expect(
+        await queue.dispatchJob(
+          sessionGeneration: 2,
+          rustRound: 2,
+          jobId: 501,
+          send: () async {
+            newRoundDispatched = true;
+          },
+        ),
+        isTrue,
+      );
+      expect(newRoundDispatched, isTrue);
+      expect(events, ['dispatch@1', 'dispatch@1:return', 'cancel:501']);
+      expect(queue.recordFor(501)?.rustRound, 2);
+      expect(queue.recordFor(501)?.status, IosTransferStatus.inProgress);
+      expect(await File(stagedA).exists(), isFalse);
+      expect(await File(stagedB).exists(), isTrue);
+      queue.dispose();
+    });
+
+    test('cancel re-check skips an actId no longer owned by its round',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final events = <String>[];
+      final dispatchStarted = Completer<void>();
+      final dispatchGate = Completer<void>();
+      final staged = await _stageUploadFixture('stale-cancel.bin');
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          events.add('cancel:$jobId');
+        },
+      );
+      controller.jobTable.add(_transferJob(id: 502, totalSize: 4));
+      queue.registerJob(
+        jobId: 502,
+        direction: IosTransferDirection.upload,
+        fileName: 'stale-cancel.bin',
+        source: staged,
+        target: '/remote/stale-cancel.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      final dispatchFuture = queue.dispatchJob(
+        sessionGeneration: 1,
+        rustRound: 1,
+        jobId: 502,
+        send: () async {
+          dispatchStarted.complete();
+          await dispatchGate.future;
+        },
+      );
+      await dispatchStarted.future;
+      final cancelFuture = queue.cancelJobById(502);
+      queue.removeRecord(502);
+
+      dispatchGate.complete();
+      await dispatchFuture;
+      await cancelFuture;
+      expect(events, isEmpty);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+
+      final replacement = await _stageUploadFixture('replacement.bin');
+      expect(
+        queue.registerJob(
+          jobId: 502,
+          direction: IosTransferDirection.upload,
+          fileName: 'replacement.bin',
+          source: replacement,
+          target: '/remote/replacement.bin',
+          destination: '/remote',
+          batchId: 2,
+          totalBytes: 4,
+          sessionGeneration: 2,
+          rustRound: 2,
+        ),
+        isTrue,
+      );
+      queue.dispose();
+    });
+
+    test('conflict batch cancel waits for the in-flight dispatch first',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final events = <String>[];
+      final dispatchStarted = Completer<void>();
+      final dispatchGate = Completer<void>();
+      final stagedA = await _stageUploadFixture('conflict-a.bin');
+      final stagedB = await _stageUploadFixture('conflict-b.bin');
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          events.add('cancel:$jobId');
+        },
+      );
+      controller.jobTable.add(_transferJob(id: 601, totalSize: 4));
+      controller.jobTable.add(_transferJob(id: 602, totalSize: 4));
+      queue.registerJob(
+        jobId: 601,
+        direction: IosTransferDirection.upload,
+        fileName: 'conflict-a.bin',
+        source: stagedA,
+        target: '/remote/conflict-a.bin',
+        destination: '/remote',
+        batchId: 9,
+        totalBytes: 4,
+        sessionGeneration: 3,
+        rustRound: 1,
+      );
+      queue.registerJob(
+        jobId: 602,
+        direction: IosTransferDirection.upload,
+        fileName: 'conflict-b.bin',
+        source: stagedB,
+        target: '/remote/conflict-b.bin',
+        destination: '/remote',
+        batchId: 9,
+        totalBytes: 4,
+        sessionGeneration: 3,
+        rustRound: 1,
+      );
+      controller.registerTransferConflictBatch([601, 602]);
+
+      final dispatchFuture = queue.dispatchJob(
+        sessionGeneration: 3,
+        rustRound: 1,
+        jobId: 601,
+        send: () async {
+          events.add('dispatch:601');
+          dispatchStarted.complete();
+          await dispatchGate.future;
+          events.add('dispatch:601:return');
+        },
+      );
+      await dispatchStarted.future;
+
+      final batchCancelFuture = controller.cancelTransferConflictBatch(601);
+      await pumpEventQueue();
+      expect(events, ['dispatch:601']);
+      expect(queue.recordFor(601)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(601)?.cancelRequested, isTrue);
+      expect(
+        controller.jobTable.firstWhere((job) => job.id == 601).state,
+        JobState.inProgress,
+      );
+      expect(await File(stagedA).exists(), isTrue);
+
+      dispatchGate.complete();
+      expect(await dispatchFuture, isTrue);
+      await batchCancelFuture;
+      expect(
+        events,
+        ['dispatch:601', 'dispatch:601:return', 'cancel:601', 'cancel:602'],
+      );
+      expect(queue.recordFor(601)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(602)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(601)?.cancelRequested, isTrue);
+      expect(queue.recordFor(602)?.cancelRequested, isTrue);
+      expect(await File(stagedA).exists(), isTrue);
+      expect(await File(stagedB).exists(), isTrue);
+
+      _emitTransferTerminal(controller, 601);
+      _emitTransferTerminal(controller, 602);
+      expect(queue.recordFor(601)?.status, IosTransferStatus.cancelled);
+      expect(queue.recordFor(602)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(stagedA);
+      await _waitForFileGone(stagedB);
+      expect(await File(stagedA).exists(), isFalse);
+      expect(await File(stagedB).exists(), isFalse);
+      queue.dispose();
+    });
+
+    test('failed cancel stays retryable and keeps upload staging', () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final staged = await _stageUploadFixture('retry-cancel.bin');
+      var attempts = 0;
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          attempts++;
+          if (attempts == 1) {
+            throw StateError('cancel failed');
+          }
+        },
+      );
+      controller.jobTable.add(_transferJob(id: 701, totalSize: 4));
+      queue.registerJob(
+        jobId: 701,
+        direction: IosTransferDirection.upload,
+        fileName: 'retry-cancel.bin',
+        source: staged,
+        target: '/remote/retry-cancel.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      expect(
+        await queue.dispatchJob(
+          sessionGeneration: 1,
+          rustRound: 1,
+          jobId: 701,
+          send: () async {},
+        ),
+        isTrue,
+      );
+
+      await expectLater(queue.cancelJobById(701), throwsStateError);
+      expect(attempts, 1);
+      expect(queue.recordFor(701)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(701)?.cancelRequested, isTrue);
+      expect(queue.canDispatch(701), isFalse);
+      expect(await File(staged).exists(), isTrue);
+      expect(await IosTransferQueue.isUploadStagingProtected(staged), isTrue);
+
+      await queue.cancelJobById(701);
+      expect(attempts, 2);
+      expect(queue.recordFor(701)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(701)?.cancelRequested, isTrue);
+      expect(await File(staged).exists(), isTrue);
+
+      _emitTransferTerminal(controller, 701);
+      expect(queue.recordFor(701)?.status, IosTransferStatus.cancelled);
+      expect(queue.recordFor(701)?.cancelRequested, isFalse);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      queue.dispose();
+    });
+
+    test('failed cancel still settles when a terminal job state arrives',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final staged = await _stageUploadFixture('terminal-cancel.bin');
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          throw StateError('cancel failed');
+        },
+      );
+      controller.jobTable.add(_transferJob(id: 702, totalSize: 4));
+      queue.registerJob(
+        jobId: 702,
+        direction: IosTransferDirection.upload,
+        fileName: 'terminal-cancel.bin',
+        source: staged,
+        target: '/remote/terminal-cancel.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      await queue.dispatchJob(
+        sessionGeneration: 1,
+        rustRound: 1,
+        jobId: 702,
+        send: () async {},
+      );
+      await expectLater(queue.cancelJobById(702), throwsStateError);
+      expect(await File(staged).exists(), isTrue);
+
+      controller.jobTable.firstWhere((job) => job.id == 702)
+        ..state = JobState.error
+        ..err = 'cancel';
+      controller.jobTable.refresh();
+      for (var i = 0; i < 100 && await File(staged).exists(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(queue.recordFor(702)?.status, IosTransferStatus.cancelled);
+      expect(await File(staged).exists(), isFalse);
+      queue.dispose();
+    });
+  });
+
+  group('iOS upload staging ownership', () {
+    test('picker early exit removes copied staging without touching sources',
+        () async {
+      await _enableStagingDirectories();
+      final externalDir =
+          await Directory.systemTemp.createTemp('ios_external_');
+      addTearDown(() => externalDir.delete(recursive: true));
+      final source = File(p.join(externalDir.path, 'photo.jpg'));
+      await source.writeAsString('photo');
+      final staged =
+          await IosTransferStorage.stagePickedFile(source.path, 'photo.jpg');
+      expect(await File(staged).exists(), isTrue);
+
+      await IosTransferStorage.discardUploadStagingFiles(
+        [staged, source.path],
+      );
+
+      expect(await File(staged).exists(), isFalse);
+      expect(await Directory(p.dirname(staged)).exists(), isFalse);
+      expect(await source.exists(), isTrue);
+    });
+
+    test('queue dispose removes upload staging owned by its records',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final externalDir =
+          await Directory.systemTemp.createTemp('ios_external_');
+      addTearDown(() => externalDir.delete(recursive: true));
+      final source = File(p.join(externalDir.path, 'owned.bin'));
+      await source.writeAsString('data');
+      final staged =
+          await IosTransferStorage.stagePickedFile(source.path, 'owned.bin');
+
+      final queue = IosTransferQueue(jobController: controller);
+      controller.jobTable.add(_transferJob(id: 420, totalSize: 4));
+      queue.registerJob(
+        jobId: 420,
+        direction: IosTransferDirection.upload,
+        fileName: 'owned.bin',
+        source: staged,
+        target: '/remote/owned.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+      );
+
+      queue.dispose();
+      for (var i = 0; i < 100 && await File(staged).exists(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+
+      expect(await File(staged).exists(), isFalse);
+      expect(await source.exists(), isTrue);
+    });
+
+    test('24h cleanup skips active and valid retry references', () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final externalDir =
+          await Directory.systemTemp.createTemp('ios_external_');
+      addTearDown(() => externalDir.delete(recursive: true));
+      final source = File(p.join(externalDir.path, 'source.bin'));
+      await source.writeAsString('data');
+
+      final oldOrphan = await IosTransferStorage.stagePickedFile(
+          source.path, 'old-orphan.bin');
+      final oldActive = await IosTransferStorage.stagePickedFile(
+          source.path, 'old-active.bin');
+      final oldRetry = await IosTransferStorage.stagePickedFile(
+          source.path, 'old-retry.bin');
+      final oldInvalidRetry = await IosTransferStorage.stagePickedFile(
+          source.path, 'old-invalid-retry.bin');
+      final fresh = await IosTransferStorage.stagePickedFile(
+          source.path, 'fresh.bin');
+
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final expired = DateTime.fromMillisecondsSinceEpoch(
+          nowMs - Duration(hours: 25).inMilliseconds);
+      for (final path in [oldOrphan, oldActive, oldRetry, oldInvalidRetry]) {
+        await File(path).setLastModified(expired);
+      }
+      await File(fresh).setLastModified(DateTime.fromMillisecondsSinceEpoch(
+          nowMs - Duration(hours: 1).inMilliseconds));
+
+      final queue = IosTransferQueue(jobController: controller);
+      controller.jobTable.add(_transferJob(id: 501, totalSize: 4));
+      queue.registerJob(
+        jobId: 501,
+        direction: IosTransferDirection.upload,
+        fileName: 'old-active.bin',
+        source: oldActive,
+        target: '/remote/a.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+      );
+      final failedJob =
+          _transferJob(id: 502, state: JobState.error, totalSize: 4)
+            ..err = 'network';
+      controller.jobTable.add(failedJob);
+      queue.registerJob(
+        jobId: 502,
+        direction: IosTransferDirection.upload,
+        fileName: 'old-retry.bin',
+        source: oldRetry,
+        target: '/remote/b.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+      );
+      final invalidRetryJob =
+          _transferJob(id: 503, state: JobState.error, totalSize: 4)
+            ..err = 'network';
+      controller.jobTable.add(invalidRetryJob);
+      queue.registerJob(
+        jobId: 503,
+        direction: IosTransferDirection.upload,
+        fileName: 'old-invalid-retry.bin',
+        source: oldInvalidRetry,
+        target: '/remote/c.bin',
+        batchId: 1,
+        totalBytes: 4,
+      );
+      queue.syncFromJobController();
+      expect(queue.recordFor(502)?.status, IosTransferStatus.failed);
+      expect(queue.recordFor(503)?.status, IosTransferStatus.failed);
+      await _waitForFileGone(oldInvalidRetry);
+      expect(await File(oldInvalidRetry).exists(), isFalse);
+
+      final removed =
+          await IosTransferQueue.cleanupExpiredUploadStaging(nowMs: nowMs);
+      expect(removed, 1);
+      expect(await File(oldOrphan).exists(), isFalse);
+      expect(await File(oldInvalidRetry).exists(), isFalse);
+      expect(await File(oldActive).exists(), isTrue);
+      expect(await File(oldRetry).exists(), isTrue);
+      expect(await File(fresh).exists(), isTrue);
+      queue.dispose();
+    });
+
+    test('dispose and 24h cleanup keep staging while dispatch is in flight',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final staged = await _stageUploadFixture('dispatching.bin');
+      final dispatchStarted = Completer<void>();
+      final dispatchGate = Completer<void>();
+      final queue = IosTransferQueue(jobController: controller);
+      controller.jobTable.add(_transferJob(id: 801, totalSize: 4));
+      queue.registerJob(
+        jobId: 801,
+        direction: IosTransferDirection.upload,
+        fileName: 'dispatching.bin',
+        source: staged,
+        target: '/remote/dispatching.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      final dispatchFuture = queue.dispatchJob(
+        sessionGeneration: 1,
+        rustRound: 1,
+        jobId: 801,
+        send: () async {
+          dispatchStarted.complete();
+          await dispatchGate.future;
+        },
+      );
+      await dispatchStarted.future;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      await File(staged).setLastModified(
+        DateTime.fromMillisecondsSinceEpoch(
+          nowMs - const Duration(hours: 25).inMilliseconds,
+        ),
+      );
+
+      queue.dispose();
+      await pumpEventQueue();
+      expect(await File(staged).exists(), isTrue);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isTrue);
+      final removed =
+          await IosTransferQueue.cleanupExpiredUploadStaging(nowMs: nowMs);
+      expect(removed, 0);
+      expect(await File(staged).exists(), isTrue);
+
+      dispatchGate.complete();
+      await dispatchFuture;
+      await pumpEventQueue();
+      expect(await File(staged).exists(), isTrue);
+
+      controller.jobTable.firstWhere((job) => job.id == 801).state =
+          JobState.done;
+      controller.jobTable.refresh();
+      for (var i = 0; i < 100 && await File(staged).exists(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(await File(staged).exists(), isFalse);
+    });
+
+    test('dispose and 24h cleanup keep staging while cancel is pending',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final staged = await _stageUploadFixture('cancelling.bin');
+      final cancelStarted = Completer<void>();
+      final cancelGate = Completer<void>();
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          cancelStarted.complete();
+          await cancelGate.future;
+        },
+      );
+      controller.jobTable.add(_transferJob(id: 802, totalSize: 4));
+      queue.registerJob(
+        jobId: 802,
+        direction: IosTransferDirection.upload,
+        fileName: 'cancelling.bin',
+        source: staged,
+        target: '/remote/cancelling.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      await queue.dispatchJob(
+        sessionGeneration: 1,
+        rustRound: 1,
+        jobId: 802,
+        send: () async {},
+      );
+
+      final cancelFuture = queue.cancelJobById(802);
+      await cancelStarted.future;
+      expect(queue.recordFor(802)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(802)?.cancelRequested, isTrue);
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      await File(staged).setLastModified(
+        DateTime.fromMillisecondsSinceEpoch(
+          nowMs - const Duration(hours: 25).inMilliseconds,
+        ),
+      );
+
+      queue.dispose();
+      await pumpEventQueue();
+      expect(await File(staged).exists(), isTrue);
+      final removed =
+          await IosTransferQueue.cleanupExpiredUploadStaging(nowMs: nowMs);
+      expect(removed, 0);
+      expect(await File(staged).exists(), isTrue);
+
+      cancelGate.complete();
+      await cancelFuture;
+      expect(queue.recordFor(802)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(802)?.cancelRequested, isTrue);
+      expect(await File(staged).exists(), isTrue);
+
+      queue.onSessionClosed();
+      expect(queue.recordFor(802)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(802)?.cancelRequested, isTrue);
+      expect(await File(staged).exists(), isTrue);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isTrue);
+
+      _emitTransferTerminal(controller, 802);
+      expect(queue.recordFor(802)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+    });
+  });
+
+  group('iOS transfer second review regressions', () {
+    test('live round switch blocks a stale cancellation before FFI', () async {
+      await _enableStagingDirectories();
+      var liveGeneration = 1;
+      var liveRound = 1;
+      final controller = _RestoreRecordingJobController(
+        () => _sessionId,
+        () => null,
+        currentSessionGeneration: () => liveGeneration,
+        currentRustRound: () => liveRound,
+      );
+      final staged = await _stageUploadFixture('stale-round.bin');
+      final events = <String>[];
+      final dispatchStarted = Completer<void>();
+      final dispatchGate = Completer<void>();
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          events.add('cancel:$jobId');
+        },
+      );
+      controller.jobTable.add(_transferJob(id: 901, totalSize: 4));
+      queue.registerJob(
+        jobId: 901,
+        direction: IosTransferDirection.upload,
+        fileName: 'stale-round.bin',
+        source: staged,
+        target: '/remote/stale-round.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      final dispatchFuture = queue.dispatchJob(
+        sessionGeneration: 1,
+        rustRound: 1,
+        jobId: 901,
+        send: () async {
+          dispatchStarted.complete();
+          await dispatchGate.future;
+        },
+      );
+      await dispatchStarted.future;
+
+      final cancelFuture = queue.cancelJobById(901);
+      expect(queue.recordFor(901)?.cancelRequested, isTrue);
+      liveGeneration = 2;
+      liveRound = 2;
+      dispatchGate.complete();
+      expect(await dispatchFuture, isTrue);
+      await cancelFuture;
+      expect(events, isEmpty);
+      queue.dispose();
+    });
+
+    test('loadLastJob skips Add while the same actId cancel is pending',
+        () async {
+      final controller = _RestoreRecordingJobController(
+        () => _sessionId,
+        () => null,
+      );
+      final cancelGate = Completer<void>();
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (_) => cancelGate.future,
+      );
+      controller.jobTable.add(_transferJob(id: 902, totalSize: 4));
+      queue.registerJob(
+        jobId: 902,
+        direction: IosTransferDirection.upload,
+        fileName: 'restore-add.bin',
+        source: '/staged/restore-add.bin',
+        target: '/remote/restore-add.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      final cancelFuture = queue.cancelJobById(902);
+      await pumpEventQueue();
+
+      await controller.loadLastJob({
+        'value': jsonEncode({
+          'id': 902,
+          'remote': '/remote/restore-add.bin',
+          'to': '/local/restore-add.bin',
+          'show_hidden': false,
+          'file_num': 0,
+          'is_remote': true,
+          'auto_start': true,
+        }),
+      });
+      expect(controller.added, isEmpty);
+      expect(controller.resumed, isEmpty);
+      expect(controller.hasTransferConflictJob(902), isFalse);
+
+      cancelGate.complete();
+      await cancelFuture;
+      queue.dispose();
+    });
+
+    test('loadLastJob skips Resume when a cancel starts during Add', () async {
+      final controller = _RestoreRecordingJobController(
+        () => _sessionId,
+        () => null,
+      );
+      final cancelGate = Completer<void>();
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (_) => cancelGate.future,
+      );
+      controller.jobTable.add(_transferJob(id: 903, totalSize: 4));
+      queue.registerJob(
+        jobId: 903,
+        direction: IosTransferDirection.upload,
+        fileName: 'restore-resume.bin',
+        source: '/staged/restore-resume.bin',
+        target: '/remote/restore-resume.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      late Future<void> cancelFuture;
+      controller.onAdd = (actId) async {
+        cancelFuture = queue.cancelJobById(actId);
+        await pumpEventQueue();
+      };
+
+      await controller.loadLastJob({
+        'value': jsonEncode({
+          'id': 903,
+          'remote': '/remote/restore-resume.bin',
+          'to': '/local/restore-resume.bin',
+          'show_hidden': false,
+          'file_num': 0,
+          'is_remote': true,
+          'auto_start': true,
+        }),
+      });
+      expect(controller.added, [903]);
+      expect(controller.resumed, isEmpty);
+      expect(controller.hasTransferConflictJob(903), isFalse);
+
+      cancelGate.complete();
+      await cancelFuture;
+      queue.dispose();
+    });
+
+    test('conflict batch locks every triplet before the first await',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final events = <String>[];
+      final dispatchStarted = Completer<void>();
+      final dispatchGate = Completer<void>();
+      final stagedA = await _stageUploadFixture('batch-a.bin');
+      final stagedB = await _stageUploadFixture('batch-b.bin');
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          events.add('cancel:$jobId');
+        },
+      );
+      controller.jobTable.add(_transferJob(id: 911, totalSize: 4));
+      controller.jobTable.add(_transferJob(id: 912, totalSize: 4));
+      for (final entry in [(911, stagedA), (912, stagedB)]) {
+        queue.registerJob(
+          jobId: entry.$1,
+          direction: IosTransferDirection.upload,
+          fileName: 'batch-${entry.$1}.bin',
+          source: entry.$2,
+          target: '/remote/batch-${entry.$1}.bin',
+          destination: '/remote',
+          batchId: 7,
+          totalBytes: 4,
+          sessionGeneration: 3,
+          rustRound: 1,
+        );
+      }
+      controller.registerTransferConflictBatch([911, 912]);
+
+      final dispatchFuture = queue.dispatchJob(
+        sessionGeneration: 3,
+        rustRound: 1,
+        jobId: 911,
+        send: () async {
+          dispatchStarted.complete();
+          await dispatchGate.future;
+        },
+      );
+      await dispatchStarted.future;
+
+      final batchFuture = controller.cancelTransferConflictBatch(911);
+      expect(queue.recordFor(911)?.cancelRequested, isTrue);
+      expect(queue.recordFor(912)?.cancelRequested, isTrue);
+      await pumpEventQueue();
+      var sentB = false;
+      final dispatchedB = await queue.dispatchJob(
+        sessionGeneration: 3,
+        rustRound: 1,
+        jobId: 912,
+        send: () async {
+          sentB = true;
+        },
+      );
+      expect(dispatchedB, isFalse);
+      expect(sentB, isFalse);
+
+      dispatchGate.complete();
+      expect(await dispatchFuture, isTrue);
+      await batchFuture;
+      expect(events, ['cancel:911', 'cancel:912']);
+      queue.dispose();
+    });
+
+    test(
+        'request-only cancel keeps cancelRequested and staging until terminal event',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _RestoreRecordingJobController(
+        () => _sessionId,
+        () => null,
+      );
+      final job = _transferJob(id: 921, totalSize: 4);
+      controller.jobTable.add(job);
+      final staged = await _stageUploadFixture('request-only.bin');
+      final queue = IosTransferQueue(jobController: controller);
+      queue.registerJob(
+        jobId: 921,
+        direction: IosTransferDirection.upload,
+        fileName: 'request-only.bin',
+        source: staged,
+        target: '/remote/request-only.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      expect(
+        await queue.dispatchJob(
+          sessionGeneration: 1,
+          rustRound: 1,
+          jobId: 921,
+          send: () async {},
+        ),
+        isTrue,
+      );
+
+      await queue.cancelJobById(921);
+      expect(controller.cancelRequests, [921]);
+      expect(job.state, JobState.inProgress);
+      expect(job.err, isEmpty);
+      expect(queue.recordFor(921)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(921)?.cancelRequested, isTrue);
+      expect(await File(staged).exists(), isTrue);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isTrue);
+
+      _emitTransferTerminal(controller, 921);
+      expect(queue.recordFor(921)?.status, IosTransferStatus.cancelled);
+      expect(queue.recordFor(921)?.cancelRequested, isFalse);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      queue.dispose();
+    });
+
+    test('terminal before dispatch returns cleans staging after dispatch',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final staged = await _stageUploadFixture('terminal-early.bin');
+      final dispatchStarted = Completer<void>();
+      final dispatchGate = Completer<void>();
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (_) async {},
+      );
+      controller.jobTable.add(_transferJob(id: 931, totalSize: 4));
+      queue.registerJob(
+        jobId: 931,
+        direction: IosTransferDirection.upload,
+        fileName: 'terminal-early.bin',
+        source: staged,
+        target: '/remote/terminal-early.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      final dispatchFuture = queue.dispatchJob(
+        sessionGeneration: 1,
+        rustRound: 1,
+        jobId: 931,
+        send: () async {
+          dispatchStarted.complete();
+          await dispatchGate.future;
+        },
+      );
+      await dispatchStarted.future;
+
+      final job = controller.jobTable.firstWhere((item) => item.id == 931);
+      job.state = JobState.done;
+      controller.jobTable.refresh();
+      expect(queue.recordFor(931)?.status, IosTransferStatus.done);
+      expect(await File(staged).exists(), isTrue);
+
+      dispatchGate.complete();
+      expect(await dispatchFuture, isTrue);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      queue.dispose();
+    });
+
+    test('onSessionClosed settles records and respects other live sessions',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final staged = await _stageUploadFixture('shared-session.bin');
+      final first = IosTransferQueue(jobController: controller);
+      final second = IosTransferQueue(jobController: controller);
+      controller.jobTable.add(_transferJob(id: 941, totalSize: 4));
+      controller.jobTable.add(_transferJob(id: 942, totalSize: 4));
+      first.registerJob(
+        jobId: 941,
+        direction: IosTransferDirection.upload,
+        fileName: 'shared-session.bin',
+        source: staged,
+        target: '/remote/first.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      second.registerJob(
+        jobId: 942,
+        direction: IosTransferDirection.upload,
+        fileName: 'shared-session.bin',
+        source: staged,
+        target: '/remote/second.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      await first.dispatchJob(
+        sessionGeneration: 1,
+        rustRound: 1,
+        jobId: 941,
+        send: () async {},
+      );
+      await second.dispatchJob(
+        sessionGeneration: 1,
+        rustRound: 1,
+        jobId: 942,
+        send: () async {},
+      );
+
+      first.dispose();
+      first.onSessionClosed();
+      expect(first.recordFor(941)?.status, IosTransferStatus.inProgress);
+      await pumpEventQueue();
+      expect(await File(staged).exists(), isTrue);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isTrue);
+
+      second.dispose();
+      second.onSessionClosed();
+      expect(second.recordFor(942)?.status, IosTransferStatus.inProgress);
+
+      _emitTransferTerminal(controller, 941);
+      await pumpEventQueue();
+      expect(first.recordFor(941)?.status, IosTransferStatus.cancelled);
+      expect(await File(staged).exists(), isTrue);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isTrue);
+
+      _emitTransferTerminal(controller, 942);
+      expect(second.recordFor(942)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isFalse);
+    });
+
+    test('queue cancel waits for an in-flight restoreAddJob before FFI',
+        () async {
+      final controller = _RestoreSerialJobController(
+        () => _sessionId,
+        () => null,
+      );
+      final queue = IosTransferQueue(jobController: controller);
+      controller.jobTable.add(_transferJob(id: 904, totalSize: 4));
+      queue.registerJob(
+        jobId: 904,
+        direction: IosTransferDirection.upload,
+        fileName: 'restore-serial.bin',
+        source: '/staged/restore-serial.bin',
+        target: '/remote/restore-serial.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+
+      final loadFuture = controller.loadLastJob({
+        'value': jsonEncode({
+          'id': 904,
+          'remote': '/remote/restore-serial.bin',
+          'to': '/local/restore-serial.bin',
+          'show_hidden': false,
+          'file_num': 0,
+          'is_remote': true,
+          'auto_start': true,
+        }),
+      });
+      await controller.addStarted.future;
+
+      final cancelFuture = queue.cancelJobById(904);
+      await pumpEventQueue();
+      expect(controller.events, ['add:904']);
+
+      controller.addGate.complete();
+      await loadFuture;
+      await cancelFuture;
+      expect(
+        controller.events,
+        ['add:904', 'add-return:904', 'cancel:904'],
+      );
+      queue.dispose();
+    });
+
+    test('conflict batch cancel waits for in-flight publish and keeps result',
+        () async {
+      final controller = _controller();
+      final job = _transferJob(id: 611, totalSize: 10, finishedSize: 10);
+      controller.jobTable.add(job);
+      final publishStarted = Completer<void>();
+      final publishResult = Completer<IosPublishedFile>();
+      final cancelled = <int>[];
+      final queue = IosTransferQueue(
+        jobController: controller,
+        cancelJob: (jobId) async {
+          cancelled.add(jobId);
+        },
+        publishDownload: (_, __, ___) {
+          publishStarted.complete();
+          return publishResult.future;
+        },
+      );
+      queue.registerJob(
+        jobId: 611,
+        direction: IosTransferDirection.download,
+        fileName: 'batch-publish.bin',
+        source: '/remote/batch-publish.bin',
+        target: '/downloads/batch-publish.bin',
+        batchId: 4,
+        totalBytes: 10,
+        temporaryPath: '/nonexistent/private/batch-publish.bin',
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      controller.registerTransferConflictBatch([611]);
+      job.state = JobState.done;
+      controller.jobTable.refresh();
+      await publishStarted.future;
+
+      final batchFuture = controller.cancelTransferConflictBatch(611);
+      await pumpEventQueue();
+      expect(queue.recordFor(611)?.status, IosTransferStatus.inProgress);
+      expect(queue.recordFor(611)?.finalizing, isTrue);
+      expect(queue.recordFor(611)?.cancelRequested, isTrue);
+      expect(cancelled, isEmpty);
+
+      publishResult.complete(
+        const IosPublishedFile(
+          path: '/downloads/batch-publish.bin',
+          identity: _identity,
+        ),
+      );
+      await batchFuture;
+      expect(queue.recordFor(611)?.status, IosTransferStatus.done);
+      expect(queue.recordFor(611)?.readyPath, '/downloads/batch-publish.bin');
+      expect(queue.recordFor(611)?.cancelRequested, isFalse);
+      expect(cancelled, isEmpty);
+      queue.dispose();
+    });
+
+    test('onSessionClosed keeps dispatched staging until the real terminal event',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final staged = await _stageUploadFixture('closing-dispatched.bin');
+      final queue = IosTransferQueue(jobController: controller);
+      controller.jobTable.add(_transferJob(id: 951, totalSize: 4));
+      queue.registerJob(
+        jobId: 951,
+        direction: IosTransferDirection.upload,
+        fileName: 'closing-dispatched.bin',
+        source: staged,
+        target: '/remote/closing-dispatched.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+      await queue.dispatchJob(
+        sessionGeneration: 1,
+        rustRound: 1,
+        jobId: 951,
+        send: () async {},
+      );
+
+      queue.onSessionClosed();
+      expect(queue.recordFor(951)?.status, IosTransferStatus.inProgress);
+      expect(await File(staged).exists(), isTrue);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isTrue);
+
+      queue.dispose();
+      await pumpEventQueue();
+      expect(queue.recordFor(951)?.status, IosTransferStatus.inProgress);
+      expect(await File(staged).exists(), isTrue);
+
+      _emitTransferTerminal(controller, 951);
+      expect(queue.recordFor(951)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isFalse);
+    });
+
+    test('onSessionClosed settles a queued task that never entered FFI',
+        () async {
+      await _enableStagingDirectories();
+      final controller = _controller();
+      final staged = await _stageUploadFixture('closing-queued.bin');
+      final queue = IosTransferQueue(jobController: controller);
+      controller.jobTable.add(_transferJob(id: 952, totalSize: 4));
+      queue.registerJob(
+        jobId: 952,
+        direction: IosTransferDirection.upload,
+        fileName: 'closing-queued.bin',
+        source: staged,
+        target: '/remote/closing-queued.bin',
+        destination: '/remote',
+        batchId: 1,
+        totalBytes: 4,
+        sessionGeneration: 1,
+        rustRound: 1,
+      );
+
+      queue.onSessionClosed();
+      expect(queue.recordFor(952)?.status, IosTransferStatus.cancelled);
+      await _waitForFileGone(staged);
+      expect(await File(staged).exists(), isFalse);
+      expect(IosTransferQueue.isUploadStagingProtected(staged), isFalse);
+      queue.dispose();
+    });
   });
 }

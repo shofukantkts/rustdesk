@@ -737,6 +737,38 @@ void main() {
       expect(cursor.image?.height, 4);
       expect(cursor.visibleMaxDim, 4);
     });
+
+    test('explicit same-id cursor_id keeps A over a slow B decode', () async {
+      final ffi = _CursorFakeFFI();
+      final cursor = CursorModel(WeakReference(ffi));
+      await cursor.updateCursorData(cursorData('A', 1, 1));
+      expect(cursor.cache?.id, 'A');
+
+      final futureB = cursor.updateCursorData(cursorData('B', 16, 16));
+      cursor.id = 'A';
+      cursor.updateCursorId({'id': 'A'});
+      await futureB;
+
+      expect(cursor.cache?.id, 'A');
+      expect(cursor.image?.width, 1);
+      expect(cursor.image?.height, 1);
+      expect(cursor.visibleMaxDim, 1);
+    });
+
+    test('same-id cursor_id does not rebuild when the shape is unchanged',
+        () async {
+      final ffi = _CursorFakeFFI();
+      final cursor = CursorModel(WeakReference(ffi));
+      await cursor.updateCursorData(cursorData('A', 1, 1));
+      var notifications = 0;
+      cursor.addListener(() => notifications++);
+
+      cursor.id = 'A';
+      cursor.updateCursorId({'id': 'A'});
+
+      expect(notifications, 0);
+      expect(cursor.cache?.id, 'A');
+    });
   });
 
   group('iOS cursor geometry', () {

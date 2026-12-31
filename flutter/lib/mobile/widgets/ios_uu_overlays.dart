@@ -216,7 +216,10 @@ class _IosStatusHudState extends State<IosStatusHud> {
       child: Consumer<QualityMonitorModel>(
         builder: (context, qm, _) {
           final d = qm.data;
-          final delayText = d.delay == null ? '- ms' : '${d.delay} ms';
+          final delay = d.delay;
+          final loss = d.loss;
+          final delayText = delay == null || delay.isEmpty ? '—' : '$delay ms';
+          final lossText = loss == null || loss.isEmpty ? '—' : loss;
           final bitrateText = _formatBitrate(d.targetBitrate);
           final entryText = _entryLabel();
 
@@ -232,9 +235,9 @@ class _IosStatusHudState extends State<IosStatusHud> {
                   if (entryText != null) _line(entryText),
                   if (d.fps != null && d.fps!.isNotEmpty) _line('${d.fps} fps'),
                   if (d.speed != null && d.speed!.isNotEmpty) _line(d.speed!),
-                  _line(delayText, color: _delayColor(d.delay)),
+                  _line(delayText, color: _delayColor(delay)),
                   _line('Tgt $bitrateText'),
-                  _line('丢帧 ${d.loss == null || d.loss!.isEmpty ? '—' : d.loss}'),
+                  _line('丢帧 $lossText'),
                   if (d.chroma != null && d.chroma!.isNotEmpty) _line(d.chroma!),
                   if (widget.networkLabel.isNotEmpty) _line(widget.networkLabel),
                 ],

@@ -49,6 +49,7 @@ class IosFilesTransferState {
   }
 
   void dispose() {
+    _queue?.onSessionClosed();
     _queue?.dispose();
     _queue = null;
     pickerBusy = false;
@@ -311,6 +312,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      unawaited(IosTransferQueue.cleanupExpiredUploadStaging());
       unawaited(_reconcileCompletedDownloads());
       unawaited(_loadDownloadedFiles());
     }
@@ -578,18 +580,15 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
       widget.state.pickerBusy = false;
       widget.ffi.ffiModel.endIosDocumentPicker();
     }
-    if (!_isSessionCurrent(sessionGen, epoch) ||
-        widget.ffi.ffiModel.rustConnectionRound != startRustRound) {
-      if (mounted) showToast('连接已重连，请重新操作');
-      return;
-    }
     if (picked == null || picked.isEmpty) return;
     final sources = <_IosTransferSource>[];
+    final stagedPaths = <String>[];
     for (final item in picked) {
       if (item is! Map) continue;
       final path = item['path'];
       final itemName = item['name'];
       if (path is! String || path.isEmpty) continue;
+      stagedPaths.add(path);
       final name = itemName is String && itemName.isNotEmpty
           ? itemName
           : path.split('/').last;
@@ -607,7 +606,20 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         isDirectory: false,
       ));
     }
+    final sourcePaths = sources.map((source) => source.path).toSet();
+    final rejectedPaths =
+        stagedPaths.where((path) => !sourcePaths.contains(path)).toList();
+    if (rejectedPaths.isNotEmpty) {
+      await IosTransferStorage.discardUploadStagingFiles(rejectedPaths);
+    }
+    if (!_isSessionCurrent(sessionGen, epoch) ||
+        widget.ffi.ffiModel.rustConnectionRound != startRustRound) {
+      await IosTransferStorage.discardUploadStagingFiles(stagedPaths);
+      if (mounted) showToast('连接已重连，请重新操作');
+      return;
+    }
     if (sources.isEmpty) {
+      await IosTransferStorage.discardUploadStagingFiles(stagedPaths);
       if (mounted) showToast('没有可发送的文件');
       return;
     }
@@ -619,6 +631,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         sessionGeneration: sessionGen,
         reconnectEpoch: epoch,
         rustRound: startRustRound,
+        discardUnqueuedStaging: true,
       );
       if (mounted) {
         showToast(started > 0 ? '已开始发送 $started 个文件' : '发送失败');
@@ -651,11 +664,17 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
             image.path,
             name,
           );
+          var size = 0;
+          try {
+            size = await File(staged).length();
+          } catch (error) {
+            debugPrint('Failed to inspect staged photo $name: $error');
+          }
           sources.add(
             (
               path: staged,
               name: name,
-              size: await File(staged).length(),
+              size: size,
               isDirectory: false,
             ),
           );
@@ -665,10 +684,14 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
       }
     } on PlatformException catch (error) {
       debugPrint('Failed to pick photos: $error');
+      await IosTransferStorage.discardUploadStagingFiles(
+          sources.map((source) => source.path));
       if (mounted) showToast('选择照片失败');
       return;
     } catch (error) {
       debugPrint('Failed to pick photos: $error');
+      await IosTransferStorage.discardUploadStagingFiles(
+          sources.map((source) => source.path));
       if (mounted) showToast('选择照片失败');
       return;
     } finally {
@@ -677,6 +700,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
     }
     if (!_isSessionCurrent(sessionGen, epoch) ||
         widget.ffi.ffiModel.rustConnectionRound != startRustRound) {
+      await IosTransferStorage.discardUploadStagingFiles(
+          sources.map((source) => source.path));
       if (mounted) showToast('连接已重连，请重新操作');
       return;
     }
@@ -692,6 +717,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         sessionGeneration: sessionGen,
         reconnectEpoch: epoch,
         rustRound: startRustRound,
+        discardUnqueuedStaging: true,
       );
       if (mounted) {
         showToast(started > 0 ? '已开始上传 $started 张照片' : '上传失败');
@@ -709,6 +735,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
     int? sessionGeneration,
     int? reconnectEpoch,
     int? rustRound,
+    bool discardUnqueuedStaging = false,
   }) async {
     final sessionGen = sessionGeneration ?? widget.ffi.sessionGeneration;
     final epoch = reconnectEpoch ?? widget.ffi.ffiModel.iosReconnectEpoch;
@@ -717,6 +744,10 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         widget.ffi.ffiModel.rustConnectionRound != startRustRound ||
         !_hasFilePermission ||
         targetDir.isEmpty) {
+      if (discardUnqueuedStaging) {
+        await IosTransferStorage.discardUploadStagingFiles(
+            sources.map((source) => source.path));
+      }
       if (mounted) showToast('连接已重连，请重新操作');
       return 0;
     }
@@ -725,6 +756,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
     for (var index = 0; index < sources.length; index++) {
       final source = sources[index];
       if (source.path.isEmpty || !File(source.path).existsSync()) {
+        if (discardUnqueuedStaging && source.path.isNotEmpty) {
+          await IosTransferStorage.deleteUploadStagingFile(source.path);
+        }
         continue;
       }
       final entry = Entry()
@@ -737,7 +771,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
       if (replaceJobId != null && index == 0) {
         _queue.removeRecord(replaceJobId);
       }
-      _queue.registerJob(
+      final registered = _queue.registerJob(
         jobId: jobId,
         direction: IosTransferDirection.upload,
         fileName: source.name,
@@ -747,7 +781,15 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         destination: targetDir,
         isDirectory: source.isDirectory,
         totalBytes: source.size,
+        sessionGeneration: sessionGen,
+        rustRound: startRustRound,
       );
+      if (!registered) {
+        await IosTransferStorage.deleteUploadStagingFile(source.path);
+        _jobController.updateJobStatus(
+            jobId, error: '上传队列已关闭；已取消本次上传');
+        continue;
+      }
       jobs.add((source: source, jobId: jobId, target: target));
     }
     if (jobs.isEmpty) return 0;
@@ -761,21 +803,23 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         _jobController.updateJobStatus(job.jobId, error: '会话或连接已变更');
         continue;
       }
-      if (!_queue.canDispatch(job.jobId)) {
-        continue;
-      }
       try {
-        await bind.sessionSendFiles(
-          sessionId: widget.ffi.sessionId,
-          actId: job.jobId,
-          path: job.source.path,
-          to: job.target,
-          fileNum: 0,
-          includeHidden: false,
-          isRemote: false,
-          isDir: false,
+        final dispatched = await _queue.dispatchJob(
+          sessionGeneration: sessionGen,
+          rustRound: startRustRound,
+          jobId: job.jobId,
+          send: () => bind.sessionSendFiles(
+            sessionId: widget.ffi.sessionId,
+            actId: job.jobId,
+            path: job.source.path,
+            to: job.target,
+            fileNum: 0,
+            includeHidden: false,
+            isRemote: false,
+            isDir: false,
+          ),
         );
-        started++;
+        if (dispatched) started++;
       } catch (error) {
         debugPrint('Failed to send ${job.source.name}: $error');
         _jobController.updateJobStatus(
@@ -815,6 +859,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
           batchId: resolvedBatchId,
           totalBytes: entry.size,
           temporaryPath: destination.temporaryPath,
+          sessionGeneration: sessionGen,
+          rustRound: startRustRound,
         );
         if (!registered) {
           await IosTransferStorage.discardDownloadStaging(
@@ -824,7 +870,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
             jobId,
             error: '下载队列已关闭；已取消本次下载',
           );
-          if (_queue.isDisposed) {
+          if (_queue.isClosing) {
             for (final pending in jobs) {
               await IosTransferStorage.discardDownloadStaging(
                 pending.temporaryPath,
@@ -862,6 +908,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
       jobs: jobs,
       jobIdOf: (job) => job.jobId,
       temporaryPathOf: (job) => job.temporaryPath,
+      sessionGenerationOf: (_) => sessionGen,
+      rustRoundOf: (_) => startRustRound,
       send: (job, markSubmitted) async {
         if (!_isConnectionCurrent(sessionGen, epoch) ||
             widget.ffi.ffiModel.rustConnectionRound != startRustRound ||

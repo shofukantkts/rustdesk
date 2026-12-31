@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/pages/server_page.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
+import 'package:flutter_hbb/mobile/widgets/ios_server_config_migration.dart';
 import 'package:flutter_hbb/web/settings_page.dart';
 import 'package:get/get.dart';
 import '../../common.dart';
-import '../../consts.dart';
 import '../../common/widgets/chat_page.dart';
 import '../../models/platform_model.dart';
 import '../../models/state_model.dart';
@@ -49,39 +49,20 @@ class HomePageState extends State<HomePage> {
     }
   }
 
-  static const _defaultIosHbbsHost = '82.109.96.193';
-  static const _defaultIosHbbsKey =
-      'BGun0V9ZwxzGqqLVnWfUd0t7MTX8WUrYPAsz4cQ0PFA=';
-
-  void _ensureDefaultIosHbbs() {
+  Future<void> _ensureDefaultIosHbbs() async {
     try {
-      final currentServer =
-          bind.mainGetOptionSync(key: 'custom-rendezvous-server').trim();
-      final currentKey = bind.mainGetOptionSync(key: 'key').trim();
-      if (currentServer.isEmpty && currentKey.isEmpty) {
-        bind.mainSetOption(
-            key: 'custom-rendezvous-server', value: _defaultIosHbbsHost);
-        bind.mainSetOption(key: 'key', value: _defaultIosHbbsKey);
-        bind.mainSetOption(key: 'relay-server', value: '');
-      }
-      final effectiveServer =
-          (currentServer.isEmpty && currentKey.isEmpty)
-              ? _defaultIosHbbsHost
-              : currentServer;
-      // One-time migration for the built-in OSS hbbs on sgp: it does not run
-      // the TCP KeyExchange required by WebRTC signalling (causing an 18s
-      // READ_TIMEOUT stall before falling back to IPv6 UDP), and the pure TCP
-      // punch branch omits IPv6 candidates. Keep IPv6/UDP punching enabled and
-      // disable WebRTC + TCP punch so the first attempt dials IPv6 directly.
-      const migratedKey = 'ios-p2p-defaults-v2';
-      if (effectiveServer == _defaultIosHbbsHost &&
-          bind.mainGetLocalOption(key: migratedKey) != 'Y') {
-        bind.mainSetLocalOption(key: kOptionEnableUdpPunch, value: 'Y');
-        bind.mainSetLocalOption(key: kOptionEnableIpv6Punch, value: 'Y');
-        bind.mainSetLocalOption(key: kOptionEnableWebrtc, value: 'N');
-        bind.mainSetLocalOption(key: kOptionEnableTcpPunch, value: 'N');
-        bind.mainSetLocalOption(key: migratedKey, value: 'Y');
-      }
+      await IosServerConfigMigrationCoordinator.run(() {
+        return IosServerConfigMigration(
+          readOption: (key) => bind.mainGetOptionSync(key: key),
+          readLocalOption: (key) => bind.mainGetLocalOption(key: key),
+          // mainGetLocalOption defaults a missing enable-webrtc to N on
+          // non-public servers; no FFI exposes the raw LocalConfig value.
+          writeOption: (key, value) =>
+              bind.mainSetOption(key: key, value: value),
+          writeLocalOption: (key, value) =>
+              bind.mainSetLocalOption(key: key, value: value),
+        ).ensureDefaultServer();
+      });
     } catch (_) {}
   }
 

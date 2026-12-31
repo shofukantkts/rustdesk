@@ -395,7 +395,11 @@ class FfiModel with ChangeNotifier {
   void handleConnectionReadyEvent(Map<String, dynamic> evt, String peerId) {
     final round = int.tryParse(evt['round']?.toString() ?? '');
     if (round != null && round < _rustConnectionRound) return;
+    var resetQualitySamples = round == null;
     if (round != null && round >= _rustConnectionRound) {
+      resetQualitySamples = round != _rustConnectionRound ||
+          _iosAwaitingRustReady ||
+          _connectionRound != _connectionRoundAtRustReady;
       _rustConnectionRound = round;
       _connectionRoundAtRustReady = _connectionRound;
       _iosAwaitingRustReady = false;
@@ -405,7 +409,9 @@ class FfiModel with ChangeNotifier {
     setConnectionType(peerId, evt['secure'] == 'true', evt['direct'] == 'true',
         evt['stream_type'] ?? '');
     resetRestartReconnectState();
-    parent.target?.qualityMonitorModel.resetRound();
+    if (resetQualitySamples) {
+      parent.target?.qualityMonitorModel.resetRound();
+    }
   }
 
   Widget? getConnectionImageText() {
@@ -3804,6 +3810,13 @@ Offset quantizeIosRemotePosition(Offset position) => Offset(
       quantizeIosRemotePixel(position.dy).toDouble(),
     );
 
+/// Half-open remote display hit test used by iOS two-finger wheel gestures.
+bool isPointInIosRemoteRect(Offset point, Rect visibleRect, Rect? displayRect) {
+  if (!visibleRect.contains(point)) return false;
+  if (displayRect != null && !displayRect.contains(point)) return false;
+  return true;
+}
+
 /// Advances the unquantized cursor position and returns the integer pixel
 /// delta for drawing and canvas panning, preserving fractional displacement.
 ({Offset position, Offset delta}) advanceIosCursorPosition(
@@ -3958,7 +3971,10 @@ class CursorModel with ChangeNotifier {
   double get hoty => _hoty;
 
   set id(String id) {
-    if (_id == id) return;
+    if (_id == id) {
+      _idRevision++;
+      return;
+    }
     _id = id;
     _idRevision++;
   }
@@ -4178,6 +4194,17 @@ class CursorModel with ChangeNotifier {
 
   bool isInRemoteRect(Offset offset) {
     return getRemotePosInRect(offset) != null;
+  }
+
+  /// Like [getRemotePosInRect], but treats the right and bottom edges as
+  /// outside the remote display.
+  Offset? getIosRemotePosInRect(Offset offset) {
+    final adjust = parent.target?.canvasModel.getAdjustY() ?? 0;
+    final newPos = _getNewPos(offset.dx, offset.dy, adjust);
+    return isPointInIosRemoteRect(
+            newPos, getVisibleRect(), parent.target?.ffiModel.rect)
+        ? newPos
+        : null;
   }
 
   Offset? getRemotePosInRect(Offset offset) {
@@ -4588,6 +4615,13 @@ class CursorModel with ChangeNotifier {
   }
 
   updateCursorId(Map<String, dynamic> evt) {
+    final id = evt['id']?.toString();
+    if (id != null &&
+        id == _id &&
+        _images.containsKey(id) &&
+        identical(_image, _images[id]?.item1)) {
+      return;
+    }
     if (!_updateCurData()) {
       debugPrint(
           'WARNING: updateCursorId $_id, cache is ${_cache == null ? "null" : "not null"}. without notifyListeners()');
@@ -4670,19 +4704,70 @@ class CursorModel with ChangeNotifier {
 }
 
 class QualityMonitorData {
+  static const Duration sampleTimeout = Duration(seconds: 5);
+
   String? speed;
   String? fps;
-  String? delay;
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
-  String? loss;
+  String? _delay;
+  String? _loss;
+  int? _delaySampledAtMs;
+  int? _lossSampledAtMs;
+  int Function() nowMs = () => DateTime.now().millisecondsSinceEpoch;
+
+  int? get delaySampledAtMs => _delaySampledAtMs;
+  int? get lossSampledAtMs => _lossSampledAtMs;
+
+  String? get delay => _isFresh(_delay, _delaySampledAtMs) ? _delay : null;
+
+  set delay(String? value) => recordDelay(value, atMs: nowMs());
+
+  String? get loss => _isFresh(_loss, _lossSampledAtMs) ? _loss : null;
+
+  set loss(String? value) => recordLoss(value, atMs: nowMs());
+
+  void recordDelay(String? value, {required int atMs}) {
+    _delay = value;
+    _delaySampledAtMs = value == null || value.isEmpty ? null : atMs;
+  }
+
+  void recordLoss(String? value, {required int atMs}) {
+    _loss = value;
+    _lossSampledAtMs = value == null || value.isEmpty ? null : atMs;
+  }
+
+  bool _isFresh(String? value, int? sampledAtMs) {
+    if (value == null || value.isEmpty || sampledAtMs == null) return false;
+    final age = nowMs() - sampledAtMs;
+    return age >= 0 && age <= sampleTimeout.inMilliseconds;
+  }
+
+  void clear() {
+    speed = null;
+    fps = null;
+    _delay = null;
+    targetBitrate = null;
+    codecFormat = null;
+    chroma = null;
+    _loss = null;
+    _delaySampledAtMs = null;
+    _lossSampledAtMs = null;
+  }
 }
 
 class QualityMonitorModel with ChangeNotifier {
   WeakReference<FFI> parent;
 
-  QualityMonitorModel(this.parent);
+  QualityMonitorModel(this.parent, {int Function()? nowMs})
+      : _nowMs = nowMs ?? _defaultNowMs {
+    _data.nowMs = _nowMs;
+  }
+
+  static int _defaultNowMs() => DateTime.now().millisecondsSinceEpoch;
+
+  final int Function() _nowMs;
   var _show = false;
   final _data = QualityMonitorData();
   void Function(int bytes)? onRxBytes;
@@ -4695,7 +4780,9 @@ class QualityMonitorModel with ChangeNotifier {
   int? get lastDelaySampleAtMs => _lastDelaySampleAtMs;
 
   void resetRound() {
-    _data.loss = null;
+    _data.clear();
+    _lastDelaySampleAtMs = null;
+    _delaySampleRevision++;
     notifyListeners();
   }
 
@@ -4723,6 +4810,11 @@ class QualityMonitorModel with ChangeNotifier {
 
   updateQualityStatus(Map<String, dynamic> evt) {
     try {
+      final ffiModel = parent.target?.ffiModel;
+      if (ffiModel != null && ffiModel.isIosAwaitingRustReady) {
+        return;
+      }
+      final sampleAtMs = _nowMs();
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
       }
@@ -4748,9 +4840,9 @@ class QualityMonitorModel with ChangeNotifier {
         }
       }
       if (evt.containsKey('delay') && (evt['delay'] as String).isNotEmpty) {
-        _data.delay = evt['delay'];
+        _data.recordDelay(evt['delay'], atMs: sampleAtMs);
         _delaySampleRevision++;
-        _lastDelaySampleAtMs = DateTime.now().millisecondsSinceEpoch;
+        _lastDelaySampleAtMs = sampleAtMs;
       }
       if (evt.containsKey('target_bitrate') &&
           (evt['target_bitrate'] as String).isNotEmpty) {
@@ -4766,12 +4858,12 @@ class QualityMonitorModel with ChangeNotifier {
       if (evt.containsKey('loss') && evt['loss'] != null) {
         final v = evt['loss'].toString().trim();
         if (v.isNotEmpty) {
-          _data.loss = v;
+          _data.recordLoss(v, atMs: sampleAtMs);
         }
       } else if (evt.containsKey('frame_loss') && evt['frame_loss'] != null) {
         final v = evt['frame_loss'].toString().trim();
         if (v.isNotEmpty) {
-          _data.loss = v;
+          _data.recordLoss(v, atMs: sampleAtMs);
         }
       }
       if (evt.containsKey('rx_bytes') && evt['rx_bytes'] != null) {
