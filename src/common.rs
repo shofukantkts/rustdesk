@@ -2881,6 +2881,25 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
     Ok(socket.local_addr()?)
 }
 
+struct ProbeGuard {
+    generation: u64,
+    completed: bool,
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+        if cached.generation == self.generation {
+            cached.probing = false;
+            cached.last_failure = Some(Instant::now());
+            cached.publish();
+        }
+    }
+}
+
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     {
         // One look and one claim, under one lock: two connections arriving together would
@@ -2955,6 +2974,10 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     });
     */
 
+    let mut probe_guard = ProbeGuard {
+        generation,
+        completed: false,
+    };
     Some(tokio::spawn(async move {
         use hbb_common::futures::future::{select_ok, FutureExt};
         let tests = hbb_common::webrtc::WebRTCStream::default_stun_servers()
@@ -2965,9 +2988,11 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
         let result = hbb_common::timeout(STUN_IPV6_TIMEOUT_MS, select_ok(tests)).await;
         let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
         if cached.generation != generation {
+            probe_guard.completed = true;
             return;
         }
         cached.probing = false;
+        probe_guard.completed = true;
         match result {
             Ok(Ok(res)) => {
                 let mut addr = res.0 .0;

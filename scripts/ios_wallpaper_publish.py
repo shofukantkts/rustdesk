@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fcntl
 import hashlib
 import json
 import logging
@@ -313,16 +314,21 @@ class Publisher:
         key = (str(source), info.st_mtime_ns, info.st_size, scheme)
         if key == self._last_key:
             return False
-        self._last_key = key
         self._last_note = None
-        try:
-            return self.publish(source, uri, scheme)
-        except Exception as exc:
-            LOG.warning("failed to publish %s: %s; keeping the previous publish", source, exc)
-            return False
+        result = self.publish(source, uri, scheme)
+        self._last_key = key
+        return result
 
     def publish(self, source: Path, source_uri: str, color_scheme: str) -> bool:
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        with (self.out_dir / ".publish.lock").open("a") as lock_fh:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX)
+            try:
+                return self._publish_locked(source, source_uri, color_scheme)
+            finally:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+
+    def _publish_locked(self, source: Path, source_uri: str, color_scheme: str) -> bool:
         tmp_png = self.out_dir / f".wallpaper-tmp-{os.getpid()}-{time.time_ns()}.png"
         try:
             width, height = render_under_limit(source, tmp_png)
@@ -502,7 +508,11 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             LOG.error("cannot read desktop settings: %s", exc)
             return 1
-        publisher.poll(state)
+        try:
+            publisher.poll(state)
+        except Exception as exc:
+            LOG.error("failed to publish wallpaper: %s; keeping the previous publish", exc)
+            return 1
         return 0
     return run_daemon(publisher)
 
