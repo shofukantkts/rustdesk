@@ -7,10 +7,14 @@ import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/utils/event_loop.dart';
 import 'package:get/get.dart';
 import 'package:path/path.dart' as path;
+import 'package:path_provider/path_provider.dart';
 import 'package:flutter_hbb/web/dummy.dart'
     if (dart.library.html) 'package:flutter_hbb/web/web_unique.dart';
 
 import '../consts.dart';
+import 'ios_download_jobs.dart';
+import 'ios_file_sort.dart';
+import 'ios_managed_paths.dart';
 import 'model.dart';
 import 'platform_model.dart';
 
@@ -417,7 +421,11 @@ class DirectoryData {
 }
 
 class FileController {
+  @visibleForTesting
+  static bool debugForceIosManagedDeleteGuard = false;
+
   final bool isLocal;
+  final bool iosSorting;
   final GetSessionID getSessionID;
   SessionID get sessionId => getSessionID();
 
@@ -428,9 +436,35 @@ class FileController {
 
   final history = RxList<String>.empty(growable: true);
   final sortBy = SortBy.name.obs;
+  final sortVersion = 0.obs;
   var sortAscending = true;
   // Incremented for each navigation; only the latest generation applies results.
   int _directoryRequestGeneration = 0;
+  int _pendingDirectoryRequests = 0;
+  final List<Completer<void>> _directoryRequestIdleWaiters = [];
+
+  int get directoryRequestGeneration => _directoryRequestGeneration;
+
+  bool get hasPendingDirectoryRequest => _pendingDirectoryRequests > 0;
+
+  Future<void> waitForDirectoryRequestsIdle() {
+    if (!hasPendingDirectoryRequest) return Future<void>.value();
+    final waiter = Completer<void>();
+    _directoryRequestIdleWaiters.add(waiter);
+    return waiter.future;
+  }
+
+  bool isDirectoryRequestCurrent({
+    required int generation,
+    required String path,
+    required bool mounted,
+  }) {
+    return mounted &&
+        !hasPendingDirectoryRequest &&
+        _directoryRequestGeneration == generation &&
+        directory.value.path == path;
+  }
+
   final JobController jobController;
   final WeakReference<FFI> rootState;
 
@@ -443,7 +477,9 @@ class FileController {
       required this.rootState,
       required this.jobController,
       required this.fileFetcher,
-      required this.getOtherSideDirectoryData});
+      required this.getOtherSideDirectoryData,
+      bool? iosSorting})
+      : iosSorting = iosSorting ?? isIOS;
 
   String get homePath => options.value.home;
   void set homePath(String path) => options.value.home = path;
@@ -495,7 +531,7 @@ class FileController {
     if (savedDir.isNotEmpty && !_isPathAllowed(savedDir)) {
       savedDir = options.value.home;
       await bind.sessionPeerOption(
-        sessionId: sessionId, name: "local_dir", value: savedDir);
+          sessionId: sessionId, name: "local_dir", value: savedDir);
     }
     Future<bool> tryOpenReadyDirs() async {
       final dirs = <String>{
@@ -544,9 +580,18 @@ class FileController {
   void changeSortStyle(SortBy sort, {bool? isLocal, bool ascending = true}) {
     sortBy.value = sort;
     sortAscending = ascending;
+    sortVersion.value++;
     directory.update((dir) {
-      dir?.changeSortStyle(sort, ascending: ascending);
+      dir?.changeSortStyle(
+        sort,
+        ascending: ascending,
+        iosGrouping: iosSorting,
+      );
     });
+  }
+
+  void invalidateDirectoryRequests() {
+    _directoryRequestGeneration++;
   }
 
   Future<bool> refresh() async {
@@ -582,12 +627,18 @@ class FileController {
       }
     }
     final requestGeneration = ++_directoryRequestGeneration;
+    _pendingDirectoryRequests++;
     try {
       final fd = await fileFetcher.fetchDirectory(path, isLocal, showHidden);
       if (requestGeneration != _directoryRequestGeneration) {
         return true;
       }
-      fd.format(isWindows, sort: sortBy.value);
+      fd.format(
+        isWindows,
+        sort: sortBy.value,
+        ascending: iosSorting ? sortAscending : true,
+        iosGrouping: iosSorting,
+      );
       selectedItems.reconcile(fd.entries);
       directory.value = fd;
       return true;
@@ -597,6 +648,19 @@ class FileController {
       }
       debugPrint("Failed to openDirectory $path: $e");
       return false;
+    } finally {
+      if (_pendingDirectoryRequests > 0) {
+        _pendingDirectoryRequests--;
+      }
+      if (_pendingDirectoryRequests == 0 &&
+          _directoryRequestIdleWaiters.isNotEmpty) {
+        final waiters =
+            List<Completer<void>>.of(_directoryRequestIdleWaiters);
+        _directoryRequestIdleWaiters.clear();
+        for (final waiter in waiters) {
+          if (!waiter.isCompleted) waiter.complete();
+        }
+      }
     }
   }
 
@@ -650,7 +714,12 @@ class FileController {
     try {
       final fd = FileDirectory.fromJson(jsonDecode(evt['value']));
       final isHomeResponse = fileFetcher.isLikelyRemoteHomeResponse(fd.path);
-      fd.format(options.value.isWindows, sort: sortBy.value);
+      fd.format(
+        options.value.isWindows,
+        sort: sortBy.value,
+        ascending: iosSorting ? sortAscending : true,
+        iosGrouping: iosSorting,
+      );
       if (fd.id > 0) {
         final jobIndex = jobController.getJob(fd.id);
         if (jobIndex != -1) {
@@ -753,14 +822,42 @@ class FileController {
 
   bool _removeCheckboxRemember = false;
 
-  Future<void> removeAction(SelectedItems items) async {
+  Future<bool> _canDeleteIosLocalPath(String path) async {
+    if (!((isIOS || debugForceIosManagedDeleteGuard) && isLocal)) {
+      return true;
+    }
+    final blockReason =
+        await IosManagedDownloadsPathGuard.managedDeleteBlockReason([path]);
+    if (blockReason != null) {
+      debugPrint(blockReason);
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> removeAction(
+    SelectedItems items, {
+    List<Entry>? entriesSnapshot,
+  }) async {
     _removeCheckboxRemember = false;
     if (items.isLocal != isLocal) {
       debugPrint("Failed to removeFile, wrong files");
       return;
     }
+    final entriesToRemove =
+        entriesSnapshot ?? items.items.toList(growable: false);
+    if ((isIOS || debugForceIosManagedDeleteGuard) && isLocal) {
+      final blockReason =
+          await IosManagedDownloadsPathGuard.managedDeleteBlockReason(
+        entriesToRemove.map((entry) => entry.path),
+      );
+      if (blockReason != null) {
+        debugPrint(blockReason);
+        return;
+      }
+    }
     final isWindows = options.value.isWindows;
-    await Future.forEach(items.items, (Entry item) async {
+    await Future.forEach(entriesToRemove, (Entry item) async {
       final jobID = JobController.jobID.next();
       var title = "";
       var content = "";
@@ -800,6 +897,15 @@ class FileController {
               item.name,
               false);
           if (confirm == true) {
+            if (!await _canDeleteIosLocalPath(item.path)) {
+              jobController.updateJobStatus(
+                deleteJobId,
+                error: "cancel",
+                file_num: 0,
+                state: JobState.done,
+              );
+              return;
+            }
             await sendRemoveEmptyDir(
               item.path,
               0,
@@ -836,12 +942,25 @@ class FileController {
         );
         try {
           if (confirm == true) {
+            if (!await _canDeleteIosLocalPath(entries[i].path) ||
+                (item.isDirectory &&
+                    !await _canDeleteIosLocalPath(item.path))) {
+              jobController.updateJobStatus(
+                deleteJobId,
+                file_num: i,
+                error: "cancel",
+                state: JobState.done,
+              );
+              return;
+            }
             sendRemoveFile(entries[i].path, i, deleteJobId);
             final res = await jobController.jobResultListener.start();
             // handle remove res;
             if (item.isDirectory &&
                 res['file_num'] == (entries.length - 1).toString()) {
-              await sendRemoveEmptyDir(item.path, i, deleteJobId);
+              if (await _canDeleteIosLocalPath(item.path)) {
+                await sendRemoveEmptyDir(item.path, i, deleteJobId);
+              }
             }
           } else {
             jobController.updateJobStatus(deleteJobId,
@@ -850,11 +969,16 @@ class FileController {
           if (_removeCheckboxRemember) {
             if (confirm == true) {
               for (var j = i + 1; j < entries.length; j++) {
+                if (!await _canDeleteIosLocalPath(entries[j].path)) {
+                  break;
+                }
                 sendRemoveFile(entries[j].path, j, deleteJobId);
                 final res = await jobController.jobResultListener.start();
                 if (item.isDirectory &&
                     res['file_num'] == (entries.length - 1).toString()) {
-                  await sendRemoveEmptyDir(item.path, i, deleteJobId);
+                  if (await _canDeleteIosLocalPath(item.path)) {
+                    await sendRemoveEmptyDir(item.path, i, deleteJobId);
+                  }
                 }
               }
             } else {
@@ -1042,6 +1166,9 @@ class FileController {
 const _kOneWayFileTransferError = 'one-way-file-transfer-tip';
 
 class JobController {
+  @visibleForTesting
+  static bool debugForceIosRestoreGuard = false;
+
   static final JobID jobID = JobID();
   final jobTable = List<JobProgress>.empty(growable: true).obs;
   final jobResultListener = JobResultListener<Map<String, dynamic>>();
@@ -1371,6 +1498,38 @@ class JobController {
       currJobId = JobController.jobID.next();
     }
 
+    final guardedIosRestore =
+        isRemote && (isIOS || debugForceIosRestoreGuard);
+    String? restoreStagingRoot;
+    if (guardedIosRestore) {
+      String? blockReason;
+      try {
+        final support = await getApplicationSupportDirectory();
+        restoreStagingRoot =
+            path.join(support.path, 'RustDeskTransferStaging', 'downloads');
+        if (!IosDownloadJobRegistry.canRestore(
+          jobId: currJobId,
+          destinationPath: to,
+          stagingRootPath: restoreStagingRoot,
+          sessionId: sessionId,
+          sessionToken: this,
+        )) {
+          blockReason = '已阻止恢复不安全的下载任务：目标不在受控私有暂存与发布队列中，不会写入公开下载目录。';
+        }
+      } catch (error) {
+        blockReason = '无法确认受控私有暂存位置，已阻止恢复下载任务：$error';
+      }
+      if (blockReason != null) {
+        debugPrint(blockReason);
+        final dm = alogManager;
+        if (dm != null) {
+          msgBox(sessionId, 'custom-error-nook-nocancel-hasclose',
+              translate('Error'), blockReason, '', dm);
+        }
+        return;
+      }
+    }
+
     if (!isAutoStart) {
       if (!(isDesktop || isWebDesktop)) {
         // Don't add to job table if not auto start on mobile.
@@ -1394,8 +1553,7 @@ class JobController {
       jobTable.add(jobProgress);
     }
     registerTransferConflictBatch([currJobId]);
-    await bind.sessionAddJob(
-      sessionId: sessionId,
+    await restoreAddJob(
       isRemote: isRemote,
       includeHidden: showHidden,
       actId: currJobId,
@@ -1405,9 +1563,60 @@ class JobController {
     );
 
     if (isAutoStart) {
-      await bind.sessionResumeJob(
-          sessionId: sessionId, actId: currJobId, isRemote: isRemote);
+      if (guardedIosRestore &&
+          (restoreStagingRoot == null ||
+              !IosDownloadJobRegistry.canRestore(
+                jobId: currJobId,
+                destinationPath: to,
+                stagingRootPath: restoreStagingRoot,
+                sessionId: sessionId,
+                sessionToken: this,
+              ))) {
+        debugPrint('已取消恢复下载任务：队列已销毁或登记已注销');
+        unregisterTransferConflictJob(currJobId);
+        try {
+          await restoreCancelJob(actId: currJobId);
+        } catch (e) {
+          debugPrint('Failed to cancel unregistered restore job $currJobId: $e');
+        }
+        return;
+      }
+      await restoreResumeJob(actId: currJobId, isRemote: isRemote);
     }
+  }
+
+  Future<void> restoreAddJob({
+    required bool isRemote,
+    required bool includeHidden,
+    required int actId,
+    required String path,
+    required String to,
+    required int fileNum,
+  }) {
+    return bind.sessionAddJob(
+      sessionId: sessionId,
+      isRemote: isRemote,
+      includeHidden: includeHidden,
+      actId: actId,
+      path: path,
+      to: to,
+      fileNum: fileNum,
+    );
+  }
+
+  Future<void> restoreResumeJob({
+    required int actId,
+    required bool isRemote,
+  }) {
+    return bind.sessionResumeJob(
+      sessionId: sessionId,
+      actId: actId,
+      isRemote: isRemote,
+    );
+  }
+
+  Future<void> restoreCancelJob({required int actId}) {
+    return bind.sessionCancelJob(sessionId: sessionId, actId: actId);
   }
 
   void resumeJob(int jobId) {
@@ -1767,8 +1976,7 @@ class FileFetcher {
     }
     final downloadsPath = PathUtil.join(home.path, 'Downloads', isWindows);
     try {
-      final downloads =
-          await fetchDirectory(downloadsPath, false, showHidden);
+      final downloads = await fetchDirectory(downloadsPath, false, showHidden);
       if (remoteSessionGeneration != _remoteSessionGeneration) {
         throw StateError(_kRemoteSessionChangedError);
       }
@@ -1820,17 +2028,44 @@ class FileDirectory {
   }
 
   // generate full path for every entry , init sort style if need.
-  format(bool isWindows, {SortBy? sort}) {
+  format(
+    bool isWindows, {
+    SortBy? sort,
+    bool ascending = true,
+    bool iosGrouping = false,
+  }) {
     for (var entry in entries) {
       entry.path = PathUtil.join(path, entry.name, isWindows);
     }
     if (sort != null) {
-      changeSortStyle(sort);
+      changeSortStyle(
+        sort,
+        ascending: ascending,
+        iosGrouping: iosGrouping,
+      );
     }
   }
 
-  changeSortStyle(SortBy sort, {bool ascending = true}) {
-    entries = _sortList(entries, sort, ascending);
+  changeSortStyle(
+    SortBy sort, {
+    bool ascending = true,
+    bool iosGrouping = false,
+  }) {
+    entries = iosGrouping
+        ? sortIosFileItems(
+            entries,
+            field: _iosSortField(sort),
+            ascending: ascending,
+            keyOf: (entry) => IosFileSortKey(
+              name: entry.name,
+              path: entry.path,
+              size: entry.size,
+              modifiedTime: entry.modifiedTime > 0 ? entry.modifiedTime : null,
+              isDirectory: entry.isDirectory,
+              isDrive: entry.isDrive,
+            ),
+          )
+        : _sortList(entries, sort, ascending);
   }
 
   clear() {
@@ -2134,6 +2369,19 @@ class SelectedItems {
   }
 }
 
+IosFileSortField _iosSortField(SortBy sort) {
+  switch (sort) {
+    case SortBy.name:
+      return IosFileSortField.name;
+    case SortBy.type:
+      return IosFileSortField.type;
+    case SortBy.modified:
+      return IosFileSortField.modified;
+    case SortBy.size:
+      return IosFileSortField.size;
+  }
+}
+
 // edited from [https://github.com/DevsOnFlutter/file_manager/blob/c1bf7f0225b15bcb86eba602c60acd5c4da90dd8/lib/file_manager.dart#L22]
 List<Entry> _sortList(List<Entry> list, SortBy sortType, bool ascending) {
   if (sortType == SortBy.name) {
@@ -2309,10 +2557,8 @@ class FileDialogEventLoop
   }
 
   @override
-  Future<void> onEventError(
-      BaseEvent<FileDialogType, Map<String, dynamic>> evt,
-      Object error,
-      StackTrace stackTrace) async {
+  Future<void> onEventError(BaseEvent<FileDialogType, Map<String, dynamic>> evt,
+      Object error, StackTrace stackTrace) async {
     final event = evt as _FileDialogEvent;
     final model = event.fileModel.target;
     final jobId = int.tryParse(evt.data['id']?.toString() ?? '');

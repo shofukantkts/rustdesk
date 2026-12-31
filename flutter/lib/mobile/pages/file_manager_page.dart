@@ -7,11 +7,16 @@ import 'package:flutter_breadcrumb/flutter_breadcrumb.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
+import 'package:path/path.dart' as p;
 import 'package:toggle_switch/toggle_switch.dart';
 
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
+import '../../models/ios_file_sort.dart';
+import '../../models/ios_file_sort_preferences.dart';
+import '../../models/ios_managed_paths.dart';
+import '../../models/ios_managed_refresh.dart';
 import '../widgets/ios_transfer_queue.dart';
 
 typedef _IosTransferSource = ({
@@ -20,6 +25,8 @@ typedef _IosTransferSource = ({
   int size,
   bool isDirectory,
 });
+
+enum IosManagedDeleteHandling { notManaged, handled, deleted }
 
 class FileManagerPage extends StatefulWidget {
   FileManagerPage(
@@ -75,7 +82,8 @@ extension SelectModeExt on Rx<SelectMode> {
   }
 }
 
-class _FileManagerPageState extends State<FileManagerPage> {
+class _FileManagerPageState extends State<FileManagerPage>
+    with WidgetsBindingObserver {
   static const MethodChannel _iosFilesChannel =
       MethodChannel('rustdesk/ios_files');
 
@@ -88,6 +96,26 @@ class _FileManagerPageState extends State<FileManagerPage> {
   int _sessionGeneration = 0;
   Future<void>? _sessionTeardownFuture;
   Route<dynamic>? _ownerRoute;
+  IosFileCapabilities _iosFileCapabilities = IosFileCapabilities.unavailable;
+  StreamSubscription<IosManagedFileChange>? _managedFileChanges;
+  StreamSubscription<FileDirectory>? _localDirectoryChanges;
+  final _iosSortPreferenceRevisions = IosPageSortPreferenceRevisions();
+  bool _iosReconcileInFlight = false;
+  bool _iosReconcileDirty = false;
+  int _iosReconcileToken = 0;
+  late final IosManagedDirectoryRefreshGate _iosManagedRefreshGate =
+      IosManagedDirectoryRefreshGate(
+    hasPendingRequest: () => model.localController.hasPendingDirectoryRequest,
+    waitForIdle: () => model.localController.waitForDirectoryRequestsIdle(),
+    isManagedDirectory: () =>
+        mounted &&
+        _isManagedDownloadsPath(model.localController.directory.value.path),
+    refresh: () {
+      final controller = model.localController;
+      controller.invalidateDirectoryRequests();
+      return _refreshIosManagedDirectoryView();
+    },
+  );
 
   FileController get currentFileController =>
       showLocal ? model.localController : model.remoteController;
@@ -95,8 +123,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
   DirectoryOptions get currentOptions => currentFileController.options.value;
   final _uniqueKey = UniqueKey();
 
-  IosTransferQueue get iosTransferQueue =>
-      _iosTransferQueue ??= IosTransferQueue(jobController: model.jobController);
+  IosTransferQueue get iosTransferQueue => _iosTransferQueue ??=
+      IosTransferQueue(jobController: model.jobController);
 
   Future<T> _runAndroidDocumentPicker<T>(Future<T> Function() action) async {
     gFFI.ffiModel.beginAndroidDocumentPicker();
@@ -130,7 +158,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
           continue;
         }
         final destination =
-          PathUtil.join(importDirectory, name, importIsWindows);
+            PathUtil.join(importDirectory, name, importIsWindows);
         var overwrite = false;
         if (await File(destination).exists()) {
           final overwriteResult = await model.showFileConfirmDialog(
@@ -140,8 +168,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
           overwrite = true;
         }
         try {
-          final success = await gFFI.invokeMethod(
-              AndroidChannel.kImportFile,
+          final success = await gFFI.invokeMethod(AndroidChannel.kImportFile,
               {'uri': uri, 'path': destination, 'overwrite': overwrite});
           if (success == true) {
             imported++;
@@ -167,8 +194,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
   Future<void> _exportFile(Entry entry) async {
     try {
-      final exported = await _runAndroidDocumentPicker(() => gFFI
-          .invokeMethod(AndroidChannel.kExportFile, {'path': entry.path}));
+      final exported = await _runAndroidDocumentPicker(() =>
+          gFFI.invokeMethod(AndroidChannel.kExportFile, {'path': entry.path}));
       if (exported == true) {
         showToast(translate('Successful'));
       }
@@ -248,8 +275,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
   Future<void> _exportPaths(Iterable<String> paths) async {
     try {
-      final result = await _runAndroidDocumentPicker(() =>
-          gFFI.invokeMethodWithResult<Map<dynamic, dynamic>>(
+      final result = await _runAndroidDocumentPicker(() => gFFI
+          .invokeMethodWithResult<Map<dynamic, dynamic>>(
               AndroidChannel.kExportFiles, {'paths': paths.toList()}));
       if (result == null) return;
       final exported = result['exported'] as int? ?? 0;
@@ -268,6 +295,25 @@ class _FileManagerPageState extends State<FileManagerPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    if (isIOS) {
+      unawaited(_loadIosSortPreferences());
+      unawaited(_loadIosFileCapabilities());
+      _managedFileChanges =
+          IosManagedFileCoordinator.shared.changes.listen((_) {
+        if (!mounted) return;
+        unawaited(_reconcileIosManagedDownloads());
+        final controller = model.localController;
+        final currentPath = controller.directory.value.path;
+        if (_isManagedDownloadsPath(currentPath)) {
+          _iosManagedRefreshGate.schedule();
+        }
+      });
+      _localDirectoryChanges = model.localController.directory.listen((_) {
+        unawaited(_reconcileIosManagedDownloads());
+      });
+      unawaited(_reconcileIosManagedDownloads());
+    }
     widget.sessionToken?.attachPage();
     _sessionRegistered = gFFI.start(widget.id,
         isFileTransfer: true,
@@ -289,13 +335,12 @@ class _FileManagerPageState extends State<FileManagerPage> {
       return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      gFFI.dialogManager
-          .showLoading(translate('Connecting...'),
-              onCancel: () => closeOwnerConnection(
-                    isOwnerValid: _ownsCurrentSession,
-                    owner: gFFI,
-                    id: widget.id,
-                  ));
+      gFFI.dialogManager.showLoading(translate('Connecting...'),
+          onCancel: () => closeOwnerConnection(
+                isOwnerValid: _ownsCurrentSession,
+                owner: gFFI,
+                id: widget.id,
+              ));
     });
     gFFI.ffiModel.updateEventListener(gFFI.sessionId, widget.id);
     WakelockManager.enable(_uniqueKey);
@@ -309,7 +354,10 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _iosTransferQueue?.dispose();
+    unawaited(_managedFileChanges?.cancel());
+    unawaited(_localDirectoryChanges?.cancel());
     IosSessionRouteOwner.unregister(gFFI, route: _ownerRoute);
     try {
       super.dispose();
@@ -319,6 +367,22 @@ class _FileManagerPageState extends State<FileManagerPage> {
   }
 
   bool _ownsCurrentSession() => gFFI.sessionGeneration == _sessionGeneration;
+
+  bool _isManagedDownloadsPath(String path) {
+    if (path.isEmpty) return false;
+    return p.split(p.normalize(path)).contains('RustDeskDownloads');
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && isIOS) {
+      unawaited(_reconcileIosManagedDownloads());
+      final controller = model.localController;
+      if (_isManagedDownloadsPath(controller.directory.value.path)) {
+        _iosManagedRefreshGate.schedule();
+      }
+    }
+  }
 
   void _startSessionTeardown() {
     if (_sessionTeardownFuture != null) return;
@@ -380,6 +444,345 @@ class _FileManagerPageState extends State<FileManagerPage> {
         .toList(growable: false);
   }
 
+  SortBy _sortByForField(IosFileSortField field) {
+    switch (field) {
+      case IosFileSortField.name:
+        return SortBy.name;
+      case IosFileSortField.type:
+        return SortBy.type;
+      case IosFileSortField.modified:
+        return SortBy.modified;
+      case IosFileSortField.size:
+        return SortBy.size;
+    }
+  }
+
+  IosFileSortField _fieldForSortBy(SortBy sort) {
+    switch (sort) {
+      case SortBy.name:
+        return IosFileSortField.name;
+      case SortBy.type:
+        return IosFileSortField.type;
+      case SortBy.modified:
+        return IosFileSortField.modified;
+      case SortBy.size:
+        return IosFileSortField.size;
+    }
+  }
+
+  Future<void> _loadIosSortPreferences() async {
+    final snapshot = _iosSortPreferenceRevisions.capture();
+    final preferences = await Future.wait([
+      IosFileSortPreferences.shared.load(IosFileSortView.pageLocal),
+      IosFileSortPreferences.shared.load(IosFileSortView.pageRemote),
+    ]);
+    if (!mounted) return;
+    if (snapshot.isLocalCurrent(_iosSortPreferenceRevisions)) {
+      model.localController.changeSortStyle(
+        _sortByForField(preferences[0].field),
+        ascending: preferences[0].ascending,
+      );
+    }
+    if (snapshot.isRemoteCurrent(_iosSortPreferenceRevisions)) {
+      model.remoteController.changeSortStyle(
+        _sortByForField(preferences[1].field),
+        ascending: preferences[1].ascending,
+      );
+    }
+    setState(() {});
+  }
+
+  void _onIosPageSortChanged(
+    bool isLocal,
+    SortBy sort,
+    bool ascending,
+  ) {
+    _iosSortPreferenceRevisions.recordChange(isLocal: isLocal);
+    IosFileSortPreferences.shared
+        .save(
+      isLocal ? IosFileSortView.pageLocal : IosFileSortView.pageRemote,
+      IosFileSortPreference(
+        field: _fieldForSortBy(sort),
+        ascending: ascending,
+      ),
+    )
+        .catchError((Object error) {
+      debugPrint('Failed to persist iOS file sort preference: $error');
+    });
+  }
+
+  Future<void> _loadIosFileCapabilities() async {
+    final capabilities = await IosFileBridge(_iosFilesChannel).capabilities();
+    if (mounted) {
+      setState(() => _iosFileCapabilities = capabilities);
+    }
+  }
+
+  Future<bool> _refreshIosManagedDirectoryView() async {
+    if (!isIOS) return true;
+    final controller = model.localController;
+    final localPath = controller.directory.value.path;
+    if (localPath.isEmpty || !_isManagedDownloadsPath(localPath)) {
+      return true;
+    }
+    if (controller.hasPendingDirectoryRequest) {
+      _iosManagedRefreshGate.schedule();
+      return false;
+    }
+    final generation = controller.directoryRequestGeneration;
+    try {
+      final downloads = await IosTransferStorage.downloadsDirectory();
+      if (!controller.isDirectoryRequestCurrent(
+            generation: generation,
+            path: localPath,
+            mounted: mounted,
+          ) ||
+          !_isManagedDownloadsPath(controller.directory.value.path)) {
+        return false;
+      }
+      final root = p.normalize(downloads.path);
+      final current = p.normalize(controller.directory.value.path);
+      final affected = p.equals(current, root) || p.isWithin(root, current);
+      if (!affected) return true;
+      final refreshFuture = controller.refresh();
+      final refreshGeneration = controller.directoryRequestGeneration;
+      await refreshFuture;
+      if (!controller.isDirectoryRequestCurrent(
+            generation: refreshGeneration,
+            path: localPath,
+            mounted: mounted,
+          ) ||
+          !_isManagedDownloadsPath(controller.directory.value.path)) {
+        return false;
+      }
+      if (mounted) setState(() {});
+      return true;
+    } catch (error) {
+      debugPrint('Failed to refresh managed download directory: $error');
+      return true;
+    }
+  }
+
+  Future<void> _reconcileIosManagedDownloads() async {
+    if (!isIOS) return;
+    final queue = iosTransferQueue;
+    if (_iosReconcileInFlight) {
+      _iosReconcileDirty = true;
+      return;
+    }
+    _iosReconcileInFlight = true;
+    final token = ++_iosReconcileToken;
+    try {
+      do {
+        _iosReconcileDirty = false;
+        final controller = model.localController;
+        final generation = controller.directoryRequestGeneration;
+        final directoryPath = controller.directory.value.path;
+        final enumeration =
+            IosManagedFileCoordinator.shared.enumerationGeneration;
+        var changed = false;
+        try {
+          changed = await queue.reconcileCompletedDownloads();
+        } catch (error) {
+          debugPrint('Failed to reconcile managed downloads: $error');
+        }
+        if (!mounted || token != _iosReconcileToken) return;
+        if (generation != controller.directoryRequestGeneration ||
+            directoryPath != controller.directory.value.path ||
+            enumeration !=
+                IosManagedFileCoordinator.shared.enumerationGeneration) {
+          _iosReconcileDirty = true;
+          continue;
+        }
+        if (changed && _isManagedDownloadsPath(directoryPath)) {
+          await _refreshIosManagedDirectoryView();
+          if (!mounted || token != _iosReconcileToken) return;
+        }
+      } while (_iosReconcileDirty && mounted);
+    } catch (error) {
+      debugPrint('Failed to reconcile managed downloads: $error');
+    } finally {
+      _iosReconcileInFlight = false;
+    }
+  }
+
+  Future<IosManagedDeleteHandling> _handleIosManagedDelete(
+    List<Entry> entries,
+    bool isLocal,
+  ) async {
+    if (!isIOS || !isLocal || entries.isEmpty) {
+      return IosManagedDeleteHandling.notManaged;
+    }
+    Directory downloads;
+    try {
+      downloads = await IosTransferStorage.downloadsDirectory();
+    } catch (error) {
+      debugPrint('Failed to resolve managed download directory: $error');
+      if (mounted) showToast('无法确认受管下载目录，已阻止删除');
+      return IosManagedDeleteHandling.handled;
+    }
+    final root = IosManagedDownloadsPathGuard.resolveCanonicalPath(
+      downloads.path,
+    );
+    if (root == null) {
+      if (mounted) showToast('无法安全确认受管下载目录，已阻止删除');
+      return IosManagedDeleteHandling.handled;
+    }
+    final paths = <String>[];
+    for (final entry in entries) {
+      final resolved =
+          IosManagedDownloadsPathGuard.resolveCanonicalPath(entry.path);
+      if (resolved == null) {
+        if (mounted) showToast('无法安全确认本地删除路径，已阻止删除');
+        return IosManagedDeleteHandling.handled;
+      }
+      paths.add(resolved);
+    }
+    final touchesManagedRoot = paths.any(
+      (path) => IosManagedDownloadsPathGuard.touchesResolvedRoot(
+        rootCanonical: root,
+        candidateCanonical: path,
+      ),
+    );
+    if (!touchesManagedRoot) return IosManagedDeleteHandling.notManaged;
+    IosManagedDirectoryIdentity? rootIdentity;
+    try {
+      rootIdentity = await IosTransferStorage.statManagedDownloadsRoot();
+    } catch (error) {
+      debugPrint('Failed to inspect managed download directory: $error');
+    }
+    if (rootIdentity == null) {
+      if (mounted) showToast('无法确认受管下载目录身份，已阻止删除');
+      return IosManagedDeleteHandling.handled;
+    }
+    if (entries.length != 1) {
+      if (mounted) showToast('受管下载目录每次只能安全删除一个普通文件');
+      return IosManagedDeleteHandling.handled;
+    }
+    final entry = entries.single;
+    final target = paths.single;
+    if (p.equals(target, root) || p.isWithin(target, root)) {
+      if (mounted) {
+        showToast('不能在此删除 App 下载目录本身或其上级目录');
+      }
+      return IosManagedDeleteHandling.handled;
+    }
+    if (!entry.isFile ||
+        entry.isDirectory ||
+        !p.equals(p.dirname(target), root) ||
+        p.basename(target) != entry.name ||
+        !IosManagedDownloadsPathGuard.isDirectManagedRegularEntry(
+          rootCanonical: root,
+          entryPath: entry.path,
+        )) {
+      if (mounted) {
+        showToast('受管下载目录仅支持逐个安全删除其中的普通文件');
+      }
+      return IosManagedDeleteHandling.handled;
+    }
+    IosFileIdentity? identity;
+    try {
+      identity = await IosTransferStorage.statDownloadedFile(entry.name);
+    } catch (error) {
+      debugPrint('Failed to inspect managed download ${entry.name}: $error');
+      if (mounted) showToast('无法安全确认该文件，已取消删除');
+      return IosManagedDeleteHandling.handled;
+    }
+    if (identity == null) {
+      IosManagedFileCoordinator.shared.reportRemoved(
+        target,
+        kind: IosManagedFileChangeKind.missing,
+      );
+      if (mounted) showToast('文件已在外部删除');
+      return IosManagedDeleteHandling.deleted;
+    }
+    IosManagedDirectoryIdentity? rootIdentityAfterStat;
+    try {
+      rootIdentityAfterStat =
+          await IosTransferStorage.statManagedDownloadsRoot();
+    } catch (error) {
+      debugPrint('Failed to re-inspect managed download directory: $error');
+    }
+    if (rootIdentityAfterStat == null ||
+        !rootIdentity.matches(rootIdentityAfterStat)) {
+      if (mounted) showToast('受管下载目录身份已变化，已取消删除');
+      return IosManagedDeleteHandling.handled;
+    }
+    final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('删除已下载文件'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  entry.name,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 10),
+                const Text('仅删除 App 下载目录中的本地副本，不会影响电脑上的原文件'),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: Theme.of(dialogContext).colorScheme.error,
+                  foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+                ),
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('删除'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+    if (!confirmed || !mounted) return IosManagedDeleteHandling.handled;
+    IosManagedDirectoryIdentity? rootIdentityAfterConfirm;
+    try {
+      rootIdentityAfterConfirm =
+          await IosTransferStorage.statManagedDownloadsRoot();
+    } catch (error) {
+      debugPrint('Failed to re-inspect managed download directory: $error');
+    }
+    if (rootIdentityAfterConfirm == null ||
+        !rootIdentity.matches(rootIdentityAfterConfirm)) {
+      if (mounted) showToast('受管下载目录身份已变化，已取消删除');
+      return IosManagedDeleteHandling.handled;
+    }
+    try {
+      final outcome = await IosManagedFileDeleteService.delete(
+        name: entry.name,
+        identity: identity,
+      );
+      if (mounted) {
+        showToast(outcome.missing ? '文件已在外部删除' : '已删除本地副本');
+      }
+      return IosManagedDeleteHandling.deleted;
+    } on IosFileOperationBusyException catch (error) {
+      if (mounted) showToast(error.message);
+      return IosManagedDeleteHandling.handled;
+    } on IosFileDeleteException catch (error) {
+      debugPrint('Failed to delete managed download: $error');
+      if (mounted) {
+        showToast(
+          error.code == 'recoverable_quarantine'
+              ? '文件已移入隔离区且未删除，可在「已下载」页恢复隔离文件'
+              : '删除失败：$error',
+        );
+      }
+      return IosManagedDeleteHandling.handled;
+    } catch (error) {
+      debugPrint('Failed to delete managed download: $error');
+      if (mounted) showToast('删除失败，请稍后重试');
+      return IosManagedDeleteHandling.handled;
+    }
+  }
+
   Future<bool> _confirmIosDestination({
     required bool sending,
     required int fileCount,
@@ -390,8 +793,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final itemSummary = switch ((fileCount, directoryCount)) {
       (final files, 0) => '共 $files 个文件',
       (0, final directories) => '共 $directories 个目录',
-      (final files, final directories) =>
-        '共 $files 个文件、$directories 个目录',
+      (final files, final directories) => '共 $files 个文件、$directories 个目录',
     };
     return await showDialog<bool>(
           context: context,
@@ -478,6 +880,26 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final selected = _iosSources(model.remoteController.selectedItems.items);
     if (selected.isEmpty) {
       showToast('请先在电脑目录选择文件');
+      return;
+    }
+    if (selected.any((source) => source.isDirectory)) {
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('目录下载暂不可用'),
+          content: const Text(
+            '目录下载将在下一阶段通过独立暂存与原子发布接入。'
+            '为避免覆盖已有文件，本版暂不下载目录；'
+            '仍可单独选择文件下载到 iPhone。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('知道了'),
+            ),
+          ],
+        ),
+      );
       return;
     }
     late final Directory downloads;
@@ -605,7 +1027,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
       _IosTransferSource source,
       int jobId,
       String targetPath,
-      String? temporaryPath,
+      String temporaryPath,
     })>[];
     var prepareFailed = 0;
     for (var index = 0; index < sources.length; index++) {
@@ -618,24 +1040,18 @@ class _FileManagerPageState extends State<FileManagerPage> {
         ..entryType = source.isDirectory ? 0 : 4;
       final jobId = model.jobController.addTransferJob(entry, true);
       try {
-        String fileName;
-        String targetPath;
-        String? temporaryPath;
         if (source.isDirectory) {
-          fileName = source.name;
-          targetPath =
-              await IosTransferStorage.availableDownloadPath(source.name);
-        } else {
-          final destination =
-              await IosTransferStorage.prepareDownload(jobId, source.name);
-          fileName = destination.fileName;
-          targetPath = destination.targetPath;
-          temporaryPath = destination.temporaryPath;
+          throw UnsupportedError('目录下载暂不可用');
         }
+        final destination =
+            await IosTransferStorage.prepareDownload(jobId, source.name);
+        final fileName = destination.fileName;
+        final targetPath = destination.targetPath;
+        final temporaryPath = destination.temporaryPath;
         if (replaceJobId != null && index == 0) {
           queue.removeRecord(replaceJobId);
         }
-        queue.registerJob(
+        final registered = queue.registerJob(
           jobId: jobId,
           direction: IosTransferDirection.download,
           fileName: fileName,
@@ -646,6 +1062,26 @@ class _FileManagerPageState extends State<FileManagerPage> {
           temporaryPath: temporaryPath,
           isDirectory: source.isDirectory,
         );
+        if (!registered) {
+          await IosTransferStorage.discardDownloadStaging(temporaryPath);
+          model.jobController.updateJobStatus(
+            jobId,
+            error: '下载队列已关闭；已取消本次下载',
+          );
+          if (queue.isDisposed) {
+            for (final pending in jobs) {
+              await IosTransferStorage.discardDownloadStaging(
+                pending.temporaryPath,
+              );
+              model.jobController.updateJobStatus(
+                pending.jobId,
+                error: '下载队列已关闭；已取消本次下载',
+              );
+            }
+            jobs.clear();
+          }
+          break;
+        }
         jobs.add(
           (
             source: source,
@@ -659,43 +1095,47 @@ class _FileManagerPageState extends State<FileManagerPage> {
         debugPrint('Failed to prepare download ${source.name}: $error');
         model.jobController.updateJobStatus(
           jobId,
-          error: '准备下载目录失败：$error',
+          error: source.isDirectory
+              ? '目录下载暂不可用；将在下一阶段通过独立暂存与原子发布接入'
+              : '准备下载目录失败：$error',
         );
       }
     }
     model.jobController
         .registerTransferConflictBatch(jobs.map((item) => item.jobId));
-    var started = 0;
-    for (final job in jobs) {
-      try {
+    final started = await dispatchIosDownloadBatch(
+      queue,
+      jobController: model.jobController,
+      jobs: jobs,
+      jobIdOf: (job) => job.jobId,
+      temporaryPathOf: (job) => job.temporaryPath,
+      send: (job, markSubmitted) async {
         if (gFFI.closed ||
             gFFI.sessionGeneration != sessionGen ||
             gFFI.ffiModel.iosReconnectEpoch != epoch ||
             gFFI.ffiModel.rustConnectionRound != startRustRound) {
           throw StateError('会话或连接已变更');
         }
-        if (!queue.canDispatch(job.jobId)) {
-          continue;
-        }
+        markSubmitted();
         await bind.sessionSendFiles(
           sessionId: gFFI.sessionId,
           actId: job.jobId,
           path: job.source.path,
-          to: job.temporaryPath ?? job.targetPath,
+          to: job.temporaryPath,
           fileNum: 0,
           includeHidden: false,
           isRemote: true,
           isDir: job.source.isDirectory,
         );
-        started++;
-      } catch (error) {
+      },
+      onError: (job, error) {
         debugPrint('Failed to download ${job.source.name}: $error');
         model.jobController.updateJobStatus(
           job.jobId,
           error: '下载失败：$error',
         );
-      }
-    }
+      },
+    );
     if (mounted) {
       if (prepareFailed > 0 && started == 0) {
         showToast('下载失败');
@@ -735,26 +1175,42 @@ class _FileManagerPageState extends State<FileManagerPage> {
   }
 
   Future<void> _runIosFileAction({
-    required Future<bool> Function(IosFileBridge bridge) action,
+    required String path,
+    required IosManagedFileOperationKind kind,
     required String actionName,
     String? successMessage,
+    IosFileIdentity? expectedIdentity,
+    Rect? anchor,
   }) async {
+    final lease =
+        IosManagedFileOperations.shared.beginFileOperation(path, kind);
+    if (lease == null) {
+      if (mounted) showToast('文件正在删除或发布，请稍后再试');
+      return;
+    }
     gFFI.ffiModel.beginIosDocumentPicker();
     try {
-      final completed = await action(IosFileBridge(_iosFilesChannel));
+      final completed = await openIosManagedDownloadFile(
+        bridge: IosFileBridge(_iosFilesChannel),
+        path: path,
+        kind: kind,
+        actionName: actionName,
+        expectedIdentity: expectedIdentity,
+        anchor: anchor,
+        queue: iosTransferQueue,
+        onError: (message) {
+          if (mounted) showToast(message);
+        },
+      );
       if (completed && successMessage != null && mounted) {
         showToast(successMessage);
-      }
-    } on PlatformException catch (error) {
-      debugPrint('$actionName failed: $error');
-      if (mounted) {
-        showToast(iosFilesBridgeErrorText(error, action: actionName));
       }
     } catch (error) {
       debugPrint('$actionName failed: $error');
       if (mounted) showToast('$actionName失败');
     } finally {
       gFFI.ffiModel.endIosDocumentPicker();
+      lease.release();
     }
   }
 
@@ -765,9 +1221,11 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final path = record.readyPath;
     if (path == null) return;
     await _runIosFileAction(
-      action: (bridge) => bridge.exportToFiles(path),
+      path: path,
+      kind: IosManagedFileOperationKind.export,
       actionName: '保存到「文件」',
       successMessage: '已保存到「文件」：${record.fileName}',
+      expectedIdentity: record.fileIdentity,
     );
   }
 
@@ -778,8 +1236,10 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final path = record.readyPath;
     if (path == null) return;
     await _runIosFileAction(
-      action: (bridge) => bridge.preview(path),
+      path: path,
+      kind: IosManagedFileOperationKind.preview,
       actionName: '预览',
+      expectedIdentity: record.fileIdentity,
     );
   }
 
@@ -790,8 +1250,11 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final path = record.readyPath;
     if (path == null) return;
     await _runIosFileAction(
-      action: (bridge) => bridge.share(path, anchor: anchor),
+      path: path,
+      kind: IosManagedFileOperationKind.share,
       actionName: '分享',
+      expectedIdentity: record.fileIdentity,
+      anchor: anchor,
     );
   }
 
@@ -835,6 +1298,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
                   onSave: _saveIosRecord,
                   onPreview: _previewIosRecord,
                   onShare: _shareIosRecord,
+                  saveEnabled: _iosFileCapabilities.filesExportAvailable,
+                  previewEnabled: _iosFileCapabilities.previewAvailable,
+                  shareEnabled: _iosFileCapabilities.shareAvailable,
                 ),
               ],
             ),
@@ -846,10 +1312,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
   Widget _buildIosActionBar() {
     return Obx(() {
-      final localCount =
-          model.localController.selectedItems.items
-              .where((e) => e.isFile || e.isDirectory)
-              .length;
+      final localCount = model.localController.selectedItems.items
+          .where((e) => e.isFile || e.isDirectory)
+          .length;
       final remoteCount = model.remoteController.selectedItems.items
           .where((e) => e.isFile || e.isDirectory)
           .length;
@@ -877,8 +1342,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
                 key: const ValueKey('ios-download-to-iphone'),
                 onPressed: _confirmIosDownloadToIphone,
                 icon: const Icon(Icons.download_rounded, size: 18),
-                label:
-                    Text('下载到 iPhone${remoteCount > 0 ? ' ($remoteCount)' : ''}'),
+                label: Text(
+                    '下载到 iPhone${remoteCount > 0 ? ' ($remoteCount)' : ''}'),
               ),
             ),
           ],
@@ -1104,10 +1569,19 @@ class _FileManagerPageState extends State<FileManagerPage> {
                   ? FileManagerView(
                       controller: model.localController,
                       selectMode: selectMode,
+                      onDeleteEntries: isIOS ? _handleIosManagedDelete : null,
+                      onSortChanged: isIOS
+                          ? (sort, ascending) =>
+                              _onIosPageSortChanged(true, sort, ascending)
+                          : null,
                     )
                   : FileManagerView(
                       controller: model.remoteController,
                       selectMode: selectMode,
+                      onSortChanged: isIOS
+                          ? (sort, ascending) =>
+                              _onIosPageSortChanged(false, sort, ascending)
+                          : null,
                     ),
             ),
           ],
@@ -1140,21 +1614,21 @@ class _FileManagerPageState extends State<FileManagerPage> {
               },
               actions: [
                 if (isAndroid &&
-                    selectedItems?.isLocal == true &&
-                    selectedItems?.items.isNotEmpty == true) ...[
-                  if (selectedItems!.items.length == 1 &&
-                      selectedItems!.items.single.isFile)
+                    selectedItems != null &&
+                    selectedItems.isLocal &&
+                    selectedItems.items.isNotEmpty) ...[
+                  if (selectedItems.items.length == 1 &&
+                      selectedItems.items.single.isFile)
                     IconButton(
                       tooltip: translate("Save as"),
                       icon: Icon(Icons.save_alt),
-                      onPressed: () =>
-                          _exportFile(selectedItems!.items.single),
+                      onPressed: () => _exportFile(selectedItems.items.single),
                     )
                   else
                     IconButton(
                       tooltip: translate("Export"),
                       icon: Icon(Icons.drive_folder_upload),
-                      onPressed: () => _exportItems(selectedItems!),
+                      onPressed: () => _exportItems(selectedItems),
                     ),
                 ],
                 IconButton(
@@ -1166,8 +1640,28 @@ class _FileManagerPageState extends State<FileManagerPage> {
                   onPressed: selectedItems != null
                       ? () async {
                           if (selectedItems.items.isNotEmpty) {
-                            await currentFileController
-                                .removeAction(selectedItems);
+                            final snapshot =
+                                selectedItems.items.toList(growable: false);
+                            final isLocalSnapshot = selectedItems.isLocal;
+                            var removeNormally = true;
+                            if (isIOS && isLocalSnapshot) {
+                              final handling = await _handleIosManagedDelete(
+                                snapshot,
+                                true,
+                              );
+                              removeNormally = handling ==
+                                  IosManagedDeleteHandling.notManaged;
+                              if (handling ==
+                                  IosManagedDeleteHandling.handled) {
+                                return;
+                              }
+                            }
+                            if (removeNormally) {
+                              await currentFileController.removeAction(
+                                selectedItems,
+                                entriesSnapshot: snapshot,
+                              );
+                            }
                             selectedItems.items.clear();
                             selectMode.value = SelectMode.none;
                           }
@@ -1293,8 +1787,18 @@ class _FileManagerPageState extends State<FileManagerPage> {
 class FileManagerView extends StatefulWidget {
   final FileController controller;
   final Rx<SelectMode> selectMode;
+  final Future<IosManagedDeleteHandling> Function(
+    List<Entry> entries,
+    bool isLocal,
+  )? onDeleteEntries;
+  final void Function(SortBy sort, bool ascending)? onSortChanged;
 
-  FileManagerView({required this.controller, required this.selectMode});
+  FileManagerView({
+    required this.controller,
+    required this.selectMode,
+    this.onDeleteEntries,
+    this.onSortChanged,
+  });
 
   @override
   State<StatefulWidget> createState() => _FileManagerViewState();
@@ -1303,7 +1807,6 @@ class FileManagerView extends StatefulWidget {
 class _FileManagerViewState extends State<FileManagerView> {
   final _listScrollController = ScrollController();
   final _breadCrumbScroller = ScrollController();
-  late final ascending = Rx<bool>(controller.sortAscending);
 
   bool get isLocal => widget.controller.isLocal;
   FileController get controller => widget.controller;
@@ -1408,11 +1911,23 @@ class _FileManagerViewState extends State<FileManagerView> {
                                   )
                               ];
                             },
-                            onSelected: (v) {
+                            onSelected: (v) async {
                               if (v == "delete") {
                                 final items = SelectedItems(isLocal: isLocal);
                                 items.add(entries[index]);
-                                controller.removeAction(items);
+                                final onDelete = widget.onDeleteEntries;
+                                if (onDelete != null) {
+                                  final handling =
+                                      await onDelete([entries[index]], isLocal);
+                                  if (handling !=
+                                      IosManagedDeleteHandling.notManaged) {
+                                    return;
+                                  }
+                                }
+                                controller.removeAction(
+                                  items,
+                                  entriesSnapshot: [entries[index]],
+                                );
                               } else if (v == "multi_select") {
                                 _selectedItems.clear();
                                 widget.selectMode.toggle(isLocal);
@@ -1467,6 +1982,68 @@ class _FileManagerViewState extends State<FileManagerView> {
     });
   }
 
+  void _changeSort(SortBy sort, bool ascending) {
+    controller.changeSortStyle(sort, ascending: ascending);
+    widget.onSortChanged?.call(sort, ascending);
+  }
+
+  IconData _sortFieldIcon(SortBy sort) {
+    switch (sort) {
+      case SortBy.name:
+        return Icons.sort_by_alpha;
+      case SortBy.type:
+        return Icons.category_outlined;
+      case SortBy.modified:
+        return Icons.schedule;
+      case SortBy.size:
+        return Icons.straighten;
+    }
+  }
+
+  Widget _buildIosSortControls() {
+    return Obx(() {
+      final sort = controller.sortBy.value;
+      final ascending = controller.sortAscending;
+      controller.sortVersion.value;
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          PopupMenuButton<SortBy>(
+            key: const ValueKey('ios-sort-field'),
+            tooltip:
+                '当前排序：${translate(sort.toString())} · ${ascending ? '升序' : '降序'}',
+            icon: Icon(_sortFieldIcon(sort)),
+            itemBuilder: (context) => SortBy.values
+                .map(
+                  (candidate) => CheckedPopupMenuItem<SortBy>(
+                    value: candidate,
+                    checked: candidate == sort,
+                    child: Text(
+                      candidate == sort
+                          ? '${translate(candidate.toString())} · ${ascending ? '升序' : '降序'}'
+                          : translate(candidate.toString()),
+                    ),
+                  ),
+                )
+                .toList(),
+            onSelected: (selected) {
+              final nextAscending = selected == sort ? !ascending : true;
+              _changeSort(selected, nextAscending);
+            },
+          ),
+          IconButton(
+            key: const ValueKey('ios-sort-direction'),
+            tooltip: ascending ? '当前升序，点击切换为降序' : '当前降序，点击切换为升序',
+            icon: Icon(
+              ascending ? Icons.arrow_upward : Icons.arrow_downward,
+            ),
+            onPressed: () => _changeSort(sort, !ascending),
+          ),
+        ],
+      );
+    });
+  }
+
   Widget headTools() => Container(
           child: Row(
         children: [
@@ -1504,28 +2081,28 @@ class _FileManagerViewState extends State<FileManagerView> {
                 icon: Icon(Icons.arrow_upward),
                 onPressed: controller.goToParentDirectory,
               ),
-              PopupMenuButton<SortBy>(
-                  tooltip: "",
-                  icon: Icon(Icons.sort),
-                  itemBuilder: (context) {
-                    return SortBy.values
-                        .map((e) => PopupMenuItem(
-                              child: Text(translate(e.toString())),
-                              value: e,
-                            ))
-                        .toList();
-                  },
-                  onSelected: (sortBy) {
-                    // If selecting the same sort option, flip the order
-                    // If selecting a different sort option, use ascending order
-                    if (controller.sortBy.value == sortBy) {
-                      ascending.value = !controller.sortAscending;
-                    } else {
-                      ascending.value = true;
-                    }
-                    controller.changeSortStyle(sortBy,
-                        ascending: ascending.value);
-                  }),
+              if (isIOS)
+                _buildIosSortControls()
+              else
+                PopupMenuButton<SortBy>(
+                    tooltip: "",
+                    icon: Icon(Icons.sort),
+                    itemBuilder: (context) {
+                      return SortBy.values
+                          .map((e) => PopupMenuItem(
+                                child: Text(translate(e.toString())),
+                                value: e,
+                              ))
+                          .toList();
+                    },
+                    onSelected: (sortBy) {
+                      // If selecting the same sort option, flip the order
+                      // If selecting a different sort option, use ascending order
+                      final ascending = controller.sortBy.value == sortBy
+                          ? !controller.sortAscending
+                          : true;
+                      _changeSort(sortBy, ascending);
+                    }),
             ],
           )
         ],

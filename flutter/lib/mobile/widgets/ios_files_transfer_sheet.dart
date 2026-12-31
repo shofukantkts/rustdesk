@@ -11,6 +11,8 @@ import '../../consts.dart';
 import '../../models/file_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import '../../models/ios_file_sort.dart';
+import '../../models/ios_file_sort_preferences.dart';
 import 'ios_transfer_queue.dart';
 
 typedef _IosTransferSource = ({
@@ -26,12 +28,14 @@ class _DownloadedFile {
     required this.name,
     required this.size,
     required this.modified,
+    this.identity,
   });
 
   final String path;
   final String name;
   final int size;
   final DateTime modified;
+  final IosFileIdentity? identity;
 }
 
 /// File transfer state owned by one remote-control page. It outlives the
@@ -67,7 +71,8 @@ class IosFilesTransferSheet extends StatefulWidget {
   State<IosFilesTransferSheet> createState() => _IosFilesTransferSheetState();
 }
 
-class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
+class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
+    with WidgetsBindingObserver {
   static const Color _bgColor = Color(0xFF1A1A1F);
   static const Color _cardColor = Color(0xFF25252C);
   static const Color _borderColor = Color(0x1FFFFFFF);
@@ -87,12 +92,23 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   List<Entry> _entries = const [];
   final Map<String, Entry> _selectedEntries = <String, Entry>{};
   List<_DownloadedFile> _downloadedFiles = const [];
+  List<IosQuarantinedDownload> _quarantinedDownloads = const [];
   int _lastEpoch = 0;
   int _lastRustRound = 0;
   int _reconnectRoundFloor = 0;
   bool _awaitingReconnect = false;
   String _readyDownloadSignature = '';
   late final IosTransferQueue _queue;
+  IosFileSortPreference _computerSort = IosFileSortPreferences.defaultFor(
+    IosFileSortView.panelComputer,
+  );
+  IosFileSortPreference _downloadedSort = IosFileSortPreferences.defaultFor(
+    IosFileSortView.panelDownloaded,
+  );
+  bool _computerSortDirty = false;
+  bool _downloadedSortDirty = false;
+  IosFileCapabilities _fileCapabilities = IosFileCapabilities.unavailable;
+  StreamSubscription<IosManagedFileChange>? _managedFileChanges;
 
   bool get _isWindows =>
       widget.ffi.ffiModel.pi.platform == kPeerPlatformWindows;
@@ -123,11 +139,143 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       !_uploadLocked &&
       _currentDir.isNotEmpty;
 
+  Future<void> _loadSortPreferences() async {
+    final preferences = await Future.wait([
+      IosFileSortPreferences.shared.load(IosFileSortView.panelComputer),
+      IosFileSortPreferences.shared.load(IosFileSortView.panelDownloaded),
+    ]);
+    if (!mounted) return;
+    setState(() {
+      if (!_computerSortDirty) _computerSort = preferences[0];
+      if (!_downloadedSortDirty) _downloadedSort = preferences[1];
+      _entries = _sortComputerEntries(_entries);
+      _downloadedFiles = _sortDownloadedFiles(_downloadedFiles);
+    });
+  }
+
+  Future<void> _loadFileCapabilities() async {
+    final capabilities =
+        await IosFileBridge(widget.filesChannel).capabilities();
+    if (mounted) {
+      setState(() => _fileCapabilities = capabilities);
+    }
+  }
+
+  List<Entry> _sortComputerEntries(Iterable<Entry> entries) {
+    return sortIosFileItems(
+      entries,
+      field: _computerSort.field,
+      ascending: _computerSort.ascending,
+      keyOf: (entry) => IosFileSortKey(
+        name: entry.name,
+        path: entry.path,
+        size: entry.size,
+        modifiedTime: entry.modifiedTime > 0 ? entry.modifiedTime : null,
+        isDirectory: entry.isDirectory,
+        isDrive: entry.isDrive,
+      ),
+    );
+  }
+
+  List<_DownloadedFile> _sortDownloadedFiles(
+    Iterable<_DownloadedFile> files,
+  ) {
+    return sortIosFileItems(
+      files,
+      field: _downloadedSort.field,
+      ascending: _downloadedSort.ascending,
+      directoriesFirst: false,
+      keyOf: (file) => IosFileSortKey(
+        name: file.name,
+        path: file.path,
+        size: file.size,
+        modifiedTime: file.modified.millisecondsSinceEpoch,
+      ),
+    );
+  }
+
+  void _changeComputerSortField(IosFileSortField field) {
+    if (_computerSort.field == field) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _computerSortDirty = true;
+      _computerSort = _computerSort.copyWith(field: field);
+      _entries = _sortComputerEntries(_entries);
+    });
+    _persistSort(
+      IosFileSortView.panelComputer,
+      _computerSort,
+    );
+  }
+
+  void _changeComputerSortDirection() {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _computerSortDirty = true;
+      _computerSort = _computerSort.copyWith(
+        ascending: !_computerSort.ascending,
+      );
+      _entries = _sortComputerEntries(_entries);
+    });
+    _persistSort(
+      IosFileSortView.panelComputer,
+      _computerSort,
+    );
+  }
+
+  void _changeDownloadedSortField(IosFileSortField field) {
+    if (_downloadedSort.field == field) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _downloadedSortDirty = true;
+      _downloadedSort = _downloadedSort.copyWith(field: field);
+      _downloadedFiles = _sortDownloadedFiles(_downloadedFiles);
+    });
+    _persistSort(
+      IosFileSortView.panelDownloaded,
+      _downloadedSort,
+    );
+  }
+
+  void _changeDownloadedSortDirection() {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _downloadedSortDirty = true;
+      _downloadedSort = _downloadedSort.copyWith(
+        ascending: !_downloadedSort.ascending,
+      );
+      _downloadedFiles = _sortDownloadedFiles(_downloadedFiles);
+    });
+    _persistSort(
+      IosFileSortView.panelDownloaded,
+      _downloadedSort,
+    );
+  }
+
+  void _persistSort(
+    IosFileSortView view,
+    IosFileSortPreference preference,
+  ) {
+    IosFileSortPreferences.shared.save(view, preference).catchError(
+      (Object error) {
+        debugPrint('Failed to persist iOS transfer sort preference: $error');
+      },
+    );
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _queue = widget.state.queueFor(_jobController);
     _queue.addListener(_onQueueChanged);
+    _managedFileChanges = IosManagedFileCoordinator.shared.changes.listen((_) {
+      _downloadListGen++;
+      unawaited(_reconcileCompletedDownloads());
+      unawaited(_loadDownloadedFiles());
+    });
+    unawaited(_loadSortPreferences());
+    unawaited(_loadFileCapabilities());
     _lastEpoch = widget.ffi.ffiModel.iosReconnectEpoch;
     _lastRustRound = widget.ffi.ffiModel.rustConnectionRound;
     widget.ffi.ffiModel.addListener(_onSessionStateChanged);
@@ -143,19 +291,37 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       _uploadLocked = true;
       _error = '等待连接就绪…';
     }
+    unawaited(_reconcileCompletedDownloads());
     unawaited(_loadDownloadedFiles());
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _queue.removeListener(_onQueueChanged);
+    unawaited(_managedFileChanges?.cancel());
     widget.ffi.ffiModel.removeListener(_onSessionStateChanged);
     if (widget.state.pickerBusy) {
-      unawaited(widget.filesChannel
-          .invokeMethod('cancelPicker')
-          .catchError((_) {}));
+      unawaited(
+          widget.filesChannel.invokeMethod('cancelPicker').catchError((_) {}));
     }
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_reconcileCompletedDownloads());
+      unawaited(_loadDownloadedFiles());
+    }
+  }
+
+  Future<void> _reconcileCompletedDownloads() async {
+    try {
+      await _queue.reconcileCompletedDownloads();
+    } catch (error) {
+      debugPrint('Failed to reconcile completed iOS downloads: $error');
+    }
   }
 
   void _onSessionStateChanged() {
@@ -212,8 +378,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       _error = null;
     });
     try {
-      final read = await _fileModel.fileFetcher
-          .fetchRemoteHome(isWindows: _isWindows);
+      final read =
+          await _fileModel.fileFetcher.fetchRemoteHome(isWindows: _isWindows);
       if (!mounted || reqGen != _dirRequestGen) return;
       if (!_isSessionCurrent(sessionGen, epoch)) {
         _failDirectory('会话已变更，请重新打开文件面板');
@@ -283,13 +449,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
 
   void _applyDirectory(FileDirectory dir) {
     dir.format(_isWindows);
-    final sorted = dir.entries.toList()
-      ..sort((a, b) {
-        if (a.isDirectory != b.isDirectory) {
-          return a.isDirectory ? -1 : 1;
-        }
-        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-      });
+    final sorted = _sortComputerEntries(dir.entries);
     setState(() {
       _currentDir = dir.path;
       _entries = sorted;
@@ -326,6 +486,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
 
   Future<void> _loadDownloadedFiles({bool showLoading = false}) async {
     final generation = ++_downloadListGen;
+    final enumerationGeneration =
+        IosManagedFileCoordinator.shared.enumerationGeneration;
     if (showLoading && mounted) {
       setState(() {
         _loadingDownloads = true;
@@ -340,24 +502,36 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
           continue;
         }
         try {
+          final name = p.basename(entity.path);
           final stat = await entity.stat();
+          final identity = await IosTransferStorage.statDownloadedFile(name);
+          if (identity == null && Platform.isIOS) continue;
           files.add(
             _DownloadedFile(
               path: entity.path,
-              name: p.basename(entity.path),
+              name: name,
               size: stat.size,
               modified: stat.modified,
+              identity: identity,
             ),
           );
         } catch (error) {
-          debugPrint('Failed to inspect downloaded file ${entity.path}: $error');
+          debugPrint(
+              'Failed to inspect downloaded file ${entity.path}: $error');
         }
       }
-      files.sort((a, b) => b.modified.compareTo(a.modified));
-      if (!mounted || generation != _downloadListGen) return;
+      final sorted = _sortDownloadedFiles(files);
+      final quarantined = await IosTransferStorage.listQuarantinedDownloads();
+      if (!mounted ||
+          generation != _downloadListGen ||
+          enumerationGeneration !=
+              IosManagedFileCoordinator.shared.enumerationGeneration) {
+        return;
+      }
       setState(() {
         _downloadedDirPath = directory.path;
-        _downloadedFiles = files;
+        _downloadedFiles = sorted;
+        _quarantinedDownloads = quarantined;
         _loadingDownloads = false;
         _downloadsError = null;
       });
@@ -372,6 +546,10 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   }
 
   Future<void> _pickAndSendFiles() async {
+    if (!_fileCapabilities.filesImportAvailable) {
+      if (mounted) showToast('当前系统版本不支持从「文件」选择要发送的项目');
+      return;
+    }
     if (_sending || widget.state.pickerBusy || !_canSubmit) {
       if (!_canSubmit) showToast('目录不可用，无法发送');
       return;
@@ -543,8 +721,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       return 0;
     }
     final resolvedBatchId = batchId ?? _queue.allocateBatchId();
-    final jobs =
-        <({_IosTransferSource source, int jobId, String target})>[];
+    final jobs = <({_IosTransferSource source, int jobId, String target})>[];
     for (var index = 0; index < sources.length; index++) {
       final source = sources[index];
       if (source.path.isEmpty || !File(source.path).existsSync()) {
@@ -619,8 +796,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     final epoch = widget.ffi.ffiModel.iosReconnectEpoch;
     final startRustRound = widget.ffi.ffiModel.rustConnectionRound;
     final resolvedBatchId = batchId ?? _queue.allocateBatchId();
-    final jobs =
-        <({Entry entry, int jobId, String temporaryPath})>[];
+    final jobs = <({Entry entry, int jobId, String temporaryPath})>[];
     for (final entry in entries) {
       if (!entry.isFile || entry.path.isEmpty) continue;
       final jobId = _jobController.addTransferJob(entry, true);
@@ -630,7 +806,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
         if (replaceJobId != null && jobs.isEmpty) {
           _queue.removeRecord(replaceJobId);
         }
-        _queue.registerJob(
+        final registered = _queue.registerJob(
           jobId: jobId,
           direction: IosTransferDirection.download,
           fileName: destination.fileName,
@@ -640,6 +816,28 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
           totalBytes: entry.size,
           temporaryPath: destination.temporaryPath,
         );
+        if (!registered) {
+          await IosTransferStorage.discardDownloadStaging(
+            destination.temporaryPath,
+          );
+          _jobController.updateJobStatus(
+            jobId,
+            error: '下载队列已关闭；已取消本次下载',
+          );
+          if (_queue.isDisposed) {
+            for (final pending in jobs) {
+              await IosTransferStorage.discardDownloadStaging(
+                pending.temporaryPath,
+              );
+              _jobController.updateJobStatus(
+                pending.jobId,
+                error: '下载队列已关闭；已取消本次下载',
+              );
+            }
+            jobs.clear();
+          }
+          break;
+        }
         jobs.add(
           (
             entry: entry,
@@ -658,18 +856,19 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     if (jobs.isEmpty) return 0;
     _jobController
         .registerTransferConflictBatch(jobs.map((item) => item.jobId));
-    var started = 0;
-    for (final job in jobs) {
-      if (!_isConnectionCurrent(sessionGen, epoch) ||
-          widget.ffi.ffiModel.rustConnectionRound != startRustRound ||
-          !_hasFilePermission) {
-        _jobController.updateJobStatus(job.jobId, error: '会话或连接已变更');
-        continue;
-      }
-      if (!_queue.canDispatch(job.jobId)) {
-        continue;
-      }
-      try {
+    return await dispatchIosDownloadBatch(
+      _queue,
+      jobController: _jobController,
+      jobs: jobs,
+      jobIdOf: (job) => job.jobId,
+      temporaryPathOf: (job) => job.temporaryPath,
+      send: (job, markSubmitted) async {
+        if (!_isConnectionCurrent(sessionGen, epoch) ||
+            widget.ffi.ffiModel.rustConnectionRound != startRustRound ||
+            !_hasFilePermission) {
+          throw const IosDownloadConnectionChangedException();
+        }
+        markSubmitted();
         await bind.sessionSendFiles(
           sessionId: widget.ffi.sessionId,
           actId: job.jobId,
@@ -680,16 +879,19 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
           isRemote: true,
           isDir: false,
         );
-        started++;
-      } catch (error) {
+      },
+      onError: (job, error) {
+        if (error is IosDownloadConnectionChangedException) {
+          _jobController.updateJobStatus(job.jobId, error: '会话或连接已变更');
+          return;
+        }
         debugPrint('Failed to download ${job.entry.name}: $error');
         _jobController.updateJobStatus(
           job.jobId,
           error: '下载失败：$error',
         );
-      }
-    }
-    return started;
+      },
+    );
   }
 
   Future<void> _downloadEntry(Entry entry) async {
@@ -757,52 +959,97 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   }
 
   Future<void> _runFileBridgeAction({
-    required Future<bool> Function(IosFileBridge bridge) action,
+    required String path,
+    required IosManagedFileOperationKind kind,
     required String actionName,
     String? successMessage,
+    IosFileIdentity? expectedIdentity,
+    Rect? anchor,
   }) async {
+    final available = switch (kind) {
+      IosManagedFileOperationKind.export =>
+        _fileCapabilities.filesExportAvailable,
+      IosManagedFileOperationKind.preview => _fileCapabilities.previewAvailable,
+      IosManagedFileOperationKind.share => _fileCapabilities.shareAvailable,
+      IosManagedFileOperationKind.delete ||
+      IosManagedFileOperationKind.publish =>
+        true,
+    };
+    if (!available) {
+      if (mounted) showToast('当前系统版本不支持$actionName');
+      return;
+    }
+    final lease =
+        IosManagedFileOperations.shared.beginFileOperation(path, kind);
+    if (lease == null) {
+      if (mounted) showToast('文件正在删除或发布，请稍后再试');
+      return;
+    }
     widget.ffi.ffiModel.beginIosDocumentPicker();
     try {
-      final completed = await action(IosFileBridge(widget.filesChannel));
+      final completed = await openIosManagedDownloadFile(
+        bridge: IosFileBridge(widget.filesChannel),
+        path: path,
+        kind: kind,
+        actionName: actionName,
+        expectedIdentity: expectedIdentity,
+        anchor: anchor,
+        queue: _queue,
+        onError: (message) {
+          if (mounted) showToast(message);
+        },
+      );
       if (completed && successMessage != null && mounted) {
         showToast(successMessage);
-      }
-    } on PlatformException catch (error) {
-      debugPrint('$actionName failed: $error');
-      if (mounted) {
-        showToast(iosFilesBridgeErrorText(error, action: actionName));
       }
     } catch (error) {
       debugPrint('$actionName failed: $error');
       if (mounted) showToast('$actionName失败');
     } finally {
       widget.ffi.ffiModel.endIosDocumentPicker();
+      lease.release();
     }
   }
 
   Future<void> _savePath(
     String path,
     String name,
-    Rect? anchor,
-  ) async {
+    Rect? anchor, {
+    IosFileIdentity? identity,
+  }) async {
     await _runFileBridgeAction(
-      action: (bridge) => bridge.exportToFiles(path),
+      path: path,
+      kind: IosManagedFileOperationKind.export,
       actionName: '保存到「文件」',
       successMessage: '已保存到「文件」：$name',
+      expectedIdentity: identity,
     );
   }
 
-  Future<void> _previewPath(String path, Rect? anchor) async {
+  Future<void> _previewPath(
+    String path,
+    Rect? anchor, {
+    IosFileIdentity? identity,
+  }) async {
     await _runFileBridgeAction(
-      action: (bridge) => bridge.preview(path),
+      path: path,
+      kind: IosManagedFileOperationKind.preview,
       actionName: '预览',
+      expectedIdentity: identity,
     );
   }
 
-  Future<void> _sharePath(String path, Rect? anchor) async {
+  Future<void> _sharePath(
+    String path,
+    Rect? anchor, {
+    IosFileIdentity? identity,
+  }) async {
     await _runFileBridgeAction(
-      action: (bridge) => bridge.share(path, anchor: anchor),
+      path: path,
+      kind: IosManagedFileOperationKind.share,
       actionName: '分享',
+      expectedIdentity: identity,
+      anchor: anchor,
     );
   }
 
@@ -812,7 +1059,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   ) async {
     final path = record.readyPath;
     if (path == null) return;
-    await _savePath(path, record.fileName, anchor);
+    await _savePath(path, record.fileName, anchor,
+        identity: record.fileIdentity);
   }
 
   Future<void> _previewRecord(
@@ -821,7 +1069,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   ) async {
     final path = record.readyPath;
     if (path == null) return;
-    await _previewPath(path, anchor);
+    await _previewPath(path, anchor, identity: record.fileIdentity);
   }
 
   Future<void> _shareRecord(
@@ -830,7 +1078,184 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   ) async {
     final path = record.readyPath;
     if (path == null) return;
-    await _sharePath(path, anchor);
+    await _sharePath(path, anchor, identity: record.fileIdentity);
+  }
+
+  Future<void> _deleteDownloadedFile(_DownloadedFile file) async {
+    var identity = file.identity;
+    if (identity == null) {
+      try {
+        identity = await IosTransferStorage.statDownloadedFile(file.name);
+      } catch (error) {
+        debugPrint('Failed to inspect downloaded file ${file.name}: $error');
+        if (mounted) showToast('无法安全确认该文件，已取消删除');
+        return;
+      }
+    }
+    if (identity == null) {
+      IosManagedFileCoordinator.shared.reportRemoved(
+        file.path,
+        kind: IosManagedFileChangeKind.missing,
+      );
+      if (mounted) showToast('文件已在外部删除');
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('删除已下载文件'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  file.name,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 10),
+                const Text('仅删除 App 下载目录中的本地副本，不会影响电脑上的原文件'),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: Theme.of(dialogContext).colorScheme.error,
+                  foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+                ),
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('删除'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+    if (!confirmed || !mounted) return;
+    try {
+      final outcome = await IosManagedFileDeleteService.delete(
+        name: file.name,
+        identity: identity,
+      );
+      if (mounted) {
+        showToast(outcome.missing ? '文件已在外部删除' : '已删除本地副本');
+      }
+    } on IosFileOperationBusyException catch (error) {
+      if (mounted) showToast(error.message);
+    } on IosFileDeleteException catch (error) {
+      debugPrint('Failed to delete downloaded file: $error');
+      if (mounted) {
+        showToast(
+          error.code == 'recoverable_quarantine'
+              ? '文件已移入隔离区且未删除，可点击「恢复隔离文件」处理'
+              : '删除失败：$error',
+        );
+        if (error.code == 'recoverable_quarantine') {
+          unawaited(_loadDownloadedFiles());
+        }
+      }
+    } catch (error) {
+      debugPrint('Failed to delete downloaded file: $error');
+      if (mounted) showToast('删除失败，请稍后重试');
+    }
+  }
+
+  Future<void> _restoreQuarantined(IosQuarantinedDownload item) async {
+    try {
+      await IosTransferStorage.restoreQuarantinedDownload(
+        item.quarantineName,
+      );
+      if (mounted) showToast('已恢复 ${item.originalName}');
+    } on IosFileDeleteException catch (error) {
+      debugPrint('Failed to restore quarantined file: $error');
+      if (mounted) {
+        final message = switch (error.code) {
+          'restore_conflict' => '下载目录中仍有同名文件，已保留隔离副本：${item.originalName}',
+          'not_found' || 'missing' => '隔离文件已不存在，列表已刷新',
+          _ => '恢复失败：$error',
+        };
+        showToast(message);
+      }
+    } catch (error) {
+      debugPrint('Failed to restore quarantined file: $error');
+      if (mounted) showToast('恢复失败，请稍后重试');
+    }
+    if (mounted) {
+      await _loadDownloadedFiles(showLoading: true);
+    }
+  }
+
+  Future<void> _showQuarantineRecovery() async {
+    if (_quarantinedDownloads.isEmpty) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            final items = _quarantinedDownloads;
+            return AlertDialog(
+              title: const Text('恢复隔离文件'),
+              content: SizedBox(
+                width: double.maxFinite,
+                child: items.isEmpty
+                    ? const Text('没有待恢复的隔离文件')
+                    : ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: items.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 8),
+                        itemBuilder: (context, index) {
+                          final item = items[index];
+                          return Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      item.originalName,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    Text(
+                                      item.originalExists
+                                          ? '下载目录中已有同名文件，恢复会保留隔离副本'
+                                          : '将以独占重命名恢复到下载目录',
+                                      style:
+                                          Theme.of(context).textTheme.bodySmall,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: () async {
+                                  await _restoreQuarantined(item);
+                                  if (dialogContext.mounted) {
+                                    setDialogState(() {});
+                                  }
+                                },
+                                child: const Text('恢复'),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('关闭'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
   }
 
   void _toggleMultiSelect() {
@@ -916,6 +1341,125 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
     );
   }
 
+  String _sortFieldLabel(IosFileSortField field) {
+    switch (field) {
+      case IosFileSortField.name:
+        return '名称';
+      case IosFileSortField.type:
+        return '类型';
+      case IosFileSortField.modified:
+        return '日期';
+      case IosFileSortField.size:
+        return '大小';
+    }
+  }
+
+  IconData _sortFieldIcon(IosFileSortField field) {
+    switch (field) {
+      case IosFileSortField.name:
+        return Icons.sort_by_alpha;
+      case IosFileSortField.type:
+        return Icons.category_outlined;
+      case IosFileSortField.modified:
+        return Icons.schedule;
+      case IosFileSortField.size:
+        return Icons.straighten;
+    }
+  }
+
+  Widget _buildSortToolbar({
+    required String keyPrefix,
+    required IosFileSortPreference preference,
+    required ValueChanged<IosFileSortField> onFieldChanged,
+    required VoidCallback onDirectionChanged,
+  }) {
+    const panelFields = [
+      IosFileSortField.name,
+      IosFileSortField.modified,
+      IosFileSortField.size,
+    ];
+    final directionLabel = preference.ascending ? '升序' : '降序';
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      padding: const EdgeInsets.fromLTRB(10, 2, 4, 2),
+      decoration: BoxDecoration(
+        color: _cardColor,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: _borderColor, width: 0.5),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.sort_rounded, color: Colors.white54, size: 16),
+          const SizedBox(width: 6),
+          const Text(
+            '排序',
+            style: TextStyle(color: Colors.white54, fontSize: 11),
+          ),
+          const Spacer(),
+          PopupMenuButton<IosFileSortField>(
+            key: ValueKey('$keyPrefix-field'),
+            tooltip:
+                '当前按${_sortFieldLabel(preference.field)}$directionLabel，点击更改字段',
+            initialValue: preference.field,
+            onSelected: onFieldChanged,
+            itemBuilder: (context) => panelFields
+                .map(
+                  (field) => CheckedPopupMenuItem<IosFileSortField>(
+                    value: field,
+                    checked: field == preference.field,
+                    child: Text(_sortFieldLabel(field)),
+                  ),
+                )
+                .toList(),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    _sortFieldIcon(preference.field),
+                    color: Colors.white70,
+                    size: 16,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    _sortFieldLabel(preference.field),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  const Icon(
+                    Icons.arrow_drop_down,
+                    color: Colors.white54,
+                    size: 18,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          IconButton(
+            key: ValueKey('$keyPrefix-direction'),
+            tooltip: '当前$directionLabel，点击切换',
+            onPressed: onDirectionChanged,
+            visualDensity: VisualDensity.compact,
+            icon: Icon(
+              preference.ascending
+                  ? Icons.arrow_upward_rounded
+                  : Icons.arrow_downward_rounded,
+              color: Colors.blueAccent,
+              size: 18,
+            ),
+            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+            padding: EdgeInsets.zero,
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildTabBar() {
     final downloadedCount = _downloadedFiles.length;
     return Padding(
@@ -953,7 +1497,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
       borderRadius: BorderRadius.circular(10),
       child: Container(
         decoration: BoxDecoration(
-          color: selected ? Colors.blueAccent.withOpacity(0.2) : Colors.transparent,
+          color: selected
+              ? Colors.blueAccent.withOpacity(0.2)
+              : Colors.transparent,
           borderRadius: BorderRadius.circular(10),
         ),
         child: Row(
@@ -1020,6 +1566,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                 onSave: _saveRecord,
                 onPreview: _previewRecord,
                 onShare: _shareRecord,
+                saveEnabled: _fileCapabilities.filesExportAvailable,
+                previewEnabled: _fileCapabilities.previewAvailable,
+                shareEnabled: _fileCapabilities.shareAvailable,
               ),
             ],
           ),
@@ -1029,8 +1578,11 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
   }
 
   Widget _buildComputerTab() {
-    final uploadEnabled =
+    final uploadBaseEnabled =
         !_sending && !widget.state.pickerBusy && _canSubmit;
+    final fileUploadEnabled =
+        uploadBaseEnabled && _fileCapabilities.filesImportAvailable;
+    final photoUploadEnabled = uploadBaseEnabled;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -1040,7 +1592,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
             children: [
               Expanded(
                 child: ElevatedButton.icon(
-                  onPressed: uploadEnabled ? _pickAndSendFiles : null,
+                  onPressed: fileUploadEnabled ? _pickAndSendFiles : null,
                   icon: const Icon(Icons.upload_file_rounded, size: 18),
                   label: Text(
                     _sending ? '正在发起...' : '发送文件到当前目录',
@@ -1059,7 +1611,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
               const SizedBox(width: 8),
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed: uploadEnabled ? _pickAndSendPhotos : null,
+                  onPressed: photoUploadEnabled ? _pickAndSendPhotos : null,
                   icon: const Icon(Icons.photo_library_outlined, size: 18),
                   label: const Text(
                     '相册多选上传',
@@ -1077,6 +1629,12 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
               ),
             ],
           ),
+        ),
+        _buildSortToolbar(
+          keyPrefix: 'ios-computer-sort',
+          preference: _computerSort,
+          onFieldChanged: _changeComputerSortField,
+          onDirectionChanged: _changeComputerSortDirection,
         ),
         if (_currentDir.isNotEmpty)
           Container(
@@ -1138,9 +1696,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                 ),
                 const SizedBox(width: 4),
                 FilledButton.icon(
-                  onPressed: _selectedEntries.isEmpty
-                      ? null
-                      : _downloadSelected,
+                  onPressed:
+                      _selectedEntries.isEmpty ? null : _downloadSelected,
                   icon: const Icon(Icons.download_rounded, size: 16),
                   label: const Text('下载所选'),
                   style: FilledButton.styleFrom(
@@ -1234,8 +1791,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                 subtitle: entry.isFile
                     ? Text(
                         formatIosTransferBytes(entry.size),
-                        style:
-                            const TextStyle(color: Colors.white54, fontSize: 11),
+                        style: const TextStyle(
+                            color: Colors.white54, fontSize: 11),
                       )
                     : null,
                 trailing: entry.isDirectory
@@ -1305,6 +1862,57 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
             ],
           ),
         ),
+        _buildSortToolbar(
+          keyPrefix: 'ios-downloaded-sort',
+          preference: _downloadedSort,
+          onFieldChanged: _changeDownloadedSortField,
+          onDirectionChanged: _changeDownloadedSortDirection,
+        ),
+        if (_quarantinedDownloads.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Material(
+              color: const Color(0x29FF9800),
+              borderRadius: BorderRadius.circular(10),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: _showQuarantineRecovery,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.restore,
+                        color: Colors.orangeAccent,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '发现 ${_quarantinedDownloads.length} 个隔离文件尚未删除',
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                      const Text(
+                        '恢复隔离文件',
+                        style: TextStyle(
+                          color: Colors.orangeAccent,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
         if (_loadingDownloads)
           const Center(
             child: Padding(
@@ -1329,8 +1937,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                   ),
                   const SizedBox(height: 12),
                   TextButton(
-                    onPressed: () =>
-                        _loadDownloadedFiles(showLoading: true),
+                    onPressed: () => _loadDownloadedFiles(showLoading: true),
                     child: const Text('重试'),
                   ),
                 ],
@@ -1398,20 +2005,43 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
                       ],
                     ),
                     const SizedBox(height: 3),
-                    Row(
+                    Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 2,
+                      runSpacing: 2,
                       children: [
                         _buildDownloadedAction(
                           '保存到文件',
-                          (anchor) =>
-                              _savePath(file.path, file.name, anchor),
+                          (anchor) => _savePath(
+                            file.path,
+                            file.name,
+                            anchor,
+                            identity: file.identity,
+                          ),
+                          enabled: _fileCapabilities.filesExportAvailable,
                         ),
                         _buildDownloadedAction(
                           '预览',
-                          (anchor) => _previewPath(file.path, anchor),
+                          (anchor) => _previewPath(
+                            file.path,
+                            anchor,
+                            identity: file.identity,
+                          ),
+                          enabled: _fileCapabilities.previewAvailable,
                         ),
                         _buildDownloadedAction(
                           '分享',
-                          (anchor) => _sharePath(file.path, anchor),
+                          (anchor) => _sharePath(
+                            file.path,
+                            anchor,
+                            identity: file.identity,
+                          ),
+                          enabled: _fileCapabilities.shareAvailable,
+                        ),
+                        _buildDownloadedAction(
+                          '删除',
+                          (_) => _deleteDownloadedFile(file),
+                          color: Colors.redAccent.withOpacity(0.82),
                         ),
                       ],
                     ),
@@ -1426,13 +2056,15 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
 
   Widget _buildDownloadedAction(
     String label,
-    Future<void> Function(Rect? anchor) onTap,
-  ) {
+    Future<void> Function(Rect? anchor) onTap, {
+    bool enabled = true,
+    Color? color,
+  }) {
     return Builder(
       builder: (buttonContext) => TextButton(
-        onPressed: () => onTap(_anchorRect(buttonContext)),
+        onPressed: enabled ? () => onTap(_anchorRect(buttonContext)) : null,
         style: TextButton.styleFrom(
-          foregroundColor: Colors.blueAccent,
+          foregroundColor: color ?? Colors.blueAccent,
           padding: const EdgeInsets.symmetric(horizontal: 8),
           minimumSize: const Size(0, 32),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -1472,10 +2104,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet> {
               _buildHeader(),
               _buildTabBar(),
               _buildQueueSection(),
-              if (_tabIndex == 0)
-                _buildComputerTab()
-              else
-                _buildDownloadsTab(),
+              if (_tabIndex == 0) _buildComputerTab() else _buildDownloadsTab(),
             ],
           ),
         ),

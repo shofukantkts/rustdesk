@@ -477,9 +477,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Future<void> _initIosFilesCapability() async {
     try {
+      final capabilities = await _iosFilesChannel
+          .invokeMapMethod<Object?, Object?>('fileCapabilities');
       final available =
-          await _iosFilesChannel.invokeMethod<bool>('isFilesAvailable') ??
-              false;
+          capabilities?.values.any((value) => value == true) ?? false;
       if (_iosDisposed || !mounted) return;
       _iosFilesAvailable = available;
       if (mounted) setState(() {});

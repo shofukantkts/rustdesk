@@ -1,9 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/models/file_model.dart';
+import 'package:flutter_hbb/models/ios_download_jobs.dart';
+import 'package:flutter_hbb/models/ios_managed_paths.dart';
+import 'package:flutter_hbb/models/ios_managed_refresh.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 final _sessionId = UuidValue('00000000-0000-0000-0000-000000000000');
@@ -20,7 +26,10 @@ class _FakeFFI implements FFI {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-FileController _createController(FileFetcher fileFetcher) {
+FileController _createController(
+  FileFetcher fileFetcher, {
+  bool iosSorting = false,
+}) {
   final ffi = _FakeFFI();
   return FileController(
     isLocal: false,
@@ -28,6 +37,7 @@ FileController _createController(FileFetcher fileFetcher) {
     rootState: WeakReference(ffi),
     jobController: JobController(() => _sessionId, () => null),
     fileFetcher: fileFetcher,
+    iosSorting: iosSorting,
     getOtherSideDirectoryData: () =>
         DirectoryData(FileDirectory(), DirectoryOptions()),
   );
@@ -41,6 +51,37 @@ String _directoryJson(String path) => jsonEncode({
       'entries': <Object>[],
     });
 
+String _sortableDirectoryJson(String path) => jsonEncode({
+      'id': 0,
+      'path': path,
+      'entries': [
+        {
+          'entry_type': 4,
+          'modified_time': 10,
+          'name': 'old.txt',
+          'size': 1,
+        },
+        {
+          'entry_type': 4,
+          'modified_time': 30,
+          'name': 'new.txt',
+          'size': 1,
+        },
+        {
+          'entry_type': 4,
+          'modified_time': 0,
+          'name': 'missing.txt',
+          'size': 1,
+        },
+        {
+          'entry_type': 0,
+          'modified_time': 50,
+          'name': 'folder',
+          'size': 0,
+        },
+      ],
+    });
+
 class _SentRead {
   final String path;
   final bool includeHidden;
@@ -48,7 +89,48 @@ class _SentRead {
   const _SentRead(this.path, this.includeHidden);
 }
 
+class _RestoreRecordingJobController extends JobController {
+  _RestoreRecordingJobController(
+    super.getSessionID,
+    super.getDialogManager,
+    this.onRestoreAddJob,
+  );
+
+  final Future<void> Function(int actId) onRestoreAddJob;
+  final added = <int>[];
+  final resumed = <int>[];
+  final cancelled = <int>[];
+
+  @override
+  Future<void> restoreAddJob({
+    required bool isRemote,
+    required bool includeHidden,
+    required int actId,
+    required String path,
+    required String to,
+    required int fileNum,
+  }) async {
+    added.add(actId);
+    await onRestoreAddJob(actId);
+  }
+
+  @override
+  Future<void> restoreResumeJob({
+    required int actId,
+    required bool isRemote,
+  }) async {
+    resumed.add(actId);
+  }
+
+  @override
+  Future<void> restoreCancelJob({required int actId}) async {
+    cancelled.add(actId);
+  }
+}
+
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   test('a fast remote response is matched after registration', () async {
     late final FileFetcher fileFetcher;
     fileFetcher = FileFetcher(
@@ -277,5 +359,673 @@ void main() {
     expect(await stale, isTrue);
 
     expect(controller.directory.value.path, '/latest');
+  });
+
+  test('iOS navigation and refresh retain descending sort direction', () async {
+    final sentPaths = <String>[];
+    final fileFetcher = FileFetcher(
+      () => _sessionId,
+      readRemoteDirectory: (_, path, __) async {
+        sentPaths.add(path);
+      },
+    );
+    final controller = _createController(fileFetcher, iosSorting: true);
+    controller.directory.value = _directory('/initial');
+    controller.changeSortStyle(SortBy.modified, ascending: false);
+
+    final navigation = controller.openDirectory('/next');
+    await Future<void>.delayed(Duration.zero);
+    fileFetcher.tryCompleteTask(_sortableDirectoryJson('/next'), 'false');
+    expect(await navigation, isTrue);
+    expect(
+      controller.directory.value.entries.map((entry) => entry.name),
+      ['folder', 'new.txt', 'old.txt', 'missing.txt'],
+    );
+    expect(controller.sortAscending, isFalse);
+
+    final refresh = controller.refresh();
+    await Future<void>.delayed(Duration.zero);
+    expect(sentPaths.last, '/next');
+    fileFetcher.tryCompleteTask(_sortableDirectoryJson('/next'), 'false');
+    expect(await refresh, isTrue);
+    expect(
+      controller.directory.value.entries.map((entry) => entry.name),
+      ['folder', 'new.txt', 'old.txt', 'missing.txt'],
+    );
+    expect(controller.sortBy.value, SortBy.modified);
+    expect(controller.sortAscending, isFalse);
+  });
+
+  test('iOS automatic home response retains descending sort direction', () {
+    final controller = _createController(
+      FileFetcher(() => _sessionId),
+      iosSorting: true,
+    );
+    controller.changeSortStyle(SortBy.modified, ascending: false);
+
+    controller.initDirAndHome({
+      'value': _sortableDirectoryJson('/home/user'),
+    });
+
+    expect(controller.directory.value.path, '/home/user');
+    expect(
+      controller.directory.value.entries.map((entry) => entry.name),
+      ['folder', 'new.txt', 'old.txt', 'missing.txt'],
+    );
+    expect(controller.sortAscending, isFalse);
+  });
+
+  test('loadLastJob rejects iOS downloads outside the controlled publish queue',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_restore_guard_');
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final support = Directory(p.join(root.path, 'support'));
+    final documents = Directory(p.join(root.path, 'documents'));
+    await support.create(recursive: true);
+    await documents.create(recursive: true);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'getApplicationSupportDirectory':
+          return support.path;
+        case 'getApplicationDocumentsDirectory':
+          return documents.path;
+      }
+      return null;
+    });
+    JobController.debugForceIosRestoreGuard = true;
+    addTearDown(() async {
+      JobController.debugForceIosRestoreGuard = false;
+      IosDownloadJobRegistry.resetForTesting();
+      messenger.setMockMethodCallHandler(channel, null);
+      await root.delete(recursive: true);
+    });
+    final controller = JobController(() => _sessionId, () => null);
+    final publicTarget = p.join(
+      documents.path,
+      'RustDeskDownloads',
+      'old.bin',
+    );
+    await controller.loadLastJob({
+      'value': jsonEncode({
+        'id': 7,
+        'remote': '/remote/old.bin',
+        'to': publicTarget,
+        'show_hidden': false,
+        'file_num': 0,
+        'is_remote': true,
+        'auto_start': true,
+      }),
+    });
+    expect(controller.jobTable, isEmpty);
+    expect(controller.hasTransferConflictJob(7), isFalse);
+
+    final stagingRoot = p.join(
+      support.path,
+      'RustDeskTransferStaging',
+      'downloads',
+    );
+    final unregisteredStaging = p.join(
+      stagingRoot,
+      '8_1_0',
+      'old.bin',
+    );
+    await controller.loadLastJob({
+      'value': jsonEncode({
+        'id': 8,
+        'remote': '/remote/old.bin',
+        'to': unregisteredStaging,
+        'show_hidden': false,
+        'file_num': 0,
+        'is_remote': true,
+        'auto_start': true,
+      }),
+    });
+    expect(controller.jobTable, isEmpty);
+    expect(controller.hasTransferConflictJob(8), isFalse);
+
+    final registeredStaging = p.join(
+      stagingRoot,
+      '9_1_0',
+      'queued.bin',
+    );
+    final ownerToken = Object();
+    IosDownloadJobRegistry.register(
+      IosDownloadJobRegistration(
+        jobId: 9,
+        fileName: 'queued.bin',
+        temporaryPath: registeredStaging,
+        targetPath: publicTarget,
+        isDirectory: false,
+        ownerToken: ownerToken,
+        sessionId: _sessionId,
+        sessionToken: controller,
+      ),
+    );
+    expect(
+      IosDownloadJobRegistry.canRestore(
+        jobId: 9,
+        destinationPath: registeredStaging,
+        stagingRootPath: stagingRoot,
+        sessionId: _sessionId,
+        sessionToken: controller,
+      ),
+      isTrue,
+    );
+    expect(
+      IosDownloadJobRegistry.canRestore(
+        jobId: 9,
+        destinationPath: publicTarget,
+        stagingRootPath: stagingRoot,
+        sessionId: _sessionId,
+        sessionToken: controller,
+      ),
+      isFalse,
+    );
+    expect(
+      IosDownloadJobRegistry.canRestore(
+        jobId: 9,
+        destinationPath: registeredStaging,
+        stagingRootPath: stagingRoot,
+        sessionId: UuidValue('11111111-1111-4111-8111-111111111111'),
+        sessionToken: controller,
+      ),
+      isFalse,
+    );
+    expect(
+      IosDownloadJobRegistry.canRestore(
+        jobId: 9,
+        destinationPath: registeredStaging,
+        stagingRootPath: stagingRoot,
+        sessionId: _sessionId,
+        sessionToken: Object(),
+      ),
+      isFalse,
+    );
+    IosDownloadJobRegistry.register(
+      IosDownloadJobRegistration(
+        jobId: 10,
+        fileName: 'folder',
+        temporaryPath: registeredStaging,
+        targetPath: publicTarget,
+        isDirectory: true,
+        ownerToken: ownerToken,
+        sessionId: _sessionId,
+        sessionToken: controller,
+      ),
+    );
+    expect(
+      IosDownloadJobRegistry.canRestore(
+        jobId: 10,
+        destinationPath: registeredStaging,
+        stagingRootPath: stagingRoot,
+        sessionId: _sessionId,
+        sessionToken: controller,
+      ),
+      isFalse,
+    );
+  });
+
+  test('removeAction consumes the validated snapshot instead of selection',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_delete_snapshot_');
+    final documents = Directory(p.join(root.path, 'documents'));
+    final downloads = Directory(
+      p.join(documents.path, 'RustDeskDownloads'),
+    );
+    await downloads.create(recursive: true);
+    final managed = File(p.join(downloads.path, 'managed.bin'));
+    await managed.writeAsString('managed');
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'getApplicationSupportDirectory':
+        case 'getApplicationDocumentsDirectory':
+          return call.method == 'getApplicationDocumentsDirectory'
+              ? documents.path
+              : root.path;
+      }
+      return null;
+    });
+    FileController.debugForceIosManagedDeleteGuard = true;
+    addTearDown(() async {
+      FileController.debugForceIosManagedDeleteGuard = false;
+      messenger.setMockMethodCallHandler(channel, null);
+      await root.delete(recursive: true);
+    });
+    final jobController = JobController(() => _sessionId, () => null);
+    final controller = FileController(
+      isLocal: true,
+      getSessionID: () => _sessionId,
+      rootState: WeakReference(_FakeFFI()),
+      jobController: jobController,
+      fileFetcher: FileFetcher(() => _sessionId),
+      getOtherSideDirectoryData: () =>
+          DirectoryData(FileDirectory(), DirectoryOptions()),
+    );
+    final managedEntry = Entry()
+      ..name = 'managed.bin'
+      ..path = managed.path
+      ..entryType = 4;
+    final outsideEntry = Entry()
+      ..name = 'outside.bin'
+      ..path = p.join(root.path, 'outside.bin')
+      ..entryType = 4;
+    final selected = SelectedItems(isLocal: true)..add(outsideEntry);
+
+    await controller.removeAction(
+      selected,
+      entriesSnapshot: [managedEntry],
+    );
+
+    expect(jobController.jobTable, isEmpty);
+    expect(await managed.exists(), isTrue);
+
+    final alias = Link(p.join(root.path, 'downloads-alias'));
+    await alias.create(downloads.path);
+    expect(
+      IosManagedDownloadsPathGuard.resolveCanonicalPath(
+        p.join(alias.path, 'managed.bin'),
+      ),
+      IosManagedDownloadsPathGuard.resolveCanonicalPath(managed.path),
+    );
+    final aliasCanonical =
+        IosManagedDownloadsPathGuard.resolveCanonicalPath(alias.path);
+    expect(aliasCanonical, isNotNull);
+    expect(
+      IosManagedDownloadsPathGuard.touchesResolvedRoot(
+        rootCanonical:
+            IosManagedDownloadsPathGuard.resolveCanonicalPath(downloads.path)!,
+        candidateCanonical: aliasCanonical!,
+      ),
+      isTrue,
+    );
+  });
+
+  test('managed delete guard rejects links inside downloads pointing outside',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_guard_symlink_');
+    addTearDown(() => root.delete(recursive: true));
+    final documents = Directory(p.join(root.path, 'documents'));
+    final downloads = Directory(p.join(documents.path, 'RustDeskDownloads'));
+    final outside = Directory(p.join(root.path, 'outside'));
+    await downloads.create(recursive: true);
+    await outside.create(recursive: true);
+    final userFile = File(p.join(outside.path, 'user.bin'));
+    await userFile.writeAsString('user');
+    final fileLink = Link(p.join(downloads.path, 'evil_symlink'));
+    await fileLink.create(userFile.path);
+    final directoryLink = Link(p.join(downloads.path, 'evil_dir'));
+    await directoryLink.create(outside.path);
+    final unrelated = File(p.join(outside.path, 'other.bin'));
+    await unrelated.writeAsString('other');
+
+    expect(
+      await IosManagedDownloadsPathGuard.managedDeleteBlockReason(
+        [fileLink.path],
+        documentsPath: documents.path,
+      ),
+      isNotNull,
+    );
+    expect(
+      await IosManagedDownloadsPathGuard.managedDeleteBlockReason(
+        [p.join(directoryLink.path, 'user.bin')],
+        documentsPath: documents.path,
+      ),
+      isNotNull,
+    );
+    expect(
+      await IosManagedDownloadsPathGuard.managedDeleteBlockReason(
+        [unrelated.path],
+        documentsPath: documents.path,
+      ),
+      isNull,
+    );
+  });
+
+  test('managed delete guard resolves every raw ancestor through aliases',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_guard_alias_');
+    addTearDown(() => root.delete(recursive: true));
+    final documents = Directory(p.join(root.path, 'documents'));
+    final downloads = Directory(p.join(documents.path, 'RustDeskDownloads'));
+    final outside = Directory(p.join(root.path, 'outside'));
+    await downloads.create(recursive: true);
+    await outside.create(recursive: true);
+    final outsideFile = File(p.join(outside.path, 'user.bin'));
+    await outsideFile.writeAsString('user');
+    final managed = File(p.join(downloads.path, 'managed.bin'));
+    await managed.writeAsString('managed');
+    final linkToOutside = Link(p.join(downloads.path, 'link_to_outside'));
+    await linkToOutside.create(outsideFile.path);
+    final aliasToDownloads = Link(p.join(documents.path, 'alias_to_downloads'));
+    await aliasToDownloads.create(downloads.path);
+
+    expect(
+      await IosManagedDownloadsPathGuard.managedDeleteBlockReason(
+        [p.join(aliasToDownloads.path, 'link_to_outside')],
+        documentsPath: documents.path,
+      ),
+      isNotNull,
+    );
+    expect(
+      await IosManagedDownloadsPathGuard.managedDeleteBlockReason(
+        [p.join(aliasToDownloads.path, 'managed.bin')],
+        documentsPath: documents.path,
+      ),
+      isNotNull,
+    );
+    expect(
+      await IosManagedDownloadsPathGuard.managedDeleteBlockReason(
+        [outsideFile.path],
+        documentsPath: documents.path,
+      ),
+      isNull,
+    );
+
+    final rootCanonical =
+        IosManagedDownloadsPathGuard.resolveCanonicalPath(downloads.path)!;
+    expect(
+      IosManagedDownloadsPathGuard.isDirectManagedRegularEntry(
+        rootCanonical: rootCanonical,
+        entryPath: managed.path,
+      ),
+      isTrue,
+    );
+    expect(
+      IosManagedDownloadsPathGuard.isDirectManagedRegularEntry(
+        rootCanonical: rootCanonical,
+        entryPath: p.join(aliasToDownloads.path, 'managed.bin'),
+      ),
+      isTrue,
+    );
+    final reverseLink = Link(p.join(outside.path, 'managed.bin'));
+    await reverseLink.create(managed.path);
+    expect(
+      IosManagedDownloadsPathGuard.isDirectManagedRegularEntry(
+        rootCanonical: rootCanonical,
+        entryPath: reverseLink.path,
+      ),
+      isFalse,
+    );
+    final insideLink = Link(p.join(downloads.path, 'managed_alias.bin'));
+    await insideLink.create(managed.path);
+    expect(
+      IosManagedDownloadsPathGuard.isDirectManagedRegularEntry(
+        rootCanonical: rootCanonical,
+        entryPath: insideLink.path,
+      ),
+      isFalse,
+    );
+    expect(
+      IosManagedDownloadsPathGuard.isDirectManagedRegularEntry(
+        rootCanonical: rootCanonical,
+        entryPath: downloads.path,
+      ),
+      isFalse,
+    );
+  });
+
+  test('loadLastJob re-checks the registry after sessionAddJob before resume',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_restore_race_');
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final support = Directory(p.join(root.path, 'support'));
+    final documents = Directory(p.join(root.path, 'documents'));
+    await support.create(recursive: true);
+    await documents.create(recursive: true);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'getApplicationSupportDirectory':
+          return support.path;
+        case 'getApplicationDocumentsDirectory':
+          return documents.path;
+      }
+      return null;
+    });
+    JobController.debugForceIosRestoreGuard = true;
+    addTearDown(() async {
+      JobController.debugForceIosRestoreGuard = false;
+      IosDownloadJobRegistry.resetForTesting();
+      messenger.setMockMethodCallHandler(channel, null);
+      await root.delete(recursive: true);
+    });
+    final stagingRoot = p.join(
+      support.path,
+      'RustDeskTransferStaging',
+      'downloads',
+    );
+    final staging = p.join(stagingRoot, '11_1_0', 'race.bin');
+    final target = p.join(documents.path, 'RustDeskDownloads', 'race.bin');
+    final controller = _RestoreRecordingJobController(
+      () => _sessionId,
+      () => null,
+      (jobId) async {
+        await Future<void>.delayed(Duration.zero);
+        IosDownloadJobRegistry.unregister(jobId);
+      },
+    );
+    IosDownloadJobRegistry.register(
+      IosDownloadJobRegistration(
+        jobId: 11,
+        fileName: 'race.bin',
+        temporaryPath: staging,
+        targetPath: target,
+        isDirectory: false,
+        ownerToken: Object(),
+        sessionId: _sessionId,
+        sessionToken: controller,
+      ),
+    );
+
+    await controller.loadLastJob({
+      'value': jsonEncode({
+        'id': 11,
+        'remote': '/remote/race.bin',
+        'to': staging,
+        'show_hidden': false,
+        'file_num': 0,
+        'is_remote': true,
+        'auto_start': true,
+      }),
+    });
+
+    expect(controller.added, [11]);
+    expect(controller.cancelled, [11]);
+    expect(controller.resumed, isEmpty);
+    expect(controller.hasTransferConflictJob(11), isFalse);
+  });
+
+  test('deferred managed refresh runs after navigation settles even on failure',
+      () async {
+    var pending = true;
+    var managed = true;
+    final idle = Completer<void>();
+    var refreshes = 0;
+    final gate = IosManagedDirectoryRefreshGate(
+      hasPendingRequest: () => pending,
+      waitForIdle: () => idle.future,
+      isManagedDirectory: () => managed,
+      refresh: () async {
+        refreshes++;
+        return true;
+      },
+    );
+    expect(gate.schedule(), isTrue);
+    expect(gate.schedule(), isFalse);
+    await Future<void>.delayed(Duration.zero);
+    expect(refreshes, 0);
+    expect(gate.needsRefresh, isTrue);
+    expect(gate.isWaiting, isTrue);
+
+    pending = false;
+    idle.complete();
+    await pumpEventQueue();
+    expect(refreshes, 1);
+    expect(gate.needsRefresh, isFalse);
+    expect(gate.isWaiting, isFalse);
+
+    var secondIdle = Completer<void>();
+    pending = true;
+    managed = true;
+    final gate2 = IosManagedDirectoryRefreshGate(
+      hasPendingRequest: () => pending,
+      waitForIdle: () => secondIdle.future,
+      isManagedDirectory: () => managed,
+      refresh: () async {
+        refreshes++;
+        return true;
+      },
+    );
+    expect(gate2.schedule(), isTrue);
+    await Future<void>.delayed(Duration.zero);
+    pending = false;
+    managed = false;
+    secondIdle.complete();
+    await pumpEventQueue();
+    expect(refreshes, 1);
+    expect(gate2.needsRefresh, isFalse);
+
+    secondIdle = Completer<void>();
+    pending = true;
+    managed = true;
+    expect(gate2.schedule(), isTrue);
+    await Future<void>.delayed(Duration.zero);
+    // A second navigation request starts before the first one settles.
+    pending = false;
+    managed = true;
+    secondIdle.complete();
+    secondIdle = Completer<void>();
+    pending = true;
+    await pumpEventQueue();
+    expect(refreshes, 1);
+    expect(gate2.isWaiting, isTrue);
+    pending = false;
+    secondIdle.complete();
+    await pumpEventQueue();
+    expect(refreshes, 2);
+    expect(gate2.isWaiting, isFalse);
+  });
+
+  test('deferred managed refresh re-arms when navigation interrupts it',
+      () async {
+    var pending = false;
+    var managed = true;
+    final idle = Completer<void>();
+    var refreshes = 0;
+    final gate = IosManagedDirectoryRefreshGate(
+      hasPendingRequest: () => pending,
+      waitForIdle: () => idle.future,
+      isManagedDirectory: () => managed,
+      refresh: () async {
+        refreshes++;
+        if (refreshes == 1) {
+          pending = true;
+          return false;
+        }
+        return true;
+      },
+    );
+    expect(gate.schedule(), isTrue);
+    await pumpEventQueue();
+    expect(refreshes, 1);
+    expect(gate.needsRefresh, isTrue);
+    expect(gate.isWaiting, isTrue);
+
+    pending = false;
+    idle.complete();
+    await pumpEventQueue();
+    expect(refreshes, 2);
+    expect(gate.needsRefresh, isFalse);
+    expect(gate.isWaiting, isFalse);
+  });
+
+  test('managed refresh retries after a navigation fails during directory lookup',
+      () async {
+    var pending = false;
+    var managed = true;
+    var generation = 0;
+    var entries = <String>['stale'];
+    var refreshes = 0;
+    final downloads = Completer<void>();
+    Completer<void>? idle;
+    final gate = IosManagedDirectoryRefreshGate(
+      hasPendingRequest: () => pending,
+      waitForIdle: () => idle!.future,
+      isManagedDirectory: () => managed,
+      refresh: () async {
+        refreshes++;
+        final startGeneration = generation;
+        await downloads.future;
+        if (pending || generation != startGeneration) {
+          return false;
+        }
+        entries = <String>['fresh'];
+        return true;
+      },
+    );
+
+    expect(gate.schedule(), isTrue);
+    await pumpEventQueue();
+    expect(refreshes, 1);
+    expect(pending, isFalse);
+
+    pending = true;
+    generation++;
+    idle = Completer<void>();
+    downloads.complete();
+    await pumpEventQueue();
+    expect(refreshes, 1);
+    expect(gate.needsRefresh, isTrue);
+    expect(gate.isWaiting, isTrue);
+
+    pending = false;
+    idle.complete();
+    await pumpEventQueue();
+    expect(refreshes, 2);
+    expect(entries, <String>['fresh']);
+    expect(gate.needsRefresh, isFalse);
+    expect(gate.isWaiting, isFalse);
+  });
+
+  test('directory refresh guard rejects a stale generation or pending read',
+      () async {
+    final fileFetcher = FileFetcher(() => _sessionId);
+    final controller = _createController(fileFetcher);
+    controller.directory.value.path = '/downloads';
+    final generation = controller.directoryRequestGeneration;
+    expect(
+      controller.isDirectoryRequestCurrent(
+        generation: generation,
+        path: '/downloads',
+        mounted: true,
+      ),
+      isTrue,
+    );
+    expect(
+      controller.isDirectoryRequestCurrent(
+        generation: generation,
+        path: '/downloads',
+        mounted: false,
+      ),
+      isFalse,
+    );
+
+    final pending = controller.refresh();
+    expect(
+      controller.isDirectoryRequestCurrent(
+        generation: generation,
+        path: '/downloads',
+        mounted: true,
+      ),
+      isFalse,
+    );
+    fileFetcher.tryCompleteTask(_directoryJson('/downloads'), 'false');
+    await pending;
   });
 }
