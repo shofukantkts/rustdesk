@@ -1202,8 +1202,14 @@ class CursorPaint extends StatelessWidget {
     if (scale <= 0) {
       return const Offstage();
     }
+    const mobileCursorLogicalSize = 24.0;
+    final maxDim = image.width > image.height ? image.width : image.height;
+    final effectiveScale = (isIOS || isAndroid) && maxDim > 0
+        ? mobileCursorLogicalSize / maxDim
+        : scale;
     return CustomPaint(
-      painter: ImagePainter(image: image, x: -hotx, y: -hoty, scale: scale),
+      painter: ImagePainter(
+          image: image, x: -hotx, y: -hoty, scale: effectiveScale),
     );
   }
 }
