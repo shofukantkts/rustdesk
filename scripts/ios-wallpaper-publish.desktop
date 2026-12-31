@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RustDesk Wallpaper Publisher
+Comment=Publish the current desktop wallpaper for RustDesk iOS clients
+Exec=/usr/bin/python3 /home/sfk/.gemini/antigravity/scratch/rustdesk-linux-fcitx5/scripts/ios_wallpaper_publish.py
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=10
