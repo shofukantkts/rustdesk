@@ -124,136 +124,18 @@ async fn start_hbbs_sync_async() {
                     info_uploaded.uploaded = false;
                     *PRO.lock().unwrap() = false;
                 }
-                // For Windows:
-                // We can't skip uploading sysinfo when the username is empty, because the username may
-                // always be empty before login. We also need to upload the other sysinfo info.
-                //
-                // https://github.com/rustdesk/rustdesk/discussions/8031
-                // We still need to check the username after uploading sysinfo, because
-                // 1. The username may be empty when logining in, and it can be fetched after a while.
-                //    In this case, we need to upload sysinfo again.
-                // 2. The username may be changed after uploading sysinfo, and we need to upload sysinfo again.
-                //
-                // The Windows session will switch to the last user session before the restart,
-                // so it may be able to get the username before login.
-                // But strangely, sometimes we can get the username before login,
-                // we may not be able to get the username before login after the next restart.
-                let mut v = crate::get_sysinfo();
-                let sys_username = v["username"].as_str().unwrap_or_default().to_string();
-                // Though the username comparison is only necessary on Windows,
-                // we still keep the comparison on other platforms for consistency.
-                let need_upload = (!info_uploaded.uploaded || info_uploaded.username.as_ref() != Some(&sys_username)) &&
-                    info_uploaded.last_uploaded.map(|x| x.elapsed() >= UPLOAD_SYSINFO_TIMEOUT).unwrap_or(true);
-                if need_upload {
-                    v["version"] = json!(crate::VERSION);
-                    v["id"] = json!(id);
-                    v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
-                    let ab_name = Config::get_option(keys::OPTION_PRESET_ADDRESS_BOOK_NAME);
-                    if !ab_name.is_empty() {
-                        v[keys::OPTION_PRESET_ADDRESS_BOOK_NAME] = json!(ab_name);
-                    }
-                    let ab_tag = Config::get_option(keys::OPTION_PRESET_ADDRESS_BOOK_TAG);
-                    if !ab_tag.is_empty() {
-                        v[keys::OPTION_PRESET_ADDRESS_BOOK_TAG] = json!(ab_tag);
-                    }
-                    let ab_alias = Config::get_option(keys::OPTION_PRESET_ADDRESS_BOOK_ALIAS);
-                    if !ab_alias.is_empty() {
-                        v[keys::OPTION_PRESET_ADDRESS_BOOK_ALIAS] = json!(ab_alias);
-                    }
-                    let ab_note = Config::get_option(keys::OPTION_PRESET_ADDRESS_BOOK_NOTE);
-                    if !ab_note.is_empty() {
-                        v[keys::OPTION_PRESET_ADDRESS_BOOK_NOTE] = json!(ab_note);
-                    }
-                    let username = get_builtin_option(keys::OPTION_PRESET_USERNAME);
-                    if !username.is_empty() {
-                        v[keys::OPTION_PRESET_USERNAME] = json!(username);
-                    }
-                    let strategy_name = get_builtin_option(keys::OPTION_PRESET_STRATEGY_NAME);
-                    if !strategy_name.is_empty() {
-                        v[keys::OPTION_PRESET_STRATEGY_NAME] = json!(strategy_name);
-                    }
-                    let device_group_name = get_builtin_option(keys::OPTION_PRESET_DEVICE_GROUP_NAME);
-                    if !device_group_name.is_empty() {
-                        v[keys::OPTION_PRESET_DEVICE_GROUP_NAME] = json!(device_group_name);
-                    }
-                    let device_username = Config::get_option(keys::OPTION_PRESET_DEVICE_USERNAME);
-                    if !device_username.is_empty() {
-                        v["username"] = json!(device_username);
-                    }
-                    let device_name = Config::get_option(keys::OPTION_PRESET_DEVICE_NAME);
-                    if !device_name.is_empty() {
-                        v["hostname"] = json!(device_name);
-                    }
-                    let note = Config::get_option(keys::OPTION_PRESET_NOTE);
-                    if !note.is_empty() {
-                        v[keys::OPTION_PRESET_NOTE] = json!(note);
-                    }
-                    let v = v.to_string();
-                    let mut hash = "".to_owned();
-                    if crate::is_public(&url) {
-                        use sha2::{Digest, Sha256};
-                        let mut hasher = Sha256::new();
-                        hasher.update(url.as_bytes());
-                        hasher.update(&v.as_bytes());
-                        let res = hasher.finalize();
-                        hash = hbb_common::base64::encode(&res[..]);
-                        let old_hash = config::Status::get("sysinfo_hash");
-                        let ver = config::Status::get("sysinfo_ver"); // sysinfo_ver is the version of sysinfo on server's side
-                        if hash == old_hash {
-                            // When the api doesn't exist, Ok("") will be returned in test.
-                            let samever = match crate::post_request(url.replace("heartbeat", "sysinfo_ver"), "".to_owned(), "").await {
-                                Ok(x)  => {
-                                    sysinfo_ver = x.clone();
-                                    *PRO.lock().unwrap() = true;
-                                    x == ver
-                                }
-                                _ => {
-                                    false // to make sure Pro can be assigned in below post for old
-                                            // hbbs pro not supporting sysinfo_ver, use false for ensuring
-                                }
-                            };
-                            if samever {
-                                info_uploaded = InfoUploaded::uploaded(url.clone(), id.clone(), sys_username);
-                                log::info!("sysinfo not changed, skip upload");
-                                continue;
-                            }
-                        }
-                    }
-                    match crate::post_request(url.replace("heartbeat", "sysinfo"), v, "").await {
-                        Ok(x)  => {
-                            if x == "SYSINFO_UPDATED" {
-                                info_uploaded = InfoUploaded::uploaded(url.clone(), id.clone(), sys_username);
-                                log::info!("sysinfo updated");
-                                if !hash.is_empty() {
-                                    config::Status::set("sysinfo_hash", hash);
-                                    config::Status::set("sysinfo_ver", sysinfo_ver.clone());
-                                }
-                                *PRO.lock().unwrap() = true;
-                            } else if x == "ID_NOT_FOUND" {
-                                info_uploaded.last_uploaded = None; // next heartbeat will upload sysinfo again
-                            } else {
-                                info_uploaded.last_uploaded = Some(Instant::now());
-                            }
-                        }
-                        _ => {
-                            info_uploaded.last_uploaded = Some(Instant::now());
-                        }
-                    }
-                }
-                if conns.is_empty() && !idle_heartbeat_due(&url, last_sent.as_ref()) {
+                let Some((modified_at, response)) = sync_round(
+                    &url,
+                    &id,
+                    conns,
+                    &mut last_sent,
+                    || upload_sysinfo_if_needed(&url, &id, &mut info_uploaded, &mut sysinfo_ver),
+                    |url, body| crate::post_request(url, body, ""),
+                )
+                .await
+                else {
                     continue;
-                }
-                last_sent = Some((url.clone(), Instant::now()));
-                let mut v = Value::default();
-                v["id"] = json!(id);
-                v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
-                v["ver"] = json!(hbb_common::get_version_number(crate::VERSION));
-                if !conns.is_empty() {
-                    v["conns"] = json!(conns);
-                }
-                let modified_at = LocalConfig::get_option("strategy_timestamp").parse::<i64>().unwrap_or(0);
-                v["modified_at"] = json!(modified_at);
-                let response = crate::post_request(url, v.to_string(), "").await;
+                };
                 if let Err(err) = &response {
                     hbb_common::throttled_log!(API_LOG_INTERVAL, warn, "Heartbeat failed: {err:?}");
                 }
@@ -298,11 +180,203 @@ async fn start_hbbs_sync_async() {
     }
 }
 
+// For Windows:
+// We can't skip uploading sysinfo when the username is empty, because the username may
+// always be empty before login. We also need to upload the other sysinfo info.
+//
+// https://github.com/rustdesk/rustdesk/discussions/8031
+// We still need to check the username after uploading sysinfo, because
+// 1. The username may be empty when logining in, and it can be fetched after a while.
+//    In this case, we need to upload sysinfo again.
+// 2. The username may be changed after uploading sysinfo, and we need to upload sysinfo again.
+//
+// The Windows session will switch to the last user session before the restart,
+// so it may be able to get the username before login.
+// But strangely, sometimes we can get the username before login,
+// we may not be able to get the username before login after the next restart.
+//
+// Returns `false` when the round must stop before sending a heartbeat.
+#[cfg(not(any(target_os = "ios")))]
+async fn upload_sysinfo_if_needed(
+    url: &str,
+    id: &str,
+    info_uploaded: &mut InfoUploaded,
+    sysinfo_ver: &mut String,
+) -> bool {
+    let mut v = crate::get_sysinfo();
+    let sys_username = v["username"].as_str().unwrap_or_default().to_string();
+    // Though the username comparison is only necessary on Windows,
+    // we still keep the comparison on other platforms for consistency.
+    let need_upload = (!info_uploaded.uploaded
+        || info_uploaded.username.as_ref() != Some(&sys_username))
+        && info_uploaded
+            .last_uploaded
+            .map(|x| x.elapsed() >= UPLOAD_SYSINFO_TIMEOUT)
+            .unwrap_or(true);
+    if need_upload {
+        v["version"] = json!(crate::VERSION);
+        v["id"] = json!(id);
+        v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
+        let ab_name = Config::get_option(keys::OPTION_PRESET_ADDRESS_BOOK_NAME);
+        if !ab_name.is_empty() {
+            v[keys::OPTION_PRESET_ADDRESS_BOOK_NAME] = json!(ab_name);
+        }
+        let ab_tag = Config::get_option(keys::OPTION_PRESET_ADDRESS_BOOK_TAG);
+        if !ab_tag.is_empty() {
+            v[keys::OPTION_PRESET_ADDRESS_BOOK_TAG] = json!(ab_tag);
+        }
+        let ab_alias = Config::get_option(keys::OPTION_PRESET_ADDRESS_BOOK_ALIAS);
+        if !ab_alias.is_empty() {
+            v[keys::OPTION_PRESET_ADDRESS_BOOK_ALIAS] = json!(ab_alias);
+        }
+        let ab_note = Config::get_option(keys::OPTION_PRESET_ADDRESS_BOOK_NOTE);
+        if !ab_note.is_empty() {
+            v[keys::OPTION_PRESET_ADDRESS_BOOK_NOTE] = json!(ab_note);
+        }
+        let username = get_builtin_option(keys::OPTION_PRESET_USERNAME);
+        if !username.is_empty() {
+            v[keys::OPTION_PRESET_USERNAME] = json!(username);
+        }
+        let strategy_name = get_builtin_option(keys::OPTION_PRESET_STRATEGY_NAME);
+        if !strategy_name.is_empty() {
+            v[keys::OPTION_PRESET_STRATEGY_NAME] = json!(strategy_name);
+        }
+        let device_group_name = get_builtin_option(keys::OPTION_PRESET_DEVICE_GROUP_NAME);
+        if !device_group_name.is_empty() {
+            v[keys::OPTION_PRESET_DEVICE_GROUP_NAME] = json!(device_group_name);
+        }
+        let device_username = Config::get_option(keys::OPTION_PRESET_DEVICE_USERNAME);
+        if !device_username.is_empty() {
+            v["username"] = json!(device_username);
+        }
+        let device_name = Config::get_option(keys::OPTION_PRESET_DEVICE_NAME);
+        if !device_name.is_empty() {
+            v["hostname"] = json!(device_name);
+        }
+        let note = Config::get_option(keys::OPTION_PRESET_NOTE);
+        if !note.is_empty() {
+            v[keys::OPTION_PRESET_NOTE] = json!(note);
+        }
+        let v = v.to_string();
+        let mut hash = "".to_owned();
+        if crate::is_public(url) {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(url.as_bytes());
+            hasher.update(&v.as_bytes());
+            let res = hasher.finalize();
+            hash = hbb_common::base64::encode(&res[..]);
+            let old_hash = config::Status::get("sysinfo_hash");
+            let ver = config::Status::get("sysinfo_ver"); // sysinfo_ver is the version of sysinfo on server's side
+            if hash == old_hash {
+                // When the api doesn't exist, Ok("") will be returned in test.
+                let samever = match crate::post_request(
+                    url.replace("heartbeat", "sysinfo_ver"),
+                    "".to_owned(),
+                    "",
+                )
+                .await
+                {
+                    Ok(x) => {
+                        *sysinfo_ver = x.clone();
+                        *PRO.lock().unwrap() = true;
+                        x == ver
+                    }
+                    _ => {
+                        false // to make sure Pro can be assigned in below post for old
+                              // hbbs pro not supporting sysinfo_ver, use false for ensuring
+                    }
+                };
+                if samever {
+                    *info_uploaded =
+                        InfoUploaded::uploaded(url.to_owned(), id.to_owned(), sys_username);
+                    log::info!("sysinfo not changed, skip upload");
+                    return false;
+                }
+            }
+        }
+        match crate::post_request(url.replace("heartbeat", "sysinfo"), v, "").await {
+            Ok(x) => {
+                if x == "SYSINFO_UPDATED" {
+                    *info_uploaded =
+                        InfoUploaded::uploaded(url.to_owned(), id.to_owned(), sys_username);
+                    log::info!("sysinfo updated");
+                    if !hash.is_empty() {
+                        config::Status::set("sysinfo_hash", hash);
+                        config::Status::set("sysinfo_ver", sysinfo_ver.clone());
+                    }
+                    *PRO.lock().unwrap() = true;
+                } else if x == "ID_NOT_FOUND" {
+                    info_uploaded.last_uploaded = None; // next heartbeat will upload sysinfo again
+                } else {
+                    info_uploaded.last_uploaded = Some(Instant::now());
+                }
+            }
+            _ => {
+                info_uploaded.last_uploaded = Some(Instant::now());
+            }
+        }
+    }
+    true
+}
+
+/// One sync round: run `upload_sysinfo`, then re-resolve `heartbeat_url()` and
+/// send the heartbeat only when the captured `url` is still the current target.
+/// Returns the `modified_at` used for the heartbeat and its response, or `None`
+/// when the round must stop without sending a heartbeat.
+#[cfg(not(any(target_os = "ios")))]
+async fn sync_round<Upload, UploadFut, Send, SendFut>(
+    url: &str,
+    id: &str,
+    conns: Vec<i32>,
+    last_sent: &mut Option<(String, Instant)>,
+    upload_sysinfo: Upload,
+    send: Send,
+) -> Option<(i64, hbb_common::ResultType<String>)>
+where
+    Upload: FnOnce() -> UploadFut,
+    UploadFut: std::future::Future<Output = bool>,
+    Send: FnOnce(String, String) -> SendFut,
+    SendFut: std::future::Future<Output = hbb_common::ResultType<String>>,
+{
+    if !upload_sysinfo().await {
+        return None;
+    }
+    if !crate::common::should_dispatch_background_url(url, &heartbeat_url()) {
+        return None;
+    }
+    if conns.is_empty() && !idle_heartbeat_due(url, last_sent.as_ref()) {
+        return None;
+    }
+    *last_sent = Some((url.to_owned(), Instant::now()));
+    let mut v = Value::default();
+    v["id"] = json!(id);
+    v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
+    v["ver"] = json!(hbb_common::get_version_number(crate::VERSION));
+    if !conns.is_empty() {
+        v["conns"] = json!(conns);
+    }
+    let modified_at = LocalConfig::get_option("strategy_timestamp")
+        .parse::<i64>()
+        .unwrap_or(0);
+    v["modified_at"] = json!(modified_at);
+    Some((modified_at, send(url.to_owned(), v.to_string()).await))
+}
+
 fn heartbeat_url() -> String {
-    let url = crate::common::get_api_server(
+    heartbeat_url_for(
         Config::get_option("api-server"),
         Config::get_option("custom-rendezvous-server"),
-    );
+        &Config::get_option(keys::OPTION_DISABLE_DERIVED_API_HOSTS),
+    )
+}
+
+fn heartbeat_url_for(api: String, custom: String, disabled_hosts: &str) -> String {
+    let api = api.trim();
+    if crate::common::derived_api_disabled(api, &custom, disabled_hosts) {
+        return "".to_owned();
+    }
+    let url = crate::common::get_api_server(api.to_owned(), custom);
     if url.is_empty() || crate::is_public(&url) {
         return "".to_owned();
     }
@@ -314,6 +388,7 @@ const BLOCKED_CONFIG_OPTIONS: &[&str] = &[
     keys::OPTION_CUSTOM_RENDEZVOUS_SERVER,
     "rendezvous-servers",
     keys::OPTION_API_SERVER,
+    keys::OPTION_DISABLE_DERIVED_API_HOSTS,
     keys::OPTION_RELAY_SERVER,
     keys::OPTION_KEY,
     keys::OPTION_ICE_SERVERS,
@@ -542,7 +617,11 @@ mod tests {
 #[cfg(test)]
 mod heartbeat_tests {
     use super::{
-        config::OVERWRITE_SETTINGS, idle_heartbeat_due, idle_heartbeat_interval, keys, Instant,
+        config::OVERWRITE_SETTINGS, heartbeat_url, heartbeat_url_for, idle_heartbeat_due,
+        idle_heartbeat_interval, keys, sync_round, Instant,
+    };
+    use crate::common::test_support::{
+        restore_overwrite_option, save_overwrite_option, set_overwrite_option, DERIVED_API_LOCK,
     };
 
     #[tokio::test(start_paused = true)]
@@ -570,6 +649,210 @@ mod heartbeat_tests {
         OVERWRITE_SETTINGS.write().unwrap().remove(key);
         assert_eq!(actual, [15, 15, 15, 60, 300]);
     }
+
+    #[test]
+    fn disabled_derived_api_skips_heartbeat_and_sysinfo() {
+        let configured = "192.0.2.10,2001:db8::10";
+        // The sync loop continues before both sysinfo and heartbeat posts when
+        // the heartbeat URL is empty.
+        let url = heartbeat_url_for("".to_owned(), "192.0.2.10:21116".to_owned(), configured);
+        assert!(url.is_empty());
+        assert!(heartbeat_url_for("   ".to_owned(), "192.0.2.10".to_owned(), configured).is_empty());
+
+        assert_eq!(
+            heartbeat_url_for(
+                "  https://api.example.com  ".to_owned(),
+                "192.0.2.10".to_owned(),
+                configured
+            ),
+            "https://api.example.com/api/heartbeat"
+        );
+        assert_eq!(
+            heartbeat_url_for("".to_owned(), "198.51.100.1".to_owned(), configured),
+            "http://198.51.100.1:21114/api/heartbeat"
+        );
+        assert_eq!(
+            heartbeat_url_for("   ".to_owned(), "198.51.100.1".to_owned(), configured),
+            "http://198.51.100.1:21114/api/heartbeat"
+        );
+        assert_eq!(
+            heartbeat_url_for("".to_owned(), "192.0.2.10".to_owned(), ""),
+            "http://192.0.2.10:21114/api/heartbeat"
+        );
+        assert_eq!(
+            heartbeat_url_for("".to_owned(), "2001:db8::10".to_owned(), "192.0.2.10"),
+            "http://[2001:db8::10]:21114/api/heartbeat"
+        );
+        assert!(heartbeat_url_for("".to_owned(), "".to_owned(), "admin.rustdesk.com").is_empty());
+    }
+
+    #[test]
+    fn heartbeat_url_rechecks_runtime_config() {
+        let _guard = DERIVED_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api_key = keys::OPTION_API_SERVER;
+        let custom_key = keys::OPTION_CUSTOM_RENDEZVOUS_SERVER;
+        let host_key = keys::OPTION_DISABLE_DERIVED_API_HOSTS;
+        let previous_api = save_overwrite_option(api_key);
+        let previous_custom = save_overwrite_option(custom_key);
+        let previous_host = save_overwrite_option(host_key);
+
+        set_overwrite_option(api_key, "   ");
+        set_overwrite_option(custom_key, "192.0.2.10");
+        set_overwrite_option(host_key, "");
+        let round_url = heartbeat_url();
+        assert_eq!(round_url, "http://192.0.2.10:21114/api/heartbeat");
+
+        // Enabled while the sysinfo request is in flight: the recheck performed
+        // before heartbeat dispatch observes the current configuration.
+        set_overwrite_option(host_key, "192.0.2.10");
+        assert!(heartbeat_url().is_empty());
+
+        set_overwrite_option(host_key, "");
+        set_overwrite_option(api_key, "  https://api.example.com  ");
+        assert_eq!(heartbeat_url(), "https://api.example.com/api/heartbeat");
+
+        restore_overwrite_option(api_key, previous_api);
+        restore_overwrite_option(custom_key, previous_custom);
+        restore_overwrite_option(host_key, previous_host);
+    }
+
+    #[tokio::test]
+    async fn sync_skips_heartbeat_when_target_changes_during_sysinfo() {
+        use std::sync::{Arc, Mutex};
+
+        fn recorder(
+            sent: Arc<Mutex<Vec<(String, String)>>>,
+        ) -> impl FnOnce(String, String) -> std::future::Ready<hbb_common::ResultType<String>>
+        {
+            move |url, body| {
+                sent.lock().unwrap().push((url, body));
+                std::future::ready(Ok(String::new()))
+            }
+        }
+
+        let _guard = DERIVED_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api_key = keys::OPTION_API_SERVER;
+        let custom_key = keys::OPTION_CUSTOM_RENDEZVOUS_SERVER;
+        let host_key = keys::OPTION_DISABLE_DERIVED_API_HOSTS;
+        let previous_api = save_overwrite_option(api_key);
+        let previous_custom = save_overwrite_option(custom_key);
+        let previous_host = save_overwrite_option(host_key);
+
+        // URL captured at the start of a sync round, before sysinfo uploads.
+        set_overwrite_option(api_key, "   ");
+        set_overwrite_option(custom_key, "127.0.0.1:3");
+        set_overwrite_option(host_key, "");
+        let round_url = heartbeat_url();
+        assert_eq!(round_url, "http://127.0.0.1:1/api/heartbeat");
+
+        // Positive control: the shared helper sends when the target is unchanged.
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut last_sent: Option<(String, Instant)> = None;
+        let result = sync_round(
+            &round_url,
+            "id",
+            Vec::new(),
+            &mut last_sent,
+            || async { true },
+            recorder(sent.clone()),
+        )
+        .await;
+        let (modified_at, response) = result.expect("unchanged target must send a heartbeat");
+        assert_eq!(modified_at, 0);
+        assert_eq!(response.unwrap(), "");
+        let recorded = sent.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, round_url);
+        assert!(recorded[0].1.contains("\"id\":\"id\""));
+        assert!(last_sent
+            .as_ref()
+            .is_some_and(|(url, _)| url == &round_url));
+
+        // List enabled inside the sysinfo callback: heartbeat is skipped.
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut last_sent: Option<(String, Instant)> = None;
+        let result = sync_round(
+            &round_url,
+            "id",
+            Vec::new(),
+            &mut last_sent,
+            || async {
+                set_overwrite_option(host_key, "127.0.0.1");
+                true
+            },
+            recorder(sent.clone()),
+        )
+        .await;
+        assert!(result.is_none());
+        assert!(last_sent.is_none());
+        assert!(sent.lock().unwrap().is_empty());
+
+        // Endpoint switched A -> B inside the sysinfo callback: the captured A
+        // must not receive the heartbeat even though B is non-empty and enabled.
+        set_overwrite_option(host_key, "");
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut last_sent: Option<(String, Instant)> = None;
+        let result = sync_round(
+            &round_url,
+            "id",
+            Vec::new(),
+            &mut last_sent,
+            || async {
+                set_overwrite_option(custom_key, "127.0.0.1:5");
+                true
+            },
+            recorder(sent.clone()),
+        )
+        .await;
+        assert!(result.is_none());
+        assert!(last_sent.is_none());
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(heartbeat_url(), "http://127.0.0.1:3/api/heartbeat");
+
+        // Switched A -> B while A is disabled: B is non-empty and enabled, but
+        // it is not the target captured for this round.
+        set_overwrite_option(host_key, "127.0.0.1");
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut last_sent: Option<(String, Instant)> = None;
+        let result = sync_round(
+            &round_url,
+            "id",
+            Vec::new(),
+            &mut last_sent,
+            || async {
+                set_overwrite_option(custom_key, "198.51.100.1:5");
+                true
+            },
+            recorder(sent.clone()),
+        )
+        .await;
+        assert!(result.is_none());
+        assert!(last_sent.is_none());
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(heartbeat_url(), "http://198.51.100.1:3/api/heartbeat");
+
+        // A sysinfo callback that stops the round (same sysinfo version) also
+        // suppresses the heartbeat.
+        set_overwrite_option(host_key, "");
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut last_sent: Option<(String, Instant)> = None;
+        let result = sync_round(
+            &round_url,
+            "id",
+            Vec::new(),
+            &mut last_sent,
+            || async { false },
+            recorder(sent.clone()),
+        )
+        .await;
+        assert!(result.is_none());
+        assert!(last_sent.is_none());
+        assert!(sent.lock().unwrap().is_empty());
+
+        restore_overwrite_option(api_key, previous_api);
+        restore_overwrite_option(custom_key, previous_custom);
+        restore_overwrite_option(host_key, previous_host);
+    }
 }
 
 #[cfg(test)]
@@ -583,6 +866,7 @@ mod strategy_tests {
                 "custom-rendezvous-server",
                 "rendezvous-servers",
                 "api-server",
+                "disable-derived-api-hosts",
                 "relay-server",
                 "key",
                 "ice-servers",

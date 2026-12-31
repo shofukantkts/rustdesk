@@ -1425,6 +1425,158 @@ pub fn get_audit_server(api: String, custom: String, typ: String) -> String {
     format!("{}/api/audit/{}", url, typ)
 }
 
+fn parse_valid_port(port: &str) -> Option<u16> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port.parse::<u16>().ok()?;
+    (port > 0).then_some(port)
+}
+
+fn normalized_domain(host: &str) -> Option<String> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    for label in host.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 63
+            || bytes.first() == Some(&b'-')
+            || bytes.last() == Some(&b'-')
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return None;
+        }
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn normalized_host(input: &str) -> Option<String> {
+    let s = input.trim();
+    if s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    if let Some((_, rest)) = s.split_once("://") {
+        // A host list entry is a bare host[:port]. Userinfo, paths, queries
+        // and fragments would otherwise normalize to the URL's host and
+        // disable a host the entry never named.
+        if rest
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
+            || rest.ends_with(':')
+        {
+            return None;
+        }
+        let parsed = url::Url::parse(s).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.port() == Some(0) {
+            return None;
+        }
+        return match parsed.host()? {
+            url::Host::Ipv4(ip) => Some(ip.to_string()),
+            url::Host::Ipv6(ip) => Some(ip.to_string()),
+            url::Host::Domain(domain) => normalized_domain(domain),
+        };
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if !tail.is_empty() {
+            parse_valid_port(tail.strip_prefix(':')?)?;
+        }
+        let ip: std::net::Ipv6Addr = host.parse().ok()?;
+        return Some(ip.to_string());
+    }
+    if s.contains('[') || s.contains(']') {
+        return None;
+    }
+    if s.matches(':').count() > 1 {
+        let ip: std::net::Ipv6Addr = s.parse().ok()?;
+        return Some(ip.to_string());
+    }
+    let host = match s.split_once(':') {
+        Some((host, port)) => {
+            parse_valid_port(port)?;
+            host
+        }
+        None => s,
+    };
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(ip.to_string());
+    }
+    normalized_domain(host)
+}
+
+fn host_in_host_list(host: &str, hosts: &str) -> bool {
+    let Some(host) = normalized_host(host) else {
+        return false;
+    };
+    hosts
+        .split(',')
+        .filter_map(normalized_host)
+        .any(|candidate| candidate == host)
+}
+
+/// Pure decision behind `is_derived_background_api_disabled`.
+pub(crate) fn derived_api_disabled(api: &str, custom: &str, disabled_hosts: &str) -> bool {
+    if !api.trim().is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+        if !lic.api.is_empty() {
+            return false;
+        }
+    }
+    let rendezvous = get_custom_rendezvous_server(custom.to_owned());
+    if rendezvous.is_empty() {
+        return false;
+    }
+    host_in_host_list(&rendezvous, disabled_hosts)
+}
+
+/// Whether background producers must skip API calls whose URL is implicitly
+/// derived from the rendezvous server listed in `disable-derived-api-hosts`.
+pub fn is_derived_background_api_disabled(api: &str, custom: &str) -> bool {
+    derived_api_disabled(
+        api,
+        custom,
+        &Config::get_option(keys::OPTION_DISABLE_DERIVED_API_HOSTS),
+    )
+}
+
+/// Audit endpoint for connection/file audit producers. Returns an empty
+/// string when derived background API calls are disabled for the rendezvous
+/// server, so no HTTP request or TCP proxy fallback is attempted.
+pub fn get_background_audit_server(api: String, custom: String, typ: &str) -> String {
+    get_background_audit_server_with(
+        api,
+        custom,
+        typ,
+        &Config::get_option(keys::OPTION_DISABLE_DERIVED_API_HOSTS),
+    )
+}
+
+fn get_background_audit_server_with(
+    api: String,
+    custom: String,
+    typ: &str,
+    disabled_hosts: &str,
+) -> String {
+    let api = api.trim();
+    if derived_api_disabled(api, &custom, disabled_hosts) {
+        return String::new();
+    }
+    get_audit_server(api.to_owned(), custom, typ.to_owned())
+}
+
+/// Whether a background producer that resolved `cached_url` may still dispatch
+/// to it: the target must be non-empty and still the current target.
+pub(crate) fn should_dispatch_background_url(cached_url: &str, current_url: &str) -> bool {
+    !cached_url.is_empty() && cached_url == current_url
+}
+
 /// Check if we should use raw TCP proxy for API calls.
 /// Returns true if USE_RAW_TCP_FOR_API builtin option is "Y", WebSocket is off,
 /// and the target URL belongs to the configured non-public API host.
@@ -1437,7 +1589,7 @@ fn should_use_raw_tcp_for_api(url: &str) -> bool {
 
 /// Check if we can attempt raw TCP proxy fallback for this target URL.
 #[inline]
-fn can_fallback_to_raw_tcp(url: &str) -> bool {
+pub(crate) fn can_fallback_to_raw_tcp(url: &str) -> bool {
     !use_ws() && is_tcp_proxy_api_target(url)
 }
 
@@ -1795,6 +1947,73 @@ pub async fn post_request_with_status(
         }
     }
     http_result
+}
+
+/// Like `post_request_with_status`, but `allow_fallback` is evaluated after
+/// the HTTP attempt and before any raw TCP proxy fallback. Background audit
+/// producers use it to stop a fallback when the target was disabled or
+/// switched while the HTTP request was in flight.
+async fn post_request_with_status_guarded<HttpFut, TcpFut, Guard>(
+    url: &str,
+    http_fn: HttpFut,
+    tcp_fn: TcpFut,
+    allow_fallback: Guard,
+) -> ResultType<(u16, String)>
+where
+    HttpFut: Future<Output = ResultType<(u16, String)>>,
+    TcpFut: Future<Output = ResultType<(u16, String)>>,
+    Guard: FnOnce() -> bool,
+{
+    if should_use_raw_tcp_for_api(url) {
+        return tcp_fn.await;
+    }
+    let http_result = http_fn.await;
+    let should_fallback = match &http_result {
+        Err(_) => true,
+        Ok((status, _)) => *status >= 500,
+    };
+    if should_fallback && can_fallback_to_raw_tcp(url) && allow_fallback() {
+        api_log!(
+            warn,
+            url,
+            API_LOG_INTERVAL,
+            "HTTP POST to {} failed or 5xx (result: {:?}), trying TCP proxy fallback",
+            tcp_proxy_log_target(url),
+            http_result
+                .as_ref()
+                .map(|(s, _)| *s)
+                .map_err(|e| e.to_string()),
+        );
+        match tcp_fn.await {
+            Ok(resp) => return Ok(resp),
+            Err(tcp_err) => {
+                api_log!(
+                    warn,
+                    url,
+                    API_LOG_INTERVAL,
+                    "TCP proxy fallback also failed: {:?}",
+                    tcp_err
+                );
+            }
+        }
+    }
+    http_result
+}
+
+/// POST for background audit records. Falls back to the raw TCP proxy only if
+/// `allow_fallback` still accepts the target after the HTTP attempt.
+pub async fn post_background_audit_request<Guard>(
+    url: String,
+    body: String,
+    header: &str,
+    allow_fallback: Guard,
+) -> ResultType<(u16, String)>
+where
+    Guard: FnOnce() -> bool,
+{
+    let http_fut = post_request_http(&url, &body, header);
+    let tcp_fut = post_request_via_tcp_proxy_status(&url, &body, header);
+    post_request_with_status_guarded(&url, http_fut, tcp_fut, allow_fallback).await
 }
 
 #[async_recursion]
@@ -3269,6 +3488,42 @@ pub fn is_valid_untrusted_peer_id(id: &str) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::config;
+
+    pub(crate) static DERIVED_API_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) fn set_overwrite_option(key: &str, value: &str) {
+        let mut settings = config::OVERWRITE_SETTINGS.write().unwrap();
+        if value.is_empty() {
+            settings.remove(key);
+        } else {
+            settings.insert(key.to_owned(), value.to_owned());
+        }
+    }
+
+    pub(crate) fn save_overwrite_option(key: &str) -> Option<String> {
+        config::OVERWRITE_SETTINGS
+            .read()
+            .unwrap()
+            .get(key)
+            .cloned()
+    }
+
+    pub(crate) fn restore_overwrite_option(key: &str, previous: Option<String>) {
+        let mut settings = config::OVERWRITE_SETTINGS.write().unwrap();
+        match previous {
+            Some(value) => {
+                settings.insert(key.to_owned(), value);
+            }
+            None => {
+                settings.remove(key);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use hbb_common::tokio::{
@@ -3457,6 +3712,310 @@ mod tests {
     }
 
     #[test]
+    fn test_normalized_host_rejects_invalid_entries() {
+        for input in [
+            "foo.com:abc",
+            "foo.com:65536",
+            "foo.com:0",
+            "foo.com:",
+            "[foo.com]",
+            "[2001:db8::1]:bad",
+            "[2001:db8::1]:0",
+            "[2001:db8::1]:65536",
+            "[2001:db8::1]junk",
+            "[2001:db8::1]:80:90",
+            "a..b.com",
+            "a.com..",
+            ".a.com",
+            "-a.com",
+            "a-.com",
+            "a_b.com",
+            "http://foo.com:0",
+            "http://foo.com:65536",
+            "http://foo.com:abc",
+            "ftp://foo.com",
+            "https://foo.com/path",
+            "https://foo.com/",
+            "https://user@foo.com",
+            "https://foo.com?x=1",
+            "https://foo.com#frag",
+            "https://foo.com:",
+            "https://foo.com:80/path",
+            "https://foo.com\\path",
+            "http://[2001:db8::10]:21114/path",
+            "foo.com:80:90",
+            "2001:db8:::1",
+            ":80",
+            "",
+            "   ",
+            // Control characters and internal whitespace must not slip past
+            // the trailing-colon check (url 2.5 drops a trailing NUL).
+            "https://foo.com:\u{0000}",
+            "foo.com:\u{0000}",
+            "foo.com\u{0000}",
+            "https://foo.com:\t",
+            "https://foo.com:\t80",
+            "foo.com\t:80",
+            "https://foo.com:\n",
+            "https://foo.com:\n80",
+            "foo.com\n:80",
+            "foo com",
+        ] {
+            assert!(normalized_host(input).is_none(), "accepted {input:?}");
+        }
+    }
+
+    #[test]
+    fn test_normalized_host_accepts_and_normalizes_valid_forms() {
+        assert_eq!(
+            normalized_host("192.0.2.10"),
+            Some("192.0.2.10".to_owned())
+        );
+        assert_eq!(
+            normalized_host("192.0.2.10:21116"),
+            Some("192.0.2.10".to_owned())
+        );
+        assert_eq!(
+            normalized_host("192.0.2.10."),
+            Some("192.0.2.10".to_owned())
+        );
+        assert_eq!(
+            normalized_host("[2001:db8::10]:21116"),
+            Some("2001:db8::10".to_owned())
+        );
+        assert_eq!(
+            normalized_host("2001:DB8:0:0:0:0:0:10"),
+            Some("2001:db8::10".to_owned())
+        );
+        assert_eq!(
+            normalized_host("https://SGP.Example.COM:21114"),
+            Some("sgp.example.com".to_owned())
+        );
+        assert_eq!(
+            normalized_host("http://[2001:db8::10]:21114"),
+            Some("2001:db8::10".to_owned())
+        );
+        assert_eq!(
+            normalized_host("Example.COM."),
+            Some("example.com".to_owned())
+        );
+        assert_eq!(
+            normalized_host("foo.com:65535"),
+            Some("foo.com".to_owned())
+        );
+        assert_eq!(
+            normalized_host("  Foo.COM \t"),
+            Some("foo.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_host_in_host_list_normalizes_rendezvous_forms() {
+        assert!(host_in_host_list("192.0.2.10", "192.0.2.10"));
+        assert!(host_in_host_list("192.0.2.10:21116", "192.0.2.10"));
+        assert!(host_in_host_list("192.0.2.10", "192.0.2.10:21116"));
+        assert!(host_in_host_list("[2001:db8::10]", "2001:db8::10"));
+        assert!(host_in_host_list(
+            "[2001:db8::10]:21116",
+            "2001:db8::10"
+        ));
+        assert!(host_in_host_list(
+            "2001:DB8:0:0:0:0:0:10",
+            "2001:db8::10"
+        ));
+        assert!(host_in_host_list("SGP.Example.COM", "sgp.example.com"));
+        assert!(host_in_host_list("sgp.example.com.", "sgp.example.com"));
+        assert!(host_in_host_list(
+            "https://SGP.Example.COM:21114",
+            "sgp.example.com"
+        ));
+        assert!(host_in_host_list(
+            "sgp.example.com",
+            " 198.51.100.1 , [2001:db8::10] , SGP.Example.COM:21116 "
+        ));
+        assert!(!host_in_host_list(
+            "sgp.example.com",
+            "sgp.example.com.evil.test"
+        ));
+        assert!(!host_in_host_list("sgp.example.com", ""));
+        assert!(!host_in_host_list("", "sgp.example.com"));
+        assert!(!host_in_host_list("[2001:db8::10]", "2001:db8::11"));
+        // Invalid entries must not normalize into a host that matches.
+        assert!(!host_in_host_list("foo.com", "foo.com:abc"));
+        assert!(!host_in_host_list("foo.com", "foo.com:65536"));
+        assert!(!host_in_host_list("foo.com", "foo.com:0"));
+        assert!(!host_in_host_list("foo.com", "[foo.com]"));
+        assert!(!host_in_host_list("foo.com", "a..b.com"));
+        assert!(!host_in_host_list("foo.com", "https://foo.com/path"));
+        assert!(!host_in_host_list("foo.com", "https://user@foo.com"));
+        assert!(!host_in_host_list("foo.com", "https://foo.com?x=1"));
+        assert!(!host_in_host_list("foo.com", "https://foo.com#frag"));
+        assert!(!host_in_host_list("foo.com", "https://foo.com:"));
+        assert!(!host_in_host_list("foo.com", "https://foo.com:\u{0000}"));
+        assert!(!host_in_host_list("foo.com", "foo.com:\t80"));
+        assert!(!host_in_host_list("foo.com", "foo.com:\n80"));
+        // Near-miss hosts are compared in full, not by substring.
+        assert!(!host_in_host_list("192.0.2.1", "192.0.2.10"));
+        assert!(!host_in_host_list("192.0.2.10", "192.0.2.1"));
+        assert!(!host_in_host_list("example.com", "evil-example.com"));
+        assert!(!host_in_host_list("evil-example.com", "example.com"));
+        assert!(!host_in_host_list("2001:db8::1", "2001:db8::10"));
+    }
+
+    #[test]
+    fn test_derived_api_disabled_scope() {
+        let configured = "192.0.2.10,2001:db8::10";
+        assert!(derived_api_disabled("", "192.0.2.10", configured));
+        assert!(derived_api_disabled("", "192.0.2.10:21116", configured));
+        assert!(derived_api_disabled("", "[2001:db8::10]:21116", configured));
+        assert!(derived_api_disabled("", "2001:DB8::10", configured));
+        assert!(derived_api_disabled("", "SGP.Example.COM", "sgp.example.com"));
+        // Whitespace-only api-server is treated as absent.
+        assert!(derived_api_disabled("   ", "192.0.2.10", configured));
+
+        // An explicit api-server is never disabled.
+        assert!(!derived_api_disabled(
+            "https://api.example.com",
+            "192.0.2.10",
+            configured
+        ));
+        // Other private servers and the official server keep deriving the API.
+        assert!(!derived_api_disabled("", "198.51.100.1:21116", configured));
+        assert!(!derived_api_disabled("", "", "admin.rustdesk.com"));
+        assert_eq!(
+            get_api_server_("".to_owned(), "".to_owned()),
+            "https://admin.rustdesk.com"
+        );
+        assert_eq!(
+            get_api_server_("".to_owned(), "198.51.100.1".to_owned()),
+            "http://198.51.100.1:21114"
+        );
+    }
+
+    #[test]
+    fn test_derived_api_disabled_reads_config_and_switches() {
+        use super::test_support::{
+            restore_overwrite_option, save_overwrite_option, set_overwrite_option,
+            DERIVED_API_LOCK,
+        };
+        let _guard = DERIVED_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host_key = keys::OPTION_DISABLE_DERIVED_API_HOSTS;
+        let api_key = keys::OPTION_API_SERVER;
+        let custom_key = keys::OPTION_CUSTOM_RENDEZVOUS_SERVER;
+        let previous_host = save_overwrite_option(host_key);
+        let previous_api = save_overwrite_option(api_key);
+        let previous_custom = save_overwrite_option(custom_key);
+
+        set_overwrite_option(api_key, "   ");
+        set_overwrite_option(custom_key, "192.0.2.10");
+        set_overwrite_option(host_key, "192.0.2.10");
+        let matched = is_derived_background_api_disabled("", "192.0.2.10");
+        let matched_audit = get_background_audit_server(
+            Config::get_option(api_key),
+            Config::get_option(custom_key),
+            "conn",
+        );
+
+        set_overwrite_option(host_key, "198.51.100.1");
+        let switched = is_derived_background_api_disabled("", "192.0.2.10");
+        let switched_audit = get_background_audit_server(
+            Config::get_option(api_key),
+            Config::get_option(custom_key),
+            "conn",
+        );
+
+        set_overwrite_option(api_key, "  https://api.example.com  ");
+        let padded_explicit = get_background_audit_server(
+            Config::get_option(api_key),
+            Config::get_option(custom_key),
+            "conn",
+        );
+
+        set_overwrite_option(api_key, "");
+        set_overwrite_option(host_key, "192.0.2.10");
+        let restored = is_derived_background_api_disabled("", "192.0.2.10");
+
+        restore_overwrite_option(host_key, previous_host);
+        restore_overwrite_option(api_key, previous_api);
+        restore_overwrite_option(custom_key, previous_custom);
+
+        assert!(matched);
+        assert!(matched_audit.is_empty());
+        assert!(!switched);
+        assert_eq!(
+            switched_audit,
+            "http://192.0.2.10:21114/api/audit/conn"
+        );
+        assert_eq!(
+            padded_explicit,
+            "https://api.example.com/api/audit/conn"
+        );
+        assert!(restored);
+    }
+
+    #[test]
+    fn test_background_audit_server_skips_only_for_derived_disabled_hosts() {
+        let configured = "192.0.2.10,2001:db8::10";
+        assert!(get_background_audit_server_with(
+            "".to_owned(),
+            "192.0.2.10".to_owned(),
+            "conn",
+            configured
+        )
+        .is_empty());
+        assert!(get_background_audit_server_with(
+            "   ".to_owned(),
+            "192.0.2.10".to_owned(),
+            "conn",
+            configured
+        )
+        .is_empty());
+        assert!(get_background_audit_server_with(
+            "".to_owned(),
+            "[2001:db8::10]:21116".to_owned(),
+            "file",
+            configured
+        )
+        .is_empty());
+
+        assert_eq!(
+            get_background_audit_server_with(
+                "  https://api.example.com  ".to_owned(),
+                "192.0.2.10".to_owned(),
+                "conn",
+                configured
+            ),
+            "https://api.example.com/api/audit/conn"
+        );
+        assert_eq!(
+            get_background_audit_server_with(
+                "   ".to_owned(),
+                "198.51.100.1:21116".to_owned(),
+                "file",
+                configured
+            ),
+            "http://198.51.100.1:21114/api/audit/file"
+        );
+        assert!(get_background_audit_server_with(
+            "".to_owned(),
+            "".to_owned(),
+            "conn",
+            "admin.rustdesk.com"
+        )
+        .is_empty());
+
+        // Other audit types keep the existing get_audit_server behaviour.
+        assert_eq!(
+            get_audit_server(
+                "".to_owned(),
+                "192.0.2.10".to_owned(),
+                "alarm".to_owned()
+            ),
+            "http://192.0.2.10:21114/api/audit/alarm"
+        );
+    }
+
+    #[test]
     fn test_should_use_tcp_proxy_for_api_url() {
         assert!(should_use_tcp_proxy_for_api_url(
             "https://admin.example.com/api/login",
@@ -3482,6 +4041,89 @@ mod tests {
             "not a url",
             "https://admin.example.com"
         ));
+    }
+
+    #[test]
+    fn test_should_dispatch_background_url_requires_same_current_target() {
+        let a = "http://192.0.2.10:21114/api/audit/conn";
+        let b = "http://198.51.100.1:21114/api/audit/conn";
+        assert!(should_dispatch_background_url(a, a));
+        // A switched to B while A is disabled: B is non-empty but not the target.
+        assert!(!should_dispatch_background_url(a, b));
+        assert!(!should_dispatch_background_url(a, ""));
+        assert!(!should_dispatch_background_url("", b));
+        assert!(!should_dispatch_background_url("", ""));
+    }
+
+    #[tokio::test]
+    async fn test_background_audit_fallback_rechecks_target_after_http_failure() {
+        use super::test_support::{
+            restore_overwrite_option, save_overwrite_option, set_overwrite_option,
+            DERIVED_API_LOCK,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let _guard = DERIVED_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api_key = keys::OPTION_API_SERVER;
+        let previous_api = save_overwrite_option(api_key);
+        set_overwrite_option(api_key, "http://192.0.2.10:21114");
+        crate::ui_interface::refresh_options();
+        let url = "http://192.0.2.10:21114/api/audit/conn";
+        assert!(!should_use_raw_tcp_for_api(url));
+        assert!(can_fallback_to_raw_tcp(url));
+
+        // Connection failure while the target was disabled before fallback:
+        // the HTTP error is returned and the TCP proxy is never attempted.
+        let tcp_attempted = Arc::new(AtomicBool::new(false));
+        let flag = tcp_attempted.clone();
+        let result = post_request_with_status_guarded(
+            url,
+            async { Err(anyhow!("connection refused")) },
+            async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok((200, "tcp".to_owned()))
+            },
+            || false,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!tcp_attempted.load(Ordering::SeqCst));
+
+        // 5xx while the target was switched: the 5xx result is returned and
+        // the TCP proxy is never attempted.
+        let flag = tcp_attempted.clone();
+        let result = post_request_with_status_guarded(
+            url,
+            async { Ok((500, "oops".to_owned())) },
+            async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok((200, "tcp".to_owned()))
+            },
+            || false,
+        )
+        .await;
+        assert_eq!(result.unwrap(), (500, "oops".to_owned()));
+        assert!(!tcp_attempted.load(Ordering::SeqCst));
+
+        // When the guard allows the fallback, 5xx still falls back to the TCP
+        // proxy and returns its response.
+        let flag = tcp_attempted.clone();
+        let result = post_request_with_status_guarded(
+            url,
+            async { Ok((500, "oops".to_owned())) },
+            async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok((200, "tcp".to_owned()))
+            },
+            || true,
+        )
+        .await;
+        assert_eq!(result.unwrap(), (200, "tcp".to_owned()));
+        assert!(tcp_attempted.load(Ordering::SeqCst));
+
+        restore_overwrite_option(api_key, previous_api);
+        crate::ui_interface::refresh_options();
     }
 
     #[test]

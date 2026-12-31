@@ -441,8 +441,6 @@ pub struct Connection<'a> {
     tx_input: std_mpsc::Sender<MessageInput>,
     // handle input messages
     video_ack_required: bool,
-    server_audit_conn: String,
-    server_audit_file: String,
     controlled_context: Option<ControlledContext>,
     lr: LoginRequest,
     // Authentication retries may update credentials, but not the requested session scope.
@@ -554,6 +552,11 @@ fn drm_can_serve_login_screen() -> bool {
 fn drm_can_serve_login_screen() -> bool {
     false
 }
+
+#[cfg(test)]
+static BACKOFF_ENTERED_NOTIFY: std::sync::Mutex<
+    Option<std::sync::Arc<hbb_common::tokio::sync::Notify>>,
+> = std::sync::Mutex::new(None);
 
 impl Connection<'_> {
     pub async fn start(
@@ -674,8 +677,6 @@ impl Connection<'_> {
             show_my_cursor: false,
             tx_input,
             video_ack_required: false,
-            server_audit_conn: "".to_owned(),
-            server_audit_file: "".to_owned(),
             controlled_context,
             lr: Default::default(),
             login_scope: None,
@@ -1436,7 +1437,10 @@ impl Connection<'_> {
 
     async fn post_seq_loop(mut rx: mpsc::UnboundedReceiver<(String, Value)>) {
         while let Some((url, v)) = rx.recv().await {
-            allow_err!(Self::post_audit_async(url, v).await);
+            if !Self::background_audit_target_current(&url, "conn") {
+                continue;
+            }
+            allow_err!(Self::post_audit_async(url, v, Some("conn")).await);
         }
         log::debug!("post_seq_loop exited");
     }
@@ -1627,7 +1631,6 @@ impl Connection<'_> {
         let mut msg_out = Message::new();
         msg_out.set_hash(self.hash.clone());
         self.send(msg_out).await;
-        self.get_api_server();
         let mut audit = json!({
             "ip": addr.ip(),
             "action": "new",
@@ -1639,17 +1642,35 @@ impl Connection<'_> {
         true
     }
 
-    fn get_api_server(&mut self) {
-        self.server_audit_conn = crate::get_audit_server(
+    fn background_audit_url(typ: &str) -> String {
+        crate::get_background_audit_server(
             Config::get_option("api-server"),
             Config::get_option("custom-rendezvous-server"),
-            "conn".to_owned(),
-        );
-        self.server_audit_file = crate::get_audit_server(
-            Config::get_option("api-server"),
-            Config::get_option("custom-rendezvous-server"),
-            "file".to_owned(),
-        );
+            typ,
+        )
+    }
+
+    fn background_audit_target_current(url: &str, typ: &str) -> bool {
+        crate::common::should_dispatch_background_url(url, &Self::background_audit_url(typ))
+    }
+
+    /// Resolves the audit target for a new background record; `None` when
+    /// background audit of `typ` to the derived host is disabled.
+    fn background_audit_dispatch_url(typ: &str) -> Option<String> {
+        let url = Self::background_audit_url(typ);
+        Self::background_audit_target_current(&url, typ).then_some(url)
+    }
+
+    async fn post_background_audit(
+        url: String,
+        body: String,
+        typ: &str,
+    ) -> ResultType<(u16, String)> {
+        let target = url.clone();
+        crate::common::post_background_audit_request(url, body, "", move || {
+            Self::background_audit_target_current(&target, typ)
+        })
+        .await
     }
 
     fn conn_audit_ref(&self) -> Option<&str> {
@@ -1665,10 +1686,9 @@ impl Connection<'_> {
     }
 
     fn post_conn_audit(&self, v: Value) {
-        if self.server_audit_conn.is_empty() {
+        let Some(url) = Self::background_audit_dispatch_url("conn") else {
             return;
-        }
-        let url = self.server_audit_conn.clone();
+        };
         let mut v = v;
         v["id"] = json!(Config::get_id());
         v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
@@ -1702,10 +1722,6 @@ impl Connection<'_> {
         files: Vec<(String, i64)>,
         info: Value,
     ) {
-        if self.server_audit_file.is_empty() {
-            return;
-        }
-        let url = self.server_audit_file.clone();
         let file_num = files.len();
         let mut files = files;
         files.sort_by(|a, b| b.1.cmp(&a.1));
@@ -1727,8 +1743,15 @@ impl Connection<'_> {
             "info":json!(info).to_string(),
             "nonce": uuid::Uuid::new_v4().to_string(),
         });
+        Self::dispatch_file_audit(v);
+    }
+
+    fn dispatch_file_audit(v: Value) {
+        let Some(url) = Self::background_audit_dispatch_url("file") else {
+            return;
+        };
         tokio::spawn(async move {
-            allow_err!(Self::post_audit_async(url, v).await);
+            allow_err!(Self::post_audit_async(url, v, Some("file")).await);
         });
     }
 
@@ -1754,7 +1777,7 @@ impl Connection<'_> {
             }
         }
         tokio::spawn(async move {
-            allow_err!(Self::post_audit_async(url, v).await);
+            allow_err!(Self::post_audit_async(url, v, None).await);
         });
     }
 
@@ -1775,7 +1798,11 @@ impl Connection<'_> {
         );
     }
 
-    async fn post_audit_async(url: String, v: Value) -> ResultType<String> {
+    async fn post_audit_async(
+        url: String,
+        v: Value,
+        background_type: Option<&str>,
+    ) -> ResultType<String> {
         // Audit records are compliance evidence; retry transport errors and
         // 5xx (e.g. a reverse proxy answering while the api server restarts)
         // so transient failures don't silently drop them. A 4xx is a
@@ -1802,9 +1829,18 @@ impl Connection<'_> {
         let started = Instant::now();
         let mut attempt = 0usize;
         loop {
+            if let Some(typ) = background_type {
+                if !Self::background_audit_target_current(&url, typ) {
+                    return Ok(String::new());
+                }
+            }
             attempt += 1;
+            let request = match background_type {
+                Some(typ) => Self::post_background_audit(url.clone(), body.clone(), typ).await,
+                None => crate::post_request_with_status(url.clone(), body.clone(), "").await,
+            };
             let (retryable, err) =
-                match crate::post_request_with_status(url.clone(), body.clone(), "").await {
+                match request {
                     Ok((status, text)) => {
                         if (200..300).contains(&status) {
                             // Success is an empty body. hbbs reports handler
@@ -1858,6 +1894,16 @@ impl Connection<'_> {
                 ATTEMPTS,
                 err
             );
+            #[cfg(test)]
+            {
+                if let Some(notify) = BACKOFF_ENTERED_NOTIFY
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    notify.notify_one();
+                }
+            }
             // In range by construction: the guard above returns at ATTEMPTS.
             time::sleep(Duration::from_secs(RETRY_BACKOFF_SECS[attempt - 1])).await;
             // Re-checked after the delay so no attempt starts past the deadline;
@@ -8287,5 +8333,622 @@ mod test {
         // is all three fields, and either of those is someone else's screen to lock.
         assert!(!replaced_by(&conn(3, remote, key(8, "peer")), 2, &mine));
         assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_audit_dispatch_skips_when_derived_api_disabled() {
+        use crate::common::test_support::{
+            restore_overwrite_option, save_overwrite_option, set_overwrite_option,
+            DERIVED_API_LOCK,
+        };
+        let _guard = DERIVED_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api_key = "api-server";
+        let custom_key = "custom-rendezvous-server";
+        let host_key = keys::OPTION_DISABLE_DERIVED_API_HOSTS;
+        let previous_api = save_overwrite_option(api_key);
+        let previous_custom = save_overwrite_option(custom_key);
+        let previous_host = save_overwrite_option(host_key);
+
+        set_overwrite_option(api_key, "   ");
+        set_overwrite_option(custom_key, "192.0.2.10");
+        set_overwrite_option(host_key, "");
+
+        // Event-entry URL resolution for both audit kinds.
+        let conn_url = Connection::background_audit_url("conn");
+        let file_url = Connection::background_audit_url("file");
+        assert_eq!(conn_url, "http://192.0.2.10:21114/api/audit/conn");
+        assert_eq!(file_url, "http://192.0.2.10:21114/api/audit/file");
+
+        set_overwrite_option(host_key, "192.0.2.10");
+        assert!(Connection::background_audit_url("conn").is_empty());
+        assert!(Connection::background_audit_url("file").is_empty());
+        assert!(!Connection::background_audit_target_current(&conn_url, "conn"));
+        assert!(!Connection::background_audit_target_current(&file_url, "file"));
+        // Switching A -> B while A is disabled: the non-empty current URL B
+        // must not let a queued dispatch to A through.
+        assert!(!crate::common::should_dispatch_background_url(
+            &conn_url,
+            "http://198.51.100.1:21114/api/audit/conn"
+        ));
+
+        // With an unparsable URL a real attempt would fail and retry after a
+        // 10s backoff; the dispatch guard returns immediately instead.
+        let started = time::Instant::now();
+        let result =
+            Connection::post_audit_async("not a url".to_owned(), json!({}), Some("conn")).await;
+        assert_eq!(result.unwrap(), "");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(("not a url".to_owned(), json!({}))).unwrap();
+        drop(tx);
+        let started = time::Instant::now();
+        Connection::post_seq_loop(rx).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Alarm audits keep the existing direct path.
+        set_overwrite_option(api_key, "");
+        assert_eq!(
+            crate::get_audit_server(
+                Config::get_option(api_key),
+                Config::get_option(custom_key),
+                "alarm".to_owned()
+            ),
+            "http://192.0.2.10:21114/api/audit/alarm"
+        );
+
+        // An explicit api-server re-enables background audit for existing sessions.
+        set_overwrite_option(api_key, "  https://api.example.com  ");
+        assert_eq!(
+            Connection::background_audit_url("conn"),
+            "https://api.example.com/api/audit/conn"
+        );
+        assert_eq!(
+            Connection::background_audit_url("file"),
+            "https://api.example.com/api/audit/file"
+        );
+
+        restore_overwrite_option(api_key, previous_api);
+        restore_overwrite_option(custom_key, previous_custom);
+        restore_overwrite_option(host_key, previous_host);
+    }
+
+    #[tokio::test]
+    async fn background_audit_skips_tcp_proxy_fallback_when_disabled_during_http() {
+        use crate::common::test_support::{
+            restore_overwrite_option, save_overwrite_option, set_overwrite_option,
+            DERIVED_API_LOCK,
+        };
+        use hbb_common::tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let _guard = DERIVED_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api_key = keys::OPTION_API_SERVER;
+        let custom_key = keys::OPTION_CUSTOM_RENDEZVOUS_SERVER;
+        let host_key = keys::OPTION_DISABLE_DERIVED_API_HOSTS;
+        let previous_api = save_overwrite_option(api_key);
+        let previous_custom = save_overwrite_option(custom_key);
+        let previous_host = save_overwrite_option(host_key);
+
+        // The audit URL is derived from the rendezvous server, whose port is
+        // two above the API port. Bind both: the HTTP endpoint and the TCP
+        // proxy fallback address.
+        let (http_listener, proxy_listener, rendezvous_port) = bind_audit_endpoints().await;
+        let http_port = http_listener.local_addr().unwrap().port();
+
+        // An explicitly empty api-server (not whitespace: the TCP proxy
+        // eligibility check does not trim) keeps the derived audit URL.
+        config::OVERWRITE_SETTINGS
+            .write()
+            .unwrap()
+            .insert(api_key.to_owned(), String::new());
+        set_overwrite_option(custom_key, &format!("127.0.0.1:{rendezvous_port}"));
+        set_overwrite_option(host_key, "");
+        crate::ui_interface::refresh_options();
+
+        let conn_url = Connection::background_audit_url("conn");
+        let file_url = Connection::background_audit_url("file");
+        assert_eq!(
+            conn_url,
+            format!("http://127.0.0.1:{http_port}/api/audit/conn")
+        );
+        assert_eq!(
+            file_url,
+            format!("http://127.0.0.1:{http_port}/api/audit/file")
+        );
+        assert!(crate::common::can_fallback_to_raw_tcp(&conn_url));
+
+        let fallback_attempted = Arc::new(AtomicBool::new(false));
+        let flag = fallback_attempted.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = proxy_listener.accept().await {
+                flag.store(true, Ordering::SeqCst);
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let http_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = http_requests.clone();
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let content_length = String::from_utf8_lossy(&buf[..head_end])
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= head_end + 4 + content_length {
+                        break;
+                    }
+                }
+                // Enable the disabled-hosts list while the HTTP request is in
+                // flight; the reply then triggers the fallback decision.
+                set_overwrite_option(host_key, "127.0.0.1");
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        for (typ, url) in [("conn", conn_url.clone()), ("file", file_url)] {
+            set_overwrite_option(host_key, "");
+            assert!(Connection::background_audit_target_current(&url, typ));
+            let started = std::time::Instant::now();
+            let result =
+                Connection::post_background_audit(url.clone(), json!({}).to_string(), typ).await;
+            assert_eq!(result.unwrap().0, 500);
+            assert!(started.elapsed() < Duration::from_secs(2));
+            // The mock HTTP handler enabled the list before replying.
+            assert!(Connection::background_audit_url(typ).is_empty());
+        }
+        assert_eq!(http_requests.load(Ordering::SeqCst), 2);
+
+        // Switch A -> B while A is disabled: B is non-empty, but neither the
+        // queue dispatch nor a direct retry may still post to the captured A.
+        set_overwrite_option(host_key, "");
+        set_overwrite_option(custom_key, &format!("198.51.100.1:{rendezvous_port}"));
+        let switched = Connection::background_audit_url("conn");
+        assert_ne!(switched, conn_url);
+        assert!(!switched.is_empty());
+        assert!(!Connection::background_audit_target_current(&conn_url, "conn"));
+
+        let started = std::time::Instant::now();
+        let result = Connection::post_audit_async(
+            conn_url.clone(),
+            json!({}),
+            Some("conn"),
+        )
+        .await;
+        assert_eq!(result.unwrap(), "");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send((conn_url, json!({}))).unwrap();
+        drop(tx);
+        let started = std::time::Instant::now();
+        Connection::post_seq_loop(rx).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            http_requests.load(Ordering::SeqCst),
+            2,
+            "switched or disabled targets must not receive more HTTP requests"
+        );
+        assert!(
+            !fallback_attempted.load(Ordering::SeqCst),
+            "TCP proxy fallback must be skipped once the list is enabled"
+        );
+        http_task.abort();
+
+        restore_overwrite_option(api_key, previous_api);
+        restore_overwrite_option(custom_key, previous_custom);
+        restore_overwrite_option(host_key, previous_host);
+        crate::ui_interface::refresh_options();
+    }
+
+    /// Binds the mock audit HTTP endpoint and the TCP-proxy fallback listener
+    /// two ports above it. Retrying is bounded so a sandbox that refuses TCP
+    /// sockets fails the test instead of spinning forever.
+    async fn bind_audit_endpoints() -> (
+        hbb_common::tokio::net::TcpListener,
+        hbb_common::tokio::net::TcpListener,
+        u16,
+    ) {
+        use hbb_common::tokio::net::TcpListener;
+        let mut last_error = String::new();
+        for _ in 0..64 {
+            let http_listener = match TcpListener::bind("127.0.0.1:0").await {
+                Ok(listener) => listener,
+                Err(err) => panic!("failed to bind audit HTTP listener: {err}"),
+            };
+            let port = match http_listener.local_addr() {
+                Ok(addr) => addr.port(),
+                Err(err) => panic!("failed to read audit HTTP listener address: {err}"),
+            };
+            let Some(rendezvous_port) = port.checked_add(2) else {
+                last_error = format!("port {port} has no port two above it");
+                continue;
+            };
+            match TcpListener::bind(("127.0.0.1", rendezvous_port)).await {
+                Ok(proxy_listener) => return (http_listener, proxy_listener, rendezvous_port),
+                Err(err) => {
+                    last_error = format!(
+                        "failed to bind TCP proxy listener on 127.0.0.1:{rendezvous_port}: {err}"
+                    );
+                }
+            }
+        }
+        panic!("failed to bind audit listeners after 64 attempts: {last_error}");
+    }
+
+    #[tokio::test]
+    async fn background_audit_file_dispatch_uses_shared_guard() {
+        use crate::common::test_support::{
+            restore_overwrite_option, save_overwrite_option, set_overwrite_option,
+            DERIVED_API_LOCK,
+        };
+        use hbb_common::tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _guard = DERIVED_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api_key = keys::OPTION_API_SERVER;
+        let custom_key = keys::OPTION_CUSTOM_RENDEZVOUS_SERVER;
+        let host_key = keys::OPTION_DISABLE_DERIVED_API_HOSTS;
+        let previous_api = save_overwrite_option(api_key);
+        let previous_custom = save_overwrite_option(custom_key);
+        let previous_host = save_overwrite_option(host_key);
+
+        let (http_listener, proxy_listener, rendezvous_port) = bind_audit_endpoints().await;
+        let http_port = http_listener.local_addr().unwrap().port();
+
+        config::OVERWRITE_SETTINGS
+            .write()
+            .unwrap()
+            .insert(api_key.to_owned(), String::new());
+        set_overwrite_option(custom_key, &format!("127.0.0.1:{rendezvous_port}"));
+        set_overwrite_option(host_key, "");
+        crate::ui_interface::refresh_options();
+
+        assert_eq!(
+            Connection::background_audit_url("file"),
+            format!("http://127.0.0.1:{http_port}/api/audit/file")
+        );
+
+        let proxy_requests = Arc::new(AtomicUsize::new(0));
+        let proxy_count = proxy_requests.clone();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                proxy_count.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let http_requests = Arc::new(AtomicUsize::new(0));
+        let (request_tx, mut request_rx) = mpsc::unbounded_channel::<String>();
+        let count = http_requests.clone();
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let content_length = String::from_utf8_lossy(&buf[..head_end])
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= head_end + 4 + content_length {
+                        break;
+                    }
+                }
+                let request_line = String::from_utf8_lossy(&buf)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let _ = request_tx.send(request_line);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        // Disabled at the post_file_audit entry: nothing is dispatched.
+        set_overwrite_option(host_key, "127.0.0.1");
+        Connection::dispatch_file_audit(json!({}));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(http_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(proxy_requests.load(Ordering::SeqCst), 0);
+
+        // Enabled at dispatch time, but A -> B happens before the spawned attempt
+        // runs. The guarded file path must drop the stale A record.
+        set_overwrite_option(host_key, "");
+        set_overwrite_option(custom_key, &format!("127.0.0.1:{rendezvous_port}"));
+        Connection::dispatch_file_audit(json!({}));
+        set_overwrite_option(custom_key, &format!("198.51.100.1:{rendezvous_port}"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(http_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(proxy_requests.load(Ordering::SeqCst), 0);
+
+        // Enabled and left alone: post_file_audit reaches the file audit endpoint.
+        set_overwrite_option(custom_key, &format!("127.0.0.1:{rendezvous_port}"));
+        Connection::dispatch_file_audit(json!({}));
+        let request_line = tokio::time::timeout(Duration::from_secs(2), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            request_line.starts_with("POST /api/audit/file "),
+            "{request_line}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(http_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy_requests.load(Ordering::SeqCst), 0);
+
+        http_task.abort();
+        proxy_task.abort();
+        restore_overwrite_option(api_key, previous_api);
+        restore_overwrite_option(custom_key, previous_custom);
+        restore_overwrite_option(host_key, previous_host);
+        crate::ui_interface::refresh_options();
+    }
+
+    /// Runs one background audit attempt against a mock HTTP endpoint that
+    /// answers 500. Once the first attempt, including its TCP proxy fallback,
+    /// has finished and the audit task notifies that it is about to enter its
+    /// retry backoff, `mutate` runs; the clock is then paused and advanced past
+    /// the backoff. Returns the audit result plus the number of HTTP requests
+    /// and TCP proxy connections observed after the mutation.
+    async fn run_backoff_scenario(
+        typ: &'static str,
+        mutate: impl FnOnce(u16) + Send + 'static,
+    ) -> (String, usize, usize) {
+        use crate::common::test_support::{
+            restore_overwrite_option, save_overwrite_option, set_overwrite_option,
+        };
+        use hbb_common::tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            sync::Notify,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let api_key = keys::OPTION_API_SERVER;
+        let custom_key = keys::OPTION_CUSTOM_RENDEZVOUS_SERVER;
+        let host_key = keys::OPTION_DISABLE_DERIVED_API_HOSTS;
+        let previous_api = save_overwrite_option(api_key);
+        let previous_custom = save_overwrite_option(custom_key);
+        let previous_host = save_overwrite_option(host_key);
+
+        let (http_listener, proxy_listener, rendezvous_port) = bind_audit_endpoints().await;
+        let http_port = http_listener.local_addr().unwrap().port();
+        config::OVERWRITE_SETTINGS
+            .write()
+            .unwrap()
+            .insert(api_key.to_owned(), String::new());
+        set_overwrite_option(custom_key, &format!("127.0.0.1:{rendezvous_port}"));
+        set_overwrite_option(host_key, "");
+        crate::ui_interface::refresh_options();
+
+        let url = Connection::background_audit_url(typ);
+        assert_eq!(url, format!("http://127.0.0.1:{http_port}/api/audit/{typ}"));
+        assert!(crate::common::can_fallback_to_raw_tcp(&url));
+
+        let proxy_connections = Arc::new(AtomicUsize::new(0));
+        let proxy_count = proxy_connections.clone();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                proxy_count.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let http_requests = Arc::new(AtomicUsize::new(0));
+        let count = http_requests.clone();
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                    if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let content_length = String::from_utf8_lossy(&buf[..head_end])
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= head_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let backoff_entered = Arc::new(Notify::new());
+        *BACKOFF_ENTERED_NOTIFY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(backoff_entered.clone());
+        let mut audit =
+            tokio::spawn(async move { Connection::post_audit_async(url, json!({}), Some(typ)).await });
+        // The audit task notifies just before sleeping, so both the 500 reply and
+        // the first attempt's TCP proxy fallback have already completed here.
+        tokio::select! {
+            _ = backoff_entered.notified() => {}
+            result = &mut audit => {
+                panic!("audit task exited before entering backoff: {result:?}");
+            }
+            _ = time::sleep(Duration::from_secs(5)) => {
+                panic!("timed out waiting for audit task to enter backoff");
+            }
+        }
+        assert_eq!(http_requests.load(Ordering::SeqCst), 1);
+        let proxies_before_mutate = proxy_connections.load(Ordering::SeqCst);
+        assert_eq!(
+            proxies_before_mutate, 1,
+            "first attempt must have finished its TCP proxy fallback"
+        );
+        mutate(rendezvous_port);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let result = audit.await.unwrap().unwrap();
+        let requests = http_requests.load(Ordering::SeqCst);
+        let proxies = proxy_connections.load(Ordering::SeqCst) - proxies_before_mutate;
+
+        *BACKOFF_ENTERED_NOTIFY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        http_task.abort();
+        proxy_task.abort();
+        restore_overwrite_option(api_key, previous_api);
+        restore_overwrite_option(custom_key, previous_custom);
+        restore_overwrite_option(host_key, previous_host);
+        crate::ui_interface::refresh_options();
+
+        (result, requests, proxies)
+    }
+
+    #[tokio::test]
+    async fn background_audit_backoff_stops_retry_when_disabled_after_first_attempt() {
+        use crate::common::test_support::{set_overwrite_option, DERIVED_API_LOCK};
+        let _guard = DERIVED_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (result, requests, proxies) = run_backoff_scenario("file", |_| {
+            set_overwrite_option(keys::OPTION_DISABLE_DERIVED_API_HOSTS, "127.0.0.1");
+        })
+        .await;
+        assert_eq!(result, "");
+        assert_eq!(
+            requests, 1,
+            "backoff retry must not reach the HTTP endpoint again"
+        );
+        assert_eq!(
+            proxies, 0,
+            "disabled target must not fall back to the TCP proxy"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_audit_backoff_stops_retry_when_target_switched() {
+        use crate::common::test_support::{set_overwrite_option, DERIVED_API_LOCK};
+        use hbb_common::tokio::io::AsyncWriteExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _guard = DERIVED_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (b_http_listener, b_proxy_listener, b_rendezvous_port) =
+            bind_audit_endpoints().await;
+        let b_proxy_connections = Arc::new(AtomicUsize::new(0));
+        let b_proxy_count = b_proxy_connections.clone();
+        let b_proxy_listener = Arc::new(b_proxy_listener);
+        let b_proxy_accept_listener = b_proxy_listener.clone();
+        let b_proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = b_proxy_accept_listener.accept().await else {
+                    break;
+                };
+                b_proxy_count.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.shutdown().await;
+            }
+        });
+        let b_http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = b_http_listener.accept().await else {
+                    break;
+                };
+                let _ = stream.shutdown().await;
+            }
+        });
+        let (result, requests, proxies) = run_backoff_scenario("file", move |_| {
+            set_overwrite_option(
+                keys::OPTION_CUSTOM_RENDEZVOUS_SERVER,
+                &format!("127.0.0.1:{b_rendezvous_port}"),
+            );
+        })
+        .await;
+        assert_eq!(result, "");
+        assert_eq!(
+            requests, 1,
+            "backoff retry must not reach the old target again"
+        );
+        assert_eq!(
+            proxies, 0,
+            "switched target must not fall back to the TCP proxy"
+        );
+        b_proxy_task.abort();
+        let _ = b_proxy_task.await;
+        let std_b = Arc::try_unwrap(b_proxy_listener)
+            .unwrap()
+            .into_std()
+            .unwrap();
+        std_b.set_nonblocking(true).unwrap();
+        loop {
+            match std_b.accept() {
+                Ok((stream, _)) => {
+                    b_proxy_connections.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("b proxy accept error: {e}"),
+            }
+        }
+        assert_eq!(
+            b_proxy_connections.load(Ordering::SeqCst),
+            0,
+            "backoff retry must not fall back to the new target's TCP proxy"
+        );
+        b_http_task.abort();
     }
 }
