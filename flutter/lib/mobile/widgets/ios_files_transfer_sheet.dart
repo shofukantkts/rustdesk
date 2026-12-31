@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import '../../common.dart';
 import '../../consts.dart';
 import '../../models/file_model.dart';
+import '../../models/ios_directory_io.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../models/ios_file_sort.dart';
@@ -20,6 +21,7 @@ typedef _IosTransferSource = ({
   String name,
   int size,
   bool isDirectory,
+  int entryType,
 });
 
 class _DownloadedFile {
@@ -28,6 +30,7 @@ class _DownloadedFile {
     required this.name,
     required this.size,
     required this.modified,
+    this.isDirectory = false,
     this.identity,
   });
 
@@ -35,6 +38,7 @@ class _DownloadedFile {
   final String name;
   final int size;
   final DateTime modified;
+  final bool isDirectory;
   final IosFileIdentity? identity;
 }
 
@@ -191,6 +195,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         path: file.path,
         size: file.size,
         modifiedTime: file.modified.millisecondsSinceEpoch,
+        isDirectory: file.isDirectory,
       ),
     );
   }
@@ -501,13 +506,17 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
       final directory = await IosTransferStorage.downloadsDirectory();
       final files = <_DownloadedFile>[];
       await for (final entity in directory.list(followLinks: false)) {
-        if (entity is! File || p.basename(entity.path).startsWith('.')) {
+        if (entity is Link || p.basename(entity.path).startsWith('.')) {
           continue;
         }
+        final isDirectory = entity is Directory;
+        if (!isDirectory && entity is! File) continue;
         try {
           final name = p.basename(entity.path);
           final stat = await entity.stat();
-          final identity = await IosTransferStorage.statDownloadedFile(name);
+          final identity = isDirectory
+              ? await IosTransferStorage.statDownloadedDirectory(name)
+              : await IosTransferStorage.statDownloadedFile(name);
           if (identity == null && Platform.isIOS) continue;
           files.add(
             _DownloadedFile(
@@ -515,6 +524,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
               name: name,
               size: stat.size,
               modified: stat.modified,
+              isDirectory: isDirectory,
               identity: identity,
             ),
           );
@@ -605,6 +615,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         name: name,
         size: size,
         isDirectory: false,
+        entryType: iosFileEntryTypeFile,
       ));
     }
     final sourcePaths = sources.map((source) => source.path).toSet();
@@ -626,7 +637,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
     }
     setState(() => _sending = true);
     try {
-      final started = await _startUploads(
+      final result = await _startUploads(
         sources,
         targetDir: targetDir,
         sessionGeneration: sessionGen,
@@ -635,7 +646,11 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         discardUnqueuedStaging: true,
       );
       if (mounted) {
-        showToast(started > 0 ? '已开始发送 $started 个文件' : '发送失败');
+        showToast(
+          result.started > 0
+              ? (result.warning ?? '已开始发送 ${result.started} 个文件')
+              : (result.warning ?? '发送失败'),
+        );
       }
     } finally {
       if (mounted) setState(() => _sending = false);
@@ -677,6 +692,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
               name: name,
               size: size,
               isDirectory: false,
+              entryType: iosFileEntryTypeFile,
             ),
           );
         } catch (error) {
@@ -712,7 +728,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
     }
     setState(() => _sending = true);
     try {
-      final started = await _startUploads(
+      final result = await _startUploads(
         sources,
         targetDir: targetDir,
         sessionGeneration: sessionGen,
@@ -721,14 +737,18 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         discardUnqueuedStaging: true,
       );
       if (mounted) {
-        showToast(started > 0 ? '已开始上传 $started 张照片' : '上传失败');
+        showToast(
+          result.started > 0
+              ? '已开始上传 ${result.started} 张照片'
+              : (result.warning ?? '上传失败'),
+        );
       }
     } finally {
       if (mounted) setState(() => _sending = false);
     }
   }
 
-  Future<int> _startUploads(
+  Future<({int started, String? warning})> _startUploads(
     List<_IosTransferSource> sources, {
     required String targetDir,
     int? batchId,
@@ -750,25 +770,55 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
             sources.map((source) => source.path));
       }
       if (mounted) showToast('连接已重连，请重新操作');
-      return 0;
+      return (started: 0, warning: '连接已重连，请重新操作');
     }
+    bool canContinue() =>
+        _isConnectionCurrent(sessionGen, epoch) &&
+        widget.ffi.ffiModel.rustConnectionRound == startRustRound &&
+        _hasFilePermission;
+    const includeHidden = false;
     final resolvedBatchId = batchId ?? _queue.allocateBatchId();
     final jobs = <({_IosTransferSource source, int jobId, String target})>[];
+    String? firstWarning;
+    var prepareFailed = 0;
     for (var index = 0; index < sources.length; index++) {
       final source = sources[index];
-      if (source.path.isEmpty || !File(source.path).existsSync()) {
+      final exists = source.isDirectory
+          ? Directory(source.path).existsSync()
+          : File(source.path).existsSync();
+      if (source.path.isEmpty || !exists) {
         if (discardUnqueuedStaging && source.path.isNotEmpty) {
           await IosTransferStorage.deleteUploadStagingFile(source.path);
         }
+        prepareFailed++;
         continue;
       }
       final entry = Entry()
         ..name = source.name
         ..path = source.path
         ..size = source.size
-        ..entryType = 4;
+        ..entryType = source.entryType;
       final target = PathUtil.join(targetDir, source.name, _isWindows);
       final jobId = _jobController.addTransferJob(entry, false);
+      String? warning;
+      var blocked = false;
+      if (source.isDirectory) {
+        final preparation = await prepareIosUploadEmptyDirectories(
+          localRootPath: source.path,
+          destinationDirectoryPath: targetDir,
+          directoryName: source.name,
+          remoteIsWindows: _isWindows,
+          includeHidden: includeHidden,
+          createDirectory: (remotePath) =>
+              _jobController.createIosRemoteDirectory(remotePath),
+          canContinue: canContinue,
+        );
+        warning = preparation.errorSummary;
+        blocked = !preparation.canProceed;
+        if (warning != null) {
+          firstWarning ??= warning;
+        }
+      }
       if (replaceJobId != null && index == 0) {
         _queue.removeRecord(replaceJobId);
       }
@@ -781,7 +831,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         batchId: resolvedBatchId,
         destination: targetDir,
         isDirectory: source.isDirectory,
+        entryType: entry.entryType,
         totalBytes: source.size,
+        warning: warning,
         sessionGeneration: sessionGen,
         rustRound: startRustRound,
       );
@@ -791,9 +843,19 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
             jobId, error: '上传队列已关闭；已取消本次上传');
         continue;
       }
+      if (blocked) {
+        prepareFailed++;
+        _jobController.updateJobStatus(
+          jobId,
+          error: warning ?? '准备上传目录失败',
+        );
+        continue;
+      }
       jobs.add((source: source, jobId: jobId, target: target));
     }
-    if (jobs.isEmpty) return 0;
+    if (jobs.isEmpty) {
+      return (started: 0, warning: firstWarning);
+    }
     _jobController
         .registerTransferConflictBatch(jobs.map((item) => item.jobId));
     var started = 0;
@@ -816,7 +878,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
             path: job.source.path,
             to: job.target,
             fileNum: 0,
-            includeHidden: false,
+            includeHidden: includeHidden,
             isRemote: false,
             expectedRound: startRustRound,
             maxBytes: -1,
@@ -836,10 +898,13 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         );
       }
     }
-    return started;
+    if (started == 0 && prepareFailed == 0 && firstWarning == null) {
+      return (started: 0, warning: null);
+    }
+    return (started: started, warning: firstWarning);
   }
 
-  Future<int> _startDownloads(
+  Future<({int started, String? warning})> _startDownloads(
     Iterable<Entry> entries, {
     int? batchId,
     int? replaceJobId,
@@ -849,12 +914,40 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
     final startRustRound = widget.ffi.ffiModel.rustConnectionRound;
     final resolvedBatchId = batchId ?? _queue.allocateBatchId();
     final jobs = <({Entry entry, int jobId, String temporaryPath})>[];
+    String? firstWarning;
     for (final entry in entries) {
-      if (!entry.isFile || entry.path.isEmpty) continue;
+      if (entry.path.isEmpty) continue;
+      if (isIosFileDirectoryLinkEntryType(entry.entryType)) {
+        firstWarning ??= '不支持下载符号链接目录';
+        continue;
+      }
+      if ((!entry.isFile && !entry.isDirectory) || entry.path.isEmpty) continue;
       final jobId = _jobController.addTransferJob(entry, true);
+      IosDownloadDestination? prepared;
       try {
-        final destination =
-            await IosTransferStorage.prepareDownload(jobId, entry.name);
+        prepared = await IosTransferStorage.prepareDownload(
+          jobId,
+          entry.name,
+          isDirectory: entry.isDirectory,
+        );
+        final destination = prepared;
+        String? warning;
+        if (entry.isDirectory) {
+          final preparation = await readAndPrepareIosDownloadDirectories(
+            sourceRoot: entry.path,
+            sourceIsWindows: _isWindows,
+            stagingRoot: destination.temporaryPath,
+            readEmptyDirs: () async {
+              final dirs = await _fileModel.fileFetcher
+                  .readEmptyDirs(entry.path, false, false);
+              return dirs.map((dir) => dir.path).toList(growable: false);
+            },
+            createDirectory:
+                IosTransferStorage.prepareDownloadStagingSubdirectory,
+          );
+          warning = preparation.warning;
+          if (warning != null) firstWarning ??= warning;
+        }
         if (replaceJobId != null && jobs.isEmpty) {
           _queue.removeRecord(replaceJobId);
         }
@@ -867,6 +960,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
           batchId: resolvedBatchId,
           totalBytes: entry.size,
           temporaryPath: destination.temporaryPath,
+          isDirectory: entry.isDirectory,
+          entryType: entry.entryType,
+          warning: warning,
           sessionGeneration: sessionGen,
           rustRound: startRustRound,
         );
@@ -900,17 +996,24 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
           ),
         );
       } catch (error) {
+        if (prepared != null) {
+          await IosTransferStorage.discardDownloadStaging(
+            prepared.temporaryPath,
+          );
+        }
         debugPrint('Failed to prepare download ${entry.name}: $error');
         _jobController.updateJobStatus(
           jobId,
-          error: '准备下载目录失败：$error',
+          error: entry.isDirectory
+              ? '准备下载目录失败：$error'
+              : '准备下载文件失败：$error',
         );
       }
     }
-    if (jobs.isEmpty) return 0;
+    if (jobs.isEmpty) return (started: 0, warning: firstWarning);
     _jobController
         .registerTransferConflictBatch(jobs.map((item) => item.jobId));
-    return await dispatchIosDownloadBatch(
+    final started = await dispatchIosDownloadBatch(
       _queue,
       jobController: _jobController,
       jobs: jobs,
@@ -949,29 +1052,53 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         );
       },
     );
+    return (started: started, warning: firstWarning);
   }
 
   Future<void> _downloadEntry(Entry entry) async {
-    if (!entry.isFile) return;
+    if (isIosFileDirectoryLinkEntryType(entry.entryType)) {
+      showToast('不支持下载符号链接目录');
+      return;
+    }
+    if (!entry.isFile && entry.entryType != iosFileEntryTypeDirectory) return;
     HapticFeedback.lightImpact();
-    final started = await _startDownloads([entry]);
+    final result = await _startDownloads([entry]);
     if (mounted) {
-      showToast(started > 0 ? '已开始下载 ${entry.name}' : '下载失败');
+      showToast(
+        result.started > 0
+            ? (result.warning ?? '已开始下载 ${entry.name}')
+            : (result.warning ?? '下载失败'),
+      );
     }
   }
 
   Future<void> _downloadSelected() async {
-    final entries =
-        _selectedEntries.values.where((entry) => entry.isFile).toList();
+    final selected = _selectedEntries.values.toList(growable: false);
+    if (selected.any(
+      (entry) => isIosFileDirectoryLinkEntryType(entry.entryType),
+    )) {
+      showToast('不支持下载符号链接目录');
+      return;
+    }
+    final entries = selected
+        .where(
+          (entry) =>
+              entry.isFile || entry.entryType == iosFileEntryTypeDirectory,
+        )
+        .toList();
     if (entries.isEmpty) return;
     HapticFeedback.lightImpact();
     setState(() {
       _selectedEntries.clear();
       _multiSelect = false;
     });
-    final started = await _startDownloads(entries);
+    final result = await _startDownloads(entries);
     if (mounted) {
-      showToast(started > 0 ? '已开始下载 $started 个文件' : '下载失败');
+      showToast(
+        result.started > 0
+            ? (result.warning ?? '已开始下载 ${result.started} 个项目')
+            : (result.warning ?? '下载失败'),
+      );
     }
   }
 
@@ -982,6 +1109,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
       name: record.fileName,
       size: record.totalBytes,
       isDirectory: record.isDirectory,
+      entryType: record.entryType,
     );
     if (record.direction == IosTransferDirection.upload) {
       final destination = record.destination;
@@ -989,14 +1117,18 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
         showToast('原目标目录不可用，无法重试');
         return;
       }
-      final started = await _startUploads(
+      final result = await _startUploads(
         [source],
         targetDir: destination,
         batchId: record.batchId,
         replaceJobId: record.jobId,
       );
       if (mounted) {
-        showToast(started > 0 ? '已重试发送 ${record.fileName}' : '重试失败');
+        showToast(
+          result.started > 0
+              ? (result.warning ?? '已重试发送 ${record.fileName}')
+              : (result.warning ?? '重试失败'),
+        );
       }
       return;
     }
@@ -1004,14 +1136,18 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
       ..name = record.fileName
       ..path = record.source
       ..size = record.totalBytes
-      ..entryType = 4;
-    final started = await _startDownloads(
+      ..entryType = record.entryType;
+    final result = await _startDownloads(
       [entry],
       batchId: record.batchId,
       replaceJobId: record.jobId,
     );
     if (mounted) {
-      showToast(started > 0 ? '已重试下载 ${record.fileName}' : '重试失败');
+      showToast(
+        result.started > 0
+            ? (result.warning ?? '已重试下载 ${record.fileName}')
+            : (result.warning ?? '重试失败'),
+      );
     }
   }
 
@@ -1139,6 +1275,12 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
   }
 
   Future<void> _deleteDownloadedFile(_DownloadedFile file) async {
+    if (file.isDirectory) {
+      if (mounted) {
+        showToast('暂不支持在 App 内单独删除整个下载目录，请在「文件」App 中管理');
+      }
+      return;
+    }
     var identity = file.identity;
     if (identity == null) {
       try {
@@ -1325,7 +1467,11 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
   }
 
   void _toggleSelected(Entry entry) {
-    if (!entry.isFile) return;
+    if (isIosFileDirectoryLinkEntryType(entry.entryType)) {
+      showToast('不支持下载符号链接目录');
+      return;
+    }
+    if (!entry.isFile && entry.entryType != iosFileEntryTypeDirectory) return;
     setState(() {
       if (_selectedEntries.containsKey(entry.path)) {
         _selectedEntries.remove(entry.path);
@@ -1339,7 +1485,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
     setState(() {
       _selectedEntries.clear();
       for (final entry in _entries) {
-        if (entry.isFile) {
+        if (entry.isFile || entry.entryType == iosFileEntryTypeDirectory) {
           _selectedEntries[entry.path] = entry;
         }
       }
@@ -1724,7 +1870,11 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
                   ),
                 ),
                 TextButton(
-                  onPressed: _entries.any((entry) => entry.isFile)
+                  onPressed: _entries.any(
+                    (entry) =>
+                        entry.isFile ||
+                        entry.entryType == iosFileEntryTypeDirectory,
+                  )
                       ? _toggleMultiSelect
                       : null,
                   style: TextButton.styleFrom(
@@ -1743,13 +1893,13 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
             child: Row(
               children: [
                 Text(
-                  '已选 ${_selectedEntries.length} 个文件',
+                  '已选 ${_selectedEntries.length} 个项目',
                   style: const TextStyle(color: Colors.white70, fontSize: 12),
                 ),
                 const Spacer(),
                 TextButton(
                   onPressed: _selectAllFiles,
-                  child: const Text('全选文件'),
+                  child: const Text('全选'),
                 ),
                 const SizedBox(width: 4),
                 FilledButton.icon(
@@ -1819,13 +1969,14 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
             ),
             itemBuilder: (context, index) {
               final entry = _entries[index];
-              final selected =
-                  entry.isFile && _selectedEntries.containsKey(entry.path);
+              final selectable = entry.isFile ||
+                  entry.entryType == iosFileEntryTypeDirectory;
+              final selected = _selectedEntries.containsKey(entry.path);
               return ListTile(
                 dense: true,
                 contentPadding:
                     const EdgeInsets.symmetric(horizontal: 4, vertical: 0),
-                leading: _multiSelect && entry.isFile
+                leading: _multiSelect && selectable
                     ? Checkbox(
                         value: selected,
                         onChanged: (_) => _toggleSelected(entry),
@@ -1845,22 +1996,42 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Colors.white, fontSize: 14),
                 ),
-                subtitle: entry.isFile
+                subtitle: entry.isFile || entry.isDirectory
                     ? Text(
-                        formatIosTransferBytes(entry.size),
+                        entry.isDirectory ? '目录' : formatIosTransferBytes(entry.size),
                         style: const TextStyle(
                             color: Colors.white54, fontSize: 11),
                       )
                     : null,
                 trailing: entry.isDirectory
-                    ? const Icon(Icons.chevron_right,
-                        color: Colors.white38, size: 20)
+                    ? Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (!_multiSelect)
+                            IconButton(
+                              tooltip: '下载目录',
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 34,
+                                minHeight: 34,
+                              ),
+                              onPressed: () => _downloadEntry(entry),
+                              icon: const Icon(
+                                Icons.download_rounded,
+                                color: Colors.blueAccent,
+                                size: 20,
+                              ),
+                            ),
+                          const Icon(Icons.chevron_right,
+                              color: Colors.white38, size: 20),
+                        ],
+                      )
                     : (_multiSelect
                         ? null
                         : const Icon(Icons.download_rounded,
                             color: Colors.blueAccent, size: 20)),
                 onTap: () {
-                  if (_multiSelect && entry.isFile) {
+                  if (_multiSelect && selectable) {
                     _toggleSelected(entry);
                     return;
                   }
@@ -1874,7 +2045,7 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
                     _downloadEntry(entry);
                   }
                 },
-                onLongPress: entry.isFile
+                onLongPress: selectable
                     ? () {
                         if (!_multiSelect) {
                           setState(() => _multiSelect = true);
@@ -2032,8 +2203,13 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
                   children: [
                     Row(
                       children: [
-                        const Icon(Icons.insert_drive_file_outlined,
-                            color: Colors.greenAccent, size: 21),
+                        Icon(
+                          file.isDirectory
+                              ? Icons.folder_rounded
+                              : Icons.insert_drive_file_outlined,
+                          color: Colors.greenAccent,
+                          size: 21,
+                        ),
                         const SizedBox(width: 9),
                         Expanded(
                           child: Column(
@@ -2050,7 +2226,9 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
                                 ),
                               ),
                               Text(
-                                formatIosTransferBytes(file.size),
+                                file.isDirectory
+                                    ? '目录'
+                                    : formatIosTransferBytes(file.size),
                                 style: const TextStyle(
                                   color: Colors.white54,
                                   fontSize: 11,
@@ -2075,7 +2253,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
                             anchor,
                             identity: file.identity,
                           ),
-                          enabled: _fileCapabilities.filesExportAvailable,
+                          enabled: !file.isDirectory &&
+                              _fileCapabilities.filesExportAvailable,
                         ),
                         _buildDownloadedAction(
                           '预览',
@@ -2084,7 +2263,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
                             anchor,
                             identity: file.identity,
                           ),
-                          enabled: _fileCapabilities.previewAvailable,
+                          enabled: !file.isDirectory &&
+                              _fileCapabilities.previewAvailable,
                         ),
                         _buildDownloadedAction(
                           '分享',
@@ -2093,7 +2273,8 @@ class _IosFilesTransferSheetState extends State<IosFilesTransferSheet>
                             anchor,
                             identity: file.identity,
                           ),
-                          enabled: _fileCapabilities.shareAvailable,
+                          enabled: !file.isDirectory &&
+                              _fileCapabilities.shareAvailable,
                         ),
                         _buildDownloadedAction(
                           '删除',

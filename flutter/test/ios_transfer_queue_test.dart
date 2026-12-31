@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_transfer_queue.dart';
+import 'package:flutter_hbb/models/ios_directory_io.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/ios_download_jobs.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -303,6 +304,7 @@ void main() {
     IosManagedFileCoordinator.shared.resetForTesting();
     IosDownloadJobRegistry.resetForTesting();
     IosTransferStorage.setExclusivePublisherForTesting(null);
+    IosTransferStorage.setExclusiveDirectoryPublisherForTesting(null);
     IosTransferStorage.setDownloadedFileOperationsForTesting();
     IosTransferStorage.debugForceIosStoragePlatform = false;
   });
@@ -340,8 +342,7 @@ void main() {
     IosTransferStorage.debugForceIosStoragePlatform = true;
     try {
       final root = await IosTransferStorage.statManagedDownloadsRoot();
-      final quarantined =
-          await IosTransferStorage.listQuarantinedDownloads();
+      final quarantined = await IosTransferStorage.listQuarantinedDownloads();
 
       expect(root, isNotNull);
       expect(quarantined, isEmpty);
@@ -1208,8 +1209,7 @@ void main() {
     expect(IosFileIdentity.tryParse(identity.toMap())!.mtimeNsec, 999999999);
   });
 
-  test('queue dispose unregisters only its own download recovery entries',
-      () {
+  test('queue dispose unregisters only its own download recovery entries', () {
     final controller = _controller();
     final first = IosTransferQueue(jobController: controller);
     final second = IosTransferQueue(jobController: controller);
@@ -1474,17 +1474,13 @@ void main() {
       expect(await staged.exists(), isTrue);
 
       blocker!.release();
-      for (var i = 0;
-          i < 100 && queue.recordFor(31)?.readyPath == null;
-          i++) {
+      for (var i = 0; i < 100 && queue.recordFor(31)?.readyPath == null; i++) {
         await Future<void>.delayed(Duration.zero);
       }
       expect(publishCalls, 1);
       expect(queue.recordFor(31)?.status, IosTransferStatus.done);
       expect(queue.recordFor(31)?.readyPath, '/downloads/locked (1).bin');
-      for (var i = 0;
-          i < 20 && await stagingDirectory.exists();
-          i++) {
+      for (var i = 0; i < 20 && await stagingDirectory.exists(); i++) {
         await Future<void>.delayed(Duration.zero);
       }
     } finally {
@@ -2312,8 +2308,9 @@ void main() {
         jobController: controller,
         cancelJob: (_) async {},
       );
-      final failedJob = _transferJob(id: 410, state: JobState.error, totalSize: 4)
-        ..err = 'network';
+      final failedJob =
+          _transferJob(id: 410, state: JobState.error, totalSize: 4)
+            ..err = 'network';
       controller.jobTable.add(failedJob);
       queue.registerJob(
         jobId: 410,
@@ -2775,8 +2772,7 @@ void main() {
       expect(await source.exists(), isTrue);
     });
 
-    test('queue dispose removes upload staging owned by its records',
-        () async {
+    test('queue dispose removes upload staging owned by its records', () async {
       await _enableStagingDirectories();
       final controller = _controller();
       final externalDir =
@@ -2826,8 +2822,8 @@ void main() {
           source.path, 'old-retry.bin');
       final oldInvalidRetry = await IosTransferStorage.stagePickedFile(
           source.path, 'old-invalid-retry.bin');
-      final fresh = await IosTransferStorage.stagePickedFile(
-          source.path, 'fresh.bin');
+      final fresh =
+          await IosTransferStorage.stagePickedFile(source.path, 'fresh.bin');
 
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final expired = DateTime.fromMillisecondsSinceEpoch(
@@ -3179,8 +3175,7 @@ void main() {
       queue.dispose();
     });
 
-    test('conflict batch locks every triplet before the first await',
-        () async {
+    test('conflict batch locks every triplet before the first await', () async {
       await _enableStagingDirectories();
       final controller = _controller();
       final events = <String>[];
@@ -3519,7 +3514,8 @@ void main() {
       queue.dispose();
     });
 
-    test('onSessionClosed keeps dispatched staging until the real terminal event',
+    test(
+        'onSessionClosed keeps dispatched staging until the real terminal event',
         () async {
       await _enableStagingDirectories();
       final controller = _controller();
@@ -3889,8 +3885,8 @@ void main() {
       expect(controller.jobTable.any((job) => job.id == jobId), isTrue);
       expect(ffi.closed, isTrue);
 
-      final listener = ffi.ffiModel.startEventListener(_sessionId, 'peer',
-          generation: 1);
+      final listener =
+          ffi.ffiModel.startEventListener(_sessionId, 'peer', generation: 1);
       await listener({
         'name': 'job_cancel_ack',
         'id': '$jobId',
@@ -3922,8 +3918,8 @@ void main() {
           ..size = 4,
         true,
       );
-      final listener = ffi.ffiModel.startEventListener(_sessionId, 'peer',
-          generation: 1);
+      final listener =
+          ffi.ffiModel.startEventListener(_sessionId, 'peer', generation: 1);
 
       await listener({
         'name': 'job_done',
@@ -4011,5 +4007,876 @@ void main() {
         reason: 'the old stream must not settle the new session JobController',
       );
     });
+  });
+
+  test('download directory staging validates empty dir paths and degrades',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_dir_staging_');
+    addTearDown(() async {
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+    final staging = Directory(p.join(root.path, 'staging'));
+    await staging.create(recursive: true);
+
+    final prepared = await prepareIosDownloadStagingDirectories(
+      sourceRoot: '/remote/photos',
+      sourceIsWindows: false,
+      stagingRoot: staging.path,
+      emptyDirectoryPaths: const <String>[
+        '/remote/photos/empty',
+        '/remote/photos/2026/空目录',
+        '/remote/photos',
+        '/etc/passwd',
+        '/remote/photos/../escape',
+        '',
+        r'D:\photos\empty',
+      ],
+    );
+    expect(prepared.createdCount, 2);
+    expect(
+      await Directory(p.join(staging.path, 'empty')).exists(),
+      isTrue,
+    );
+    expect(
+      await Directory(p.join(staging.path, '2026', '空目录')).exists(),
+      isTrue,
+    );
+    expect(prepared.rejected.length, 4);
+    expect(prepared.warning, contains('已拒收'));
+    expect(
+      await Directory(p.join(root.path, 'escape')).exists(),
+      isFalse,
+    );
+
+    final degraded = await readAndPrepareIosDownloadDirectories(
+      sourceRoot: '/remote/photos',
+      sourceIsWindows: false,
+      stagingRoot: staging.path,
+      readEmptyDirs: () async =>
+          throw StateError('remote does not support empty dirs'),
+    );
+    expect(degraded.degraded, isTrue);
+    expect(degraded.createdCount, 0);
+    expect(degraded.warning, contains('空目录可能缺失'));
+    expect(degraded.warning, contains('remote does not support empty dirs'));
+  });
+
+  test('same-name directory publication is exclusive and preserves existing',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_dir_publish_');
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final documents = Directory(p.join(root.path, 'documents'));
+    final downloads = Directory(
+      p.join(documents.path, 'RustDeskDownloads'),
+    );
+    final existing = Directory(p.join(downloads.path, 'Photos'));
+    await existing.create(recursive: true);
+    final existingMarker = File(p.join(existing.path, 'marker.txt'));
+    await existingMarker.writeAsString('keep');
+    final firstStage = Directory(
+      p.join(root.path, 'staging', 'job1', 'Photos'),
+    );
+    final secondStage = Directory(
+      p.join(root.path, 'staging', 'job2', 'Photos'),
+    );
+    await firstStage.create(recursive: true);
+    await secondStage.create(recursive: true);
+    await File(p.join(firstStage.path, 'first.txt')).writeAsString('first');
+    await File(p.join(secondStage.path, 'second.txt')).writeAsString('second');
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'getApplicationDocumentsDirectory') {
+        return documents.path;
+      }
+      return null;
+    });
+    final publishedNames = <String>[];
+    IosTransferStorage.setExclusiveDirectoryPublisherForTesting(
+      (
+        stagedPath,
+        baseName, {
+        required int expectedFileCount,
+        required int expectedTotalSize,
+      }) async {
+        for (var index = 0; index < 1000; index++) {
+          final candidate = index == 0 ? baseName : '$baseName ($index)';
+          final destination = Directory(p.join(downloads.path, candidate));
+          if (await destination.exists()) continue;
+          await Directory(stagedPath).rename(destination.path);
+          publishedNames.add(candidate);
+          return IosPublishedFile(
+            path: destination.path,
+            identity: _identity,
+          );
+        }
+        throw const IosExclusivePublishException(
+          'too_many_conflicts',
+          'too many conflicts',
+        );
+      },
+    );
+    try {
+      final results = await Future.wait([
+        IosTransferStorage.publishDownloadedDirectory(
+          firstStage.path,
+          'Photos',
+          expectedFileCount: 1,
+          expectedTotalSize: 5,
+        ),
+        IosTransferStorage.publishDownloadedDirectory(
+          secondStage.path,
+          'Photos',
+          expectedFileCount: 1,
+          expectedTotalSize: 6,
+        ),
+      ]);
+
+      expect(results.map((result) => result.path).toSet().length, 2);
+      expect(publishedNames.toSet(), <String>{'Photos (1)', 'Photos (2)'});
+      expect(await existingMarker.readAsString(), 'keep');
+      expect(
+        results.any(
+          (result) => p.basename(result.path) == 'Photos (1)',
+        ),
+        isTrue,
+      );
+      expect(
+        results.any(
+          (result) => p.basename(result.path) == 'Photos (2)',
+        ),
+        isTrue,
+      );
+      final firstPublished = results
+          .firstWhere((result) => p.basename(result.path) == 'Photos (1)');
+      final secondPublished = results
+          .firstWhere((result) => p.basename(result.path) == 'Photos (2)');
+      expect(
+        await File(p.join(firstPublished.path, 'first.txt')).readAsString(),
+        'first',
+      );
+      expect(
+        await File(p.join(secondPublished.path, 'second.txt')).readAsString(),
+        'second',
+      );
+    } finally {
+      IosTransferStorage.setExclusiveDirectoryPublisherForTesting(null);
+      messenger.setMockMethodCallHandler(channel, null);
+      await root.delete(recursive: true);
+    }
+  });
+
+  test('directory failure and cancellation leave public directories untouched',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_dir_no_delete_');
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final documents = Directory(p.join(root.path, 'documents'));
+    final support = Directory(p.join(root.path, 'support'));
+    final downloads = Directory(
+      p.join(documents.path, 'RustDeskDownloads'),
+    );
+    final existing = Directory(p.join(downloads.path, 'Photos'));
+    await existing.create(recursive: true);
+    final marker = File(p.join(existing.path, 'marker.txt'));
+    await marker.writeAsString('keep');
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'getApplicationDocumentsDirectory':
+          return documents.path;
+        case 'getApplicationSupportDirectory':
+          return support.path;
+      }
+      return null;
+    });
+
+    final controller = _controller();
+    final job = _transferJob(id: 32, totalSize: 1, finishedSize: 1)
+      ..fileCount = 1
+      ..hasTransferEstimate = true;
+    controller.jobTable.add(job);
+    final queue = IosTransferQueue(
+      jobController: controller,
+      publishDirectoryDownload: (
+        _,
+        __, {
+        required int expectedFileCount,
+        required int expectedTotalSize,
+      }) async {
+        throw const IosExclusivePublishException(
+          'post_publish_identity_mismatch',
+          'public directory changed',
+          details: {'published': true, 'recoverable': true},
+        );
+      },
+    );
+    final staged = await IosTransferStorage.prepareDownload(
+      32,
+      'Photos',
+      isDirectory: true,
+    );
+    await File(p.join(staged.temporaryPath, 'partial.txt')).writeAsString('x');
+    queue.registerJob(
+      jobId: 32,
+      direction: IosTransferDirection.download,
+      fileName: 'Photos',
+      source: '/remote/Photos',
+      target: staged.targetPath,
+      batchId: 1,
+      temporaryPath: staged.temporaryPath,
+      isDirectory: true,
+    );
+    try {
+      job.state = JobState.done;
+      controller.jobTable.refresh();
+      for (var i = 0;
+          i < 20 && queue.recordFor(32)?.status != IosTransferStatus.failed;
+          i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(queue.recordFor(32)?.status, IosTransferStatus.failed);
+      expect(queue.recordFor(32)?.readyPath, isNull);
+      expect(await marker.readAsString(), 'keep');
+
+      final cancelQueue = IosTransferQueue(
+        jobController: _controller(),
+        cancelJob: (_) async {},
+      );
+      cancelQueue.registerJob(
+        jobId: 33,
+        direction: IosTransferDirection.download,
+        fileName: 'Photos',
+        source: '/remote/Photos',
+        target: p.join(downloads.path, 'Photos'),
+        batchId: 2,
+        temporaryPath: staged.temporaryPath,
+        isDirectory: true,
+      );
+      await cancelQueue.cancelJobById(33);
+      expect(await marker.readAsString(), 'keep');
+      cancelQueue.dispose();
+    } finally {
+      queue.dispose();
+      messenger.setMockMethodCallHandler(channel, null);
+      await root.delete(recursive: true);
+    }
+  });
+
+  test('directory upload preparation reports partial creation and skips links',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_dir_upload_');
+    addTearDown(() async {
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+    final mixed = Directory(p.join(root.path, 'mixed'));
+    final nestedEmpty = Directory(p.join(mixed.path, 'nested', 'empty'));
+    final directEmpty = Directory(p.join(mixed.path, 'empty'));
+    await nestedEmpty.create(recursive: true);
+    await directEmpty.create(recursive: true);
+    await File(p.join(mixed.path, 'nested', 'file.txt')).writeAsString('data');
+    await Link(p.join(mixed.path, 'linked')).create(directEmpty.path);
+
+    final requested = <String>[];
+    final preparation = await prepareIosUploadEmptyDirectories(
+      localRootPath: mixed.path,
+      destinationDirectoryPath: '/remote/destination',
+      directoryName: 'mixed',
+      remoteIsWindows: false,
+      includeHidden: true,
+      createDirectory: (remotePath) async {
+        requested.add(remotePath);
+        if (remotePath == '/remote/destination/mixed') {
+          throw StateError('empty dir create failed');
+        }
+      },
+      canContinue: () => true,
+    );
+    expect(preparation.skippedSymlinks, contains('linked'));
+    expect(
+      requested,
+      isNot(contains('/remote/destination/mixed/linked')),
+    );
+    expect(requested.first, '/remote/destination/mixed');
+    expect(requested, hasLength(1));
+    expect(preparation.partial, isTrue);
+    expect(preparation.confirmedCount, 0);
+    expect(preparation.failedCount, 1);
+    expect(preparation.stoppedAfterFailure, isTrue);
+    expect(
+      preparation.notSubmittedCount,
+      preparation.totalCount - 1,
+    );
+    expect(preparation.errorSummary, contains('部分目录未能创建'));
+    expect(preparation.errorSummary, contains('已确认创建 0/'));
+    expect(preparation.errorSummary, contains('已停止后续目录创建'));
+    expect(preparation.errorSummary, contains('empty dir create failed'));
+
+    var checks = 0;
+    final revoked = await prepareIosUploadEmptyDirectories(
+      localRootPath: mixed.path,
+      destinationDirectoryPath: '/remote/destination',
+      directoryName: 'mixed',
+      remoteIsWindows: false,
+      includeHidden: true,
+      createDirectory: (_) async {},
+      canContinue: () => ++checks <= 2,
+    );
+    expect(revoked.stoppedEarly, isTrue);
+    expect(revoked.canProceed, isFalse);
+    expect(revoked.errorSummary, contains('权限已撤销或会话已变更'));
+    expect(revoked.warning, isNot(contains('成功')));
+  });
+
+  test('directory publish locks cover numbered duplicate directory names', () {
+    final operations = IosManagedFileOperations.shared;
+    for (final desired in <String>[
+      '/downloads/Photos',
+      '/downloads/trip.2026',
+    ]) {
+      final publish = operations.beginPublish(desired, isDirectory: true);
+      expect(publish, isNotNull);
+      expect(operations.beginDelete('$desired (1)'), isNull);
+      expect(operations.beginDelete('$desired (12)'), isNull);
+      publish!.release();
+
+      final deleteCandidate = operations.beginDelete('$desired (1)');
+      expect(deleteCandidate, isNotNull);
+      expect(operations.beginPublish(desired, isDirectory: true), isNull);
+      deleteCandidate!.release();
+      final republish = operations.beginPublish(desired, isDirectory: true);
+      expect(republish, isNotNull);
+      republish!.release();
+    }
+  });
+
+  test('file publish locks do not cover directory-style numbered names', () {
+    final operations = IosManagedFileOperations.shared;
+    final publish = operations.beginPublish('/downloads/report.txt');
+    expect(publish, isNotNull);
+    try {
+      expect(operations.beginDelete('/downloads/report.txt'), isNull);
+      expect(operations.beginDelete('/downloads/report (1).txt'), isNull);
+      expect(operations.beginPublish('/downloads/report (2).txt'), isNull);
+
+      final numberedDirectoryStyle =
+          operations.beginDelete('/downloads/report.txt (1)');
+      expect(numberedDirectoryStyle, isNotNull);
+      numberedDirectoryStyle!.release();
+
+      final preview = operations.beginFileOperation(
+        '/downloads/report.txt (1)',
+        IosManagedFileOperationKind.preview,
+      );
+      expect(preview, isNotNull);
+      preview!.release();
+    } finally {
+      publish!.release();
+    }
+  });
+
+  test('directory publish does not cover file-style numbered names', () {
+    final operations = IosManagedFileOperations.shared;
+    final publish = operations.beginPublish(
+      '/downloads/trip.2026',
+      isDirectory: true,
+    );
+    expect(publish, isNotNull);
+    try {
+      final fileStyle = operations.beginDelete('/downloads/trip (1).2026');
+      expect(fileStyle, isNotNull);
+      fileStyle!.release();
+
+      expect(operations.beginDelete('/downloads/trip.2026 (1)'), isNull);
+    } finally {
+      publish!.release();
+    }
+  });
+
+  test('iOS directory download entry types reject DirLink', () {
+    expect(isIosDownloadableEntryType(iosFileEntryTypeDirectory), isTrue);
+    expect(isIosDownloadableEntryType(iosFileEntryTypeFile), isTrue);
+    expect(isIosDownloadableEntryType(iosFileEntryTypeDirectoryLink), isFalse);
+    expect(
+      isIosFileDirectoryLinkEntryType(iosFileEntryTypeDirectoryLink),
+      isTrue,
+    );
+  });
+
+  test('download staging uses injectable safe directory operations', () async {
+    await _enableStagingDirectories();
+    final prepared = <String>[];
+    final discarded = <String>[];
+    IosTransferStorage.setDownloadStagingOperationsForTesting(
+      prepare: (path) async => prepared.add(path),
+      discard: (path) async => discarded.add(path),
+    );
+    addTearDown(
+      () => IosTransferStorage.setDownloadStagingOperationsForTesting(),
+    );
+
+    final destination = await IosTransferStorage.prepareDownload(
+      600,
+      'Photos',
+      isDirectory: true,
+    );
+    expect(prepared, hasLength(2));
+    expect(prepared.last, endsWith('${p.separator}Photos'));
+    await IosTransferStorage.discardDownloadStaging(
+      destination.temporaryPath,
+    );
+    expect(discarded, <String>[p.normalize(destination.temporaryPath)]);
+  });
+
+  test('sessionCreateDir waits for job_done, job_error and timeout', () async {
+    final controller = _controller();
+    final confirmed = controller.createIosRemoteDirectory(
+      '/remote/confirmed',
+      send: (actId) async {
+        scheduleMicrotask(() {
+          controller.jobDone({'name': 'job_done', 'id': '$actId'});
+        });
+      },
+    );
+    await expectLater(confirmed, completes);
+
+    final failed = controller.createIosRemoteDirectory(
+      '/remote/denied',
+      send: (actId) async {
+        scheduleMicrotask(() {
+          controller.jobError({
+            'name': 'job_error',
+            'id': '$actId',
+            'err': 'Permission denied',
+          });
+        });
+      },
+    );
+    await expectLater(
+      failed,
+      throwsA(
+        isA<IosDirectoryCreateException>().having(
+          (error) => error.message,
+          'message',
+          contains('Permission denied'),
+        ),
+      ),
+    );
+
+    final timedOut = controller.createIosRemoteDirectory(
+      '/remote/unconfirmed',
+      timeout: const Duration(milliseconds: 20),
+      send: (_) async {},
+    );
+    await expectLater(
+      timedOut,
+      throwsA(
+        isA<IosDirectoryCreateException>()
+            .having((error) => error.timedOut, 'timedOut', isTrue)
+            .having(
+              (error) => error.message,
+              'message',
+              contains('未确认'),
+            ),
+      ),
+    );
+  });
+
+  test('sessionCreateDir timeout is not blocked by a hanging submission',
+      () async {
+    final controller = _controller();
+    final submission = Completer<void>();
+    final watch = Stopwatch()..start();
+    await expectLater(
+      controller.createIosRemoteDirectory(
+        '/remote/hanging',
+        timeout: const Duration(milliseconds: 20),
+        send: (_) => submission.future,
+      ),
+      throwsA(
+        isA<IosDirectoryCreateException>()
+            .having((error) => error.timedOut, 'timedOut', isTrue),
+      ),
+    );
+    expect(watch.elapsedMilliseconds, lessThan(1000));
+    submission.completeError(StateError('late submission failure'));
+    await pumpEventQueue();
+    expect(controller.jobTable, isEmpty);
+  });
+
+  test('directory creation stops on revocation and reports every count',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_dir_revoke_');
+    addTearDown(() async {
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+    await Directory(p.join(root.path, 'empty-a')).create(recursive: true);
+    await Directory(p.join(root.path, 'empty-b')).create(recursive: true);
+    var canContinue = true;
+    final requested = <String>[];
+    final preparation = await prepareIosUploadEmptyDirectories(
+      localRootPath: root.path,
+      destinationDirectoryPath: '/remote/photos',
+      directoryName: 'root',
+      remoteIsWindows: false,
+      includeHidden: true,
+      createDirectory: (remotePath) async {
+        requested.add(remotePath);
+        canContinue = false;
+        throw StateError('in-flight request failed after revocation');
+      },
+      canContinue: () => canContinue,
+    );
+    expect(requested, hasLength(1));
+    expect(preparation.totalCount, 3);
+    expect(preparation.confirmedCount, 0);
+    expect(preparation.failedCount, 1);
+    expect(preparation.timeoutCount, 0);
+    expect(preparation.notSubmittedCount, 2);
+    expect(preparation.stoppedEarly, isTrue);
+    expect(preparation.stoppedAfterFailure, isTrue);
+    expect(preparation.canProceed, isFalse);
+    final summary = preparation.errorSummary;
+    expect(summary, contains('权限已撤销或会话已变更'));
+    expect(summary, contains('已确认创建 0/3 个目录'));
+    expect(summary, contains('1 个失败'));
+    expect(summary, contains('0 个超时未确认'));
+    expect(summary, contains('2 个未提交'));
+  });
+
+  test('directory creation job_error reports partial results and stops',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_dir_error_');
+    addTearDown(() async {
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+    await Directory(p.join(root.path, 'empty-a')).create(recursive: true);
+    await Directory(p.join(root.path, 'empty-b')).create(recursive: true);
+    final controller = _controller();
+    final requested = <String>[];
+    final preparation = await prepareIosUploadEmptyDirectories(
+      localRootPath: root.path,
+      destinationDirectoryPath: '/remote/photos',
+      directoryName: 'root',
+      remoteIsWindows: false,
+      includeHidden: true,
+      createDirectory: (remotePath) async {
+        requested.add(remotePath);
+        await controller.createIosRemoteDirectory(
+          remotePath,
+          send: (actId) async {
+            scheduleMicrotask(() {
+              controller.jobError({
+                'name': 'job_error',
+                'id': '$actId',
+                'err': 'Permission denied',
+              });
+            });
+          },
+        );
+      },
+      canContinue: () => true,
+    );
+    expect(requested, hasLength(1));
+    expect(preparation.confirmedCount, 0);
+    expect(preparation.failedCount, 1);
+    expect(preparation.stoppedAfterFailure, isTrue);
+    expect(preparation.notSubmittedCount, preparation.totalCount - 1);
+    expect(preparation.errorSummary, contains('已确认创建 0/'));
+    expect(preparation.errorSummary, contains('已停止后续目录创建'));
+    expect(preparation.errorSummary, contains('Permission denied'));
+  });
+
+  test('upload empty directory enumeration uses includeHidden consistently',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_dir_hidden_');
+    addTearDown(() async {
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+    final visible = Directory(p.join(root.path, 'visible'));
+    await visible.create(recursive: true);
+    await File(p.join(visible.path, '.keep')).writeAsString('');
+    await Directory(p.join(root.path, '.hidden')).create(recursive: true);
+
+    final withoutHidden = <String>[];
+    await prepareIosUploadEmptyDirectories(
+      localRootPath: root.path,
+      destinationDirectoryPath: '/remote/destination',
+      directoryName: 'root',
+      remoteIsWindows: false,
+      includeHidden: false,
+      createDirectory: (remotePath) async => withoutHidden.add(remotePath),
+      canContinue: () => true,
+    );
+    expect(withoutHidden, contains('/remote/destination/root/visible'));
+    expect(withoutHidden, isNot(contains('/remote/destination/root/.hidden')));
+
+    final withHidden = <String>[];
+    await prepareIosUploadEmptyDirectories(
+      localRootPath: root.path,
+      destinationDirectoryPath: '/remote/destination',
+      directoryName: 'root',
+      remoteIsWindows: false,
+      includeHidden: true,
+      createDirectory: (remotePath) async => withHidden.add(remotePath),
+      canContinue: () => true,
+    );
+    expect(withHidden, isNot(contains('/remote/destination/root/visible')));
+    expect(withHidden, contains('/remote/destination/root/.hidden'));
+  });
+
+  test('directory publication rejects mismatched file count and size',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_dir_count_');
+    addTearDown(() async {
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+    final staged = Directory(p.join(root.path, 'Photos'));
+    await staged.create(recursive: true);
+    await File(p.join(staged.path, 'one.txt')).writeAsString('x');
+    final controller = _controller();
+    final job = _transferJob(id: 501, totalSize: 1, finishedSize: 1)
+      ..fileCount = 2
+      ..hasTransferEstimate = true;
+    controller.jobTable.add(job);
+    var published = false;
+    final queue = IosTransferQueue(
+      jobController: controller,
+      publishDirectoryDownload: (
+        temporaryPath,
+        name, {
+        required int expectedFileCount,
+        required int expectedTotalSize,
+      }) async {
+        published = true;
+        return IosPublishedFile(
+          path: p.join(root.path, name),
+          identity: _identity,
+        );
+      },
+    );
+    queue.registerJob(
+      jobId: 501,
+      direction: IosTransferDirection.download,
+      fileName: 'Photos',
+      source: '/remote/Photos',
+      target: p.join(root.path, 'out', 'Photos'),
+      batchId: 1,
+      temporaryPath: staged.path,
+      isDirectory: true,
+    );
+    job.state = JobState.done;
+    controller.jobTable.refresh();
+    for (var i = 0;
+        i < 50 && queue.recordFor(501)?.status == IosTransferStatus.inProgress;
+        i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    expect(queue.recordFor(501)?.status, IosTransferStatus.failed);
+    expect(queue.recordFor(501)?.error, contains('file count'));
+    expect(published, isFalse);
+
+    final sizeController = _controller();
+    final sizeJob = _transferJob(id: 502, totalSize: 1, finishedSize: 1)
+      ..fileCount = 1
+      ..hasTransferEstimate = true;
+    sizeController.jobTable.add(sizeJob);
+    final sizeQueue = IosTransferQueue(
+      jobController: sizeController,
+      publishDirectoryDownload: (
+        temporaryPath,
+        name, {
+        required int expectedFileCount,
+        required int expectedTotalSize,
+      }) async {
+        published = true;
+        return IosPublishedFile(
+          path: p.join(root.path, name),
+          identity: _identity,
+        );
+      },
+    );
+    sizeJob.totalSize = 99;
+    sizeQueue.registerJob(
+      jobId: 502,
+      direction: IosTransferDirection.download,
+      fileName: 'Photos',
+      source: '/remote/Photos',
+      target: p.join(root.path, 'out', 'Photos'),
+      batchId: 2,
+      temporaryPath: staged.path,
+      isDirectory: true,
+    );
+    sizeJob.state = JobState.done;
+    sizeController.jobTable.refresh();
+    for (var i = 0;
+        i < 50 &&
+            sizeQueue.recordFor(502)?.status == IosTransferStatus.inProgress;
+        i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    expect(sizeQueue.recordFor(502)?.status, IosTransferStatus.failed);
+    expect(sizeQueue.recordFor(502)?.error, contains('size'));
+    expect(published, isFalse);
+    queue.dispose();
+    sizeQueue.dispose();
+  });
+
+  test('directory publication rejects missing file count or total size',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_dir_missing_');
+    addTearDown(() async {
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+    final staged = Directory(p.join(root.path, 'Photos'));
+    await staged.create(recursive: true);
+    await File(p.join(staged.path, 'one.txt')).writeAsString('x');
+
+    Future<void> publishAndExpectFailure({
+      required int jobId,
+      required int? expectedFileCount,
+      required int? expectedTotalBytes,
+    }) async {
+      final controller = _controller();
+      final job = _transferJob(id: jobId, totalSize: 1, finishedSize: 1);
+      controller.jobTable.add(job);
+      var published = false;
+      final queue = IosTransferQueue(
+        jobController: controller,
+        publishDirectoryDownload: (
+          temporaryPath,
+          name, {
+          required int expectedFileCount,
+          required int expectedTotalSize,
+        }) async {
+          published = true;
+          return IosPublishedFile(
+            path: p.join(root.path, name),
+            identity: _identity,
+          );
+        },
+      );
+      queue.registerJob(
+        jobId: jobId,
+        direction: IosTransferDirection.download,
+        fileName: 'Photos',
+        source: '/remote/Photos',
+        target: p.join(root.path, 'out', '$jobId'),
+        batchId: jobId,
+        temporaryPath: staged.path,
+        isDirectory: true,
+        expectedFileCount: expectedFileCount,
+        expectedTotalBytes: expectedTotalBytes,
+      );
+      job.state = JobState.done;
+      controller.jobTable.refresh();
+      for (var i = 0;
+          i < 50 &&
+              queue.recordFor(jobId)?.status == IosTransferStatus.inProgress;
+          i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(queue.recordFor(jobId)?.status, IosTransferStatus.failed);
+      expect(queue.recordFor(jobId)?.error, contains('statistics'));
+      expect(published, isFalse);
+      queue.dispose();
+    }
+
+    await publishAndExpectFailure(
+      jobId: 511,
+      expectedFileCount: null,
+      expectedTotalBytes: 1,
+    );
+    await publishAndExpectFailure(
+      jobId: 512,
+      expectedFileCount: 1,
+      expectedTotalBytes: null,
+    );
+  });
+
+  test('directory publication accepts zero-byte files and empty directories',
+      () async {
+    final root = await Directory.systemTemp.createTemp('ios_dir_zero_');
+    addTearDown(() async {
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+    final zeroDir = Directory(p.join(root.path, 'zero'));
+    await zeroDir.create(recursive: true);
+    await File(p.join(zeroDir.path, 'empty.bin')).writeAsString('');
+    final emptyDir = Directory(p.join(root.path, 'empty'));
+    await emptyDir.create(recursive: true);
+
+    Future<void> publishAndExpectDone({
+      required int jobId,
+      required Directory staged,
+      required int fileCount,
+      required int totalBytes,
+    }) async {
+      final controller = _controller();
+      final job = _transferJob(
+        id: jobId,
+        totalSize: totalBytes,
+        finishedSize: totalBytes,
+      )
+        ..fileCount = fileCount
+        ..hasTransferEstimate = true;
+      controller.jobTable.add(job);
+      var published = false;
+      var receivedFileCount = -1;
+      var receivedTotalSize = -1;
+      final queue = IosTransferQueue(
+        jobController: controller,
+        publishDirectoryDownload: (
+          temporaryPath,
+          name, {
+          required int expectedFileCount,
+          required int expectedTotalSize,
+        }) async {
+          published = true;
+          receivedFileCount = expectedFileCount;
+          receivedTotalSize = expectedTotalSize;
+          return IosPublishedFile(
+            path: p.join(root.path, 'published-$jobId', name),
+            identity: _identity,
+          );
+        },
+      );
+      queue.registerJob(
+        jobId: jobId,
+        direction: IosTransferDirection.download,
+        fileName: staged.path.split(p.separator).last,
+        source: '/remote/${staged.path}',
+        target: p.join(root.path, 'out', '$jobId'),
+        batchId: jobId,
+        temporaryPath: staged.path,
+        isDirectory: true,
+      );
+      job.state = JobState.done;
+      controller.jobTable.refresh();
+      for (var i = 0;
+          i < 50 &&
+              queue.recordFor(jobId)?.status == IosTransferStatus.inProgress;
+          i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(queue.recordFor(jobId)?.status, IosTransferStatus.done);
+      expect(published, isTrue);
+      expect(receivedFileCount, fileCount);
+      expect(receivedTotalSize, totalBytes);
+      queue.dispose();
+    }
+
+    await publishAndExpectDone(
+      jobId: 503,
+      staged: zeroDir,
+      fileCount: 1,
+      totalBytes: 0,
+    );
+    await publishAndExpectDone(
+      jobId: 504,
+      staged: emptyDir,
+      fileCount: 0,
+      totalBytes: 0,
+    );
   });
 }

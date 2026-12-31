@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/models/file_model.dart';
+import 'package:flutter_hbb/models/ios_directory_paths.dart';
 import 'package:flutter_hbb/models/ios_download_jobs.dart';
 import 'package:flutter_hbb/models/ios_managed_paths.dart';
 import 'package:flutter_hbb/models/ios_managed_refresh.dart';
@@ -1100,7 +1101,8 @@ void main() {
     expect(gate.isWaiting, isFalse);
   });
 
-  test('managed refresh retries after a navigation fails during directory lookup',
+  test(
+      'managed refresh retries after a navigation fails during directory lookup',
       () async {
     var pending = false;
     var managed = true;
@@ -1182,5 +1184,365 @@ void main() {
     );
     fileFetcher.tryCompleteTask(_directoryJson('/downloads'), 'false');
     await pending;
+  });
+
+  group('readEmptyDirs request tracking', () {
+    test('reuses same-path same-option waiter and registers before send',
+        () async {
+      final sendGate = Completer<void>();
+      var sends = 0;
+      final fileFetcher = FileFetcher(
+        () => _sessionId,
+        sendRemoteReadEmptyDirs: (path, includeHidden) async {
+          sends++;
+          await sendGate.future;
+        },
+        remoteEmptyDirsTimeout: const Duration(seconds: 5),
+      );
+      fileFetcher.setConnectionRound(1);
+      final first = fileFetcher.readEmptyDirs('/remote/photos', false, true);
+      final second = fileFetcher.readEmptyDirs('/remote/photos', false, true);
+      await pumpEventQueue();
+      expect(sends, 1);
+      sendGate.complete();
+      await pumpEventQueue();
+      fileFetcher.tryCompleteEmptyDirsTask(
+        jsonEncode({'path': '/remote/photos', 'empty_dirs': <Object>[]}),
+        'false',
+        connectionRound: 1,
+      );
+      final results = await Future.wait([first, second]);
+      expect(results[0], isEmpty);
+      expect(identical(results[0], results[1]), isTrue);
+    });
+
+    test('old timer cannot remove a newer waiter for the same path', () async {
+      var sends = 0;
+      final fileFetcher = FileFetcher(
+        () => _sessionId,
+        sendRemoteReadEmptyDirs: (path, includeHidden) async {
+          sends++;
+        },
+        remoteEmptyDirsTimeout: const Duration(milliseconds: 400),
+      );
+      fileFetcher.setConnectionRound(1);
+      final response =
+          jsonEncode({'path': '/remote/photos', 'empty_dirs': <Object>[]});
+      final first = fileFetcher.readEmptyDirs('/remote/photos', false, true);
+      await pumpEventQueue();
+      fileFetcher.tryCompleteEmptyDirsTask(response, 'false',
+          connectionRound: 1);
+      await first;
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+
+      final second = fileFetcher.readEmptyDirs('/remote/photos', false, true);
+      await pumpEventQueue();
+      expect(sends, 2);
+      var settled = false;
+      second.then((_) {
+        settled = true;
+      }, onError: (_) {
+        settled = true;
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(settled, isFalse);
+      fileFetcher.tryCompleteEmptyDirsTask(response, 'false',
+          connectionRound: 1);
+      expect(
+        await second.timeout(const Duration(milliseconds: 100)),
+        isEmpty,
+      );
+    });
+
+    test('timed out request keeps a late-response placeholder', () async {
+      var sends = 0;
+      final lateHiddenResponse = jsonEncode({
+        'path': '/remote/photos',
+        'empty_dirs': [
+          {'id': 0, 'path': '/remote/photos/.hidden', 'entries': <Object>[]},
+        ],
+      });
+      final fileFetcher = FileFetcher(
+        () => _sessionId,
+        sendRemoteReadEmptyDirs: (path, includeHidden) async {
+          sends++;
+        },
+        remoteEmptyDirsTimeout: const Duration(milliseconds: 20),
+      );
+      fileFetcher.setConnectionRound(1);
+      final first = fileFetcher.readEmptyDirs('/remote/photos', false, true);
+      await expectLater(
+        first,
+        throwsA(predicate((error) => error.toString().contains('timeout'))),
+      );
+
+      await expectLater(
+        fileFetcher.readEmptyDirs('/remote/photos', false, false),
+        throwsA(isA<StateError>()),
+      );
+      expect(sends, 1);
+
+      fileFetcher.tryCompleteEmptyDirsTask(lateHiddenResponse, 'false',
+          connectionRound: 1);
+      await pumpEventQueue();
+
+      final second = fileFetcher.readEmptyDirs('/remote/photos', false, false);
+      await pumpEventQueue();
+      expect(sends, 2);
+      fileFetcher.tryCompleteEmptyDirsTask(
+        jsonEncode({'path': '/remote/photos', 'empty_dirs': <Object>[]}),
+        'false',
+        connectionRound: 1,
+      );
+      expect(await second, isEmpty);
+    });
+
+    test('late send failure keeps timeout placeholder and blocks hidden leak',
+        () async {
+      final firstSend = Completer<void>();
+      var sends = 0;
+      final fileFetcher = FileFetcher(
+        () => _sessionId,
+        sendRemoteReadEmptyDirs: (path, includeHidden) async {
+          sends++;
+          if (sends == 1) await firstSend.future;
+        },
+        remoteEmptyDirsTimeout: const Duration(milliseconds: 20),
+      );
+      fileFetcher.setConnectionRound(1);
+      final first = fileFetcher.readEmptyDirs('/remote/photos', false, true);
+      await expectLater(
+        first,
+        throwsA(predicate((error) => error.toString().contains('timeout'))),
+      );
+
+      firstSend.completeError(StateError('late send failed'));
+      await pumpEventQueue();
+      await expectLater(
+        fileFetcher.readEmptyDirs('/remote/photos', false, false),
+        throwsA(isA<StateError>()),
+      );
+      expect(sends, 1);
+
+      fileFetcher.tryCompleteEmptyDirsTask(
+        jsonEncode({
+          'path': '/remote/photos',
+          'empty_dirs': [
+            {'id': 0, 'path': '/remote/photos/.hidden', 'entries': <Object>[]},
+          ],
+        }),
+        'false',
+        connectionRound: 1,
+      );
+      await pumpEventQueue();
+
+      final second = fileFetcher.readEmptyDirs('/remote/photos', false, false);
+      await pumpEventQueue();
+      expect(sends, 2);
+      fileFetcher.tryCompleteEmptyDirsTask(
+        jsonEncode({'path': '/remote/photos', 'empty_dirs': <Object>[]}),
+        'false',
+        connectionRound: 1,
+      );
+      expect(await second, isEmpty);
+    });
+
+    test('stale round cannot settle a replacement empty dirs request',
+        () async {
+      var sends = 0;
+      final fileFetcher = FileFetcher(
+        () => _sessionId,
+        sendRemoteReadEmptyDirs: (path, includeHidden) async {
+          sends++;
+        },
+        remoteEmptyDirsTimeout: const Duration(seconds: 5),
+      );
+      fileFetcher.setConnectionRound(1);
+      final old = fileFetcher.readEmptyDirs('/remote/photos', false, false);
+      await pumpEventQueue();
+      final oldError = expectLater(old, throwsA(isA<StateError>()));
+      fileFetcher.beginRemoteSession();
+      await oldError;
+
+      final replacement =
+          fileFetcher.readEmptyDirs('/remote/photos', false, false);
+      await pumpEventQueue();
+      expect(sends, 2);
+      var settled = false;
+      replacement.then((_) {
+        settled = true;
+      }, onError: (_) {
+        settled = true;
+      });
+      final staleResponse = jsonEncode({
+        'path': '/remote/photos',
+        'empty_dirs': [
+          {'id': 0, 'path': '/remote/photos/.hidden', 'entries': <Object>[]},
+        ],
+      });
+
+      fileFetcher.tryCompleteEmptyDirsTask(
+        staleResponse,
+        'false',
+        connectionRound: 1,
+      );
+      await pumpEventQueue();
+      expect(settled, isFalse);
+
+      fileFetcher.setConnectionRound(2);
+      fileFetcher.tryCompleteEmptyDirsTask(
+        staleResponse,
+        'false',
+        connectionRound: 1,
+      );
+      await pumpEventQueue();
+      expect(settled, isFalse);
+
+      fileFetcher.tryCompleteEmptyDirsTask(
+        jsonEncode({'path': '/remote/photos', 'empty_dirs': <Object>[]}),
+        'false',
+        connectionRound: 2,
+      );
+      expect(await replacement, isEmpty);
+    });
+
+    test('send failure settles shared future without unhandled errors',
+        () async {
+      var sends = 0;
+      final fileFetcher = FileFetcher(
+        () => _sessionId,
+        sendRemoteReadEmptyDirs: (path, includeHidden) async {
+          sends++;
+          throw StateError('send failed');
+        },
+        remoteEmptyDirsTimeout: const Duration(seconds: 5),
+      );
+      final first = fileFetcher.readEmptyDirs('/remote/photos', false, false);
+      final second = fileFetcher.readEmptyDirs('/remote/photos', false, false);
+      await expectLater(first, throwsA(isA<StateError>()));
+      await expectLater(second, throwsA(isA<StateError>()));
+      expect(sends, 1);
+      await pumpEventQueue();
+    });
+  });
+
+  group('iOS directory descendant validation', () {
+    test('accepts root itself, nested descendants and relative descendants',
+        () {
+      final root = validateIosDirectoryDescendantPath(
+        sourceRoot: '/remote/photos',
+        candidatePath: '/remote/photos',
+        sourceIsWindows: false,
+      );
+      expect(root.isValid, isTrue);
+      expect(root.path!.isSourceRoot, isTrue);
+
+      final single = validateIosDirectoryDescendantPath(
+        sourceRoot: '/remote/photos',
+        candidatePath: '/remote/photos/empty',
+        sourceIsWindows: false,
+      );
+      expect(single.isValid, isTrue);
+      expect(single.path!.segments, <String>['empty']);
+
+      final nested = validateIosDirectoryDescendantPath(
+        sourceRoot: '/remote/photos',
+        candidatePath: '/remote/photos/2026/空目录',
+        sourceIsWindows: false,
+      );
+      expect(nested.isValid, isTrue);
+      expect(nested.path!.segments, <String>['2026', '空目录']);
+
+      final relative = validateIosDirectoryDescendantPath(
+        sourceRoot: '/remote/photos',
+        candidatePath: '2026/空目录',
+        sourceIsWindows: false,
+      );
+      expect(relative.isValid, isTrue);
+      expect(relative.path!.segments, <String>['2026', '空目录']);
+
+      final colonName = validateIosDirectoryDescendantPath(
+        sourceRoot: '/remote/photos',
+        candidatePath: 'C:archive',
+        sourceIsWindows: false,
+      );
+      expect(colonName.isValid, isTrue);
+      expect(colonName.path!.segments, <String>['C:archive']);
+
+      final absoluteColonName = validateIosDirectoryDescendantPath(
+        sourceRoot: '/remote/photos',
+        candidatePath: '/remote/photos/C:archive',
+        sourceIsWindows: false,
+      );
+      expect(absoluteColonName.isValid, isTrue);
+      expect(absoluteColonName.path!.segments, <String>['C:archive']);
+    });
+
+    test('rejects empty, absolute outside, traversal, drive and NUL paths', () {
+      final invalid = <String>[
+        '',
+        '   ',
+        '/etc/passwd',
+        '/remote/photos2/empty',
+        '/remote/photos/../escape',
+        '/remote/photos/a//b',
+        'a//b',
+        r'\\server\share',
+        r'/remote/photos/a\b',
+        '../escape',
+        'nested/../../escape',
+        r'C:\windows\system32',
+        '/remote/photos/empty\x00tail',
+      ];
+      for (final candidate in invalid) {
+        final result = validateIosDirectoryDescendantPath(
+          sourceRoot: '/remote/photos',
+          candidatePath: candidate,
+          sourceIsWindows: false,
+        );
+        expect(result.isValid, isFalse, reason: 'candidate: $candidate');
+      }
+    });
+
+    test('parses Windows descendants and rejects cross-drive or UNC paths', () {
+      for (final candidate in <String>[
+        r'C:\Users\me\photos\empty',
+        r'c:\Users\me\photos\empty',
+        r'C:\Users\me\photos\2026\空目录',
+        r'2026\空目录',
+      ]) {
+        final result = validateIosDirectoryDescendantPath(
+          sourceRoot: r'C:\Users\me\photos',
+          candidatePath: candidate,
+          sourceIsWindows: true,
+        );
+        expect(result.isValid, isTrue, reason: 'candidate: $candidate');
+      }
+      final nested = validateIosDirectoryDescendantPath(
+        sourceRoot: r'C:\Users\me\photos',
+        candidatePath: r'2026\空目录',
+        sourceIsWindows: true,
+      );
+      expect(nested.path!.segments, <String>['2026', '空目录']);
+
+      for (final candidate in <String>[
+        r'D:\Users\me\photos\empty',
+        r'C:\Users\me\photos2\empty',
+        r'C:relative',
+        r'\\server\share\photos\empty',
+        'C:/Users/me/photos/empty',
+        r'C:\Users\me\photos\..\escape',
+        r'\root\escape',
+        '',
+        'C:\\Users\\me\\photos\\bad\x00name',
+      ]) {
+        final result = validateIosDirectoryDescendantPath(
+          sourceRoot: r'C:\Users\me\photos',
+          candidatePath: candidate,
+          sourceIsWindows: true,
+        );
+        expect(result.isValid, isFalse, reason: 'candidate: $candidate');
+      }
+    });
   });
 }

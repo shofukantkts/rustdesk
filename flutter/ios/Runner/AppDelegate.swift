@@ -246,6 +246,8 @@ private enum IosManagedFileStorage {
   private static let exportSnapshotsDirectoryName = "export_snapshots"
   private static let maxQuarantineNameAttempts = 16
   private static let maxManifestBytes = 4 * 1024 * 1024
+  private static let maxDirectoryPublishAttempts = 1000
+  private static let maxDirectoryStagingDepth = 64
 
   private struct QuarantineRecord: Codable {
     let quarantineName: String
@@ -417,6 +419,490 @@ private enum IosManagedFileStorage {
       ownsCurrent = true
     }
     return (current, 0)
+  }
+
+  private static func openOrCreateDirectoryNoFollow(
+    parentFD: Int32,
+    name: String,
+    mode: mode_t
+  ) -> (fd: Int32, error: Int32) {
+    guard validBaseName(name), !name.contains("\\") else {
+      return (-1, EINVAL)
+    }
+    var opened = openDirectoryNoFollow(parentFD: parentFD, name: name)
+    if opened.fd < 0 && opened.error == ENOENT {
+      let created = createDirectoryNoFollow(
+        parentFD: parentFD,
+        name: name,
+        mode: mode
+      )
+      if created.result != 0 && created.error != EEXIST {
+        return (-1, created.error)
+      }
+      opened = openDirectoryNoFollow(parentFD: parentFD, name: name)
+    }
+    return opened
+  }
+
+  private static func stagedDownloadPathComponents(
+    _ rawPath: String
+  ) throws -> (supportURL: URL, components: [String]) {
+    guard !rawPath.isEmpty, !rawPath.contains("\0"), rawPath.hasPrefix("/")
+    else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message: "A private staging path must be absolute",
+        details: nil
+      )
+    }
+    let rawComponents = rawPath.split(
+      separator: "/",
+      omittingEmptySubsequences: false
+    )
+    guard rawComponents.count > 1,
+      !rawComponents.dropFirst().contains(where: { component in
+        let name = String(component)
+        return name.isEmpty || name == "." || name == ".."
+      })
+    else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message: "The private staging path contains an empty or dot component",
+        details: nil
+      )
+    }
+
+    let supportURL = try applicationSupportURL().standardizedFileURL
+    let supportPrefix =
+      supportURL.path.hasSuffix("/")
+      ? supportURL.path
+      : supportURL.path + "/"
+    let stagedURL = URL(fileURLWithPath: rawPath).standardizedFileURL
+    guard stagedURL.path.hasPrefix(supportPrefix) else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message:
+          "Directory staging must stay inside the private staging area",
+        details: nil
+      )
+    }
+    let normalizedStagedPath =
+      stagedURL.path.hasSuffix("/") && stagedURL.path.count > 1
+      ? String(stagedURL.path.dropLast())
+      : stagedURL.path
+    let relativePath = String(
+      normalizedStagedPath.dropFirst(supportPrefix.count)
+    )
+    let components = relativePath.split(
+      separator: "/",
+      omittingEmptySubsequences: false
+    ).map(String.init)
+    guard components.count >= 3,
+      components.count <= 2 + maxDirectoryStagingDepth,
+      components[0] == "RustDeskTransferStaging",
+      components[1] == "downloads",
+      components.allSatisfy({
+        validBaseName($0) && !$0.contains("\\")
+      })
+    else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message:
+          "Directory staging must be inside the controlled staging downloads tree",
+        details: nil
+      )
+    }
+    return (supportURL, components)
+  }
+
+  private static func removeDirectoryContents(directoryFD: Int32) throws {
+    let duplicated = dup(directoryFD)
+    if duplicated < 0 {
+      let duplicateError = errno
+      throw iosFilesIOFailure(
+        operation: "Duplicating the private staging directory descriptor",
+        errorNumber: duplicateError
+      )
+    }
+    guard let stream = fdopendir(duplicated) else {
+      let openError = errno
+      _ = close(duplicated)
+      throw iosFilesIOFailure(
+        operation: "Reading the private staging directory",
+        errorNumber: openError
+      )
+    }
+    defer { _ = closedir(stream) }
+
+    var names: [String] = []
+    while true {
+      errno = 0
+      guard let entry = readdir(stream) else {
+        let readError = errno
+        if readError != 0 {
+          throw iosFilesIOFailure(
+            operation: "Reading the private staging directory entries",
+            errorNumber: readError
+          )
+        }
+        break
+      }
+      var rawName = entry.pointee.d_name
+      let name = withUnsafeBytes(of: &rawName) { raw -> String in
+        guard let base = raw.bindMemory(to: CChar.self).baseAddress else {
+          return ""
+        }
+        return String(cString: base)
+      }
+      if name == "." || name == ".." {
+        continue
+      }
+      guard validBaseName(name), !name.contains("\\") else {
+        throw IosFilesBridgeFailure(
+          code: "invalid_directory_entry",
+          message: "The private staging directory contains an invalid entry name",
+          details: nil
+        )
+      }
+      names.append(name)
+    }
+
+    for name in names {
+      let inspected = statEntry(
+        dirFD: directoryFD,
+        name: name,
+        followLinks: false
+      )
+      if inspected.error == ENOENT {
+        continue
+      }
+      guard inspected.error == 0, let entryStat = inspected.value else {
+        throw iosFilesIOFailure(
+          operation: "Inspecting a private staging entry during cleanup",
+          errorNumber: inspected.error
+        )
+      }
+      let entryType = entryStat.st_mode & mode_t(S_IFMT)
+      if entryType == mode_t(S_IFDIR) {
+        let child = openDirectoryNoFollow(
+          parentFD: directoryFD,
+          name: name
+        )
+        if child.fd < 0 {
+          if child.error == ENOENT {
+            continue
+          }
+          throw iosFilesIOFailure(
+            operation:
+              "Opening a private staging subdirectory for cleanup without following links",
+            errorNumber: child.error,
+            codeOverride: "invalid_staging_path"
+          )
+        }
+        let childStat = statDescriptor(child.fd)
+        guard let childInfo = childStat.value,
+          childStat.error == 0,
+          isDirectory(childInfo),
+          childInfo.st_dev == entryStat.st_dev,
+          childInfo.st_ino == entryStat.st_ino
+        else {
+          let statError = childStat.error
+          _ = close(child.fd)
+          if statError != 0 {
+            throw iosFilesIOFailure(
+              operation: "Verifying a private staging subdirectory for cleanup",
+              errorNumber: statError,
+              codeOverride: "invalid_staging_path"
+            )
+          }
+          throw IosFilesBridgeFailure(
+            code: "invalid_directory_entry",
+            message: "A private staging subdirectory changed during cleanup",
+            details: ["name": name]
+          )
+        }
+        do {
+          try removeDirectoryContents(directoryFD: child.fd)
+        } catch {
+          _ = close(child.fd)
+          throw error
+        }
+        let closeResult = close(child.fd)
+        let closeError = closeResult == 0 ? 0 : errno
+        if closeError != 0 {
+          throw iosFilesIOFailure(
+            operation: "Closing a private staging subdirectory during cleanup",
+            errorNumber: closeError
+          )
+        }
+        let afterInspection = statEntry(
+          dirFD: directoryFD,
+          name: name,
+          followLinks: false
+        )
+        if afterInspection.error == ENOENT {
+          continue
+        }
+        guard afterInspection.error == 0,
+          let afterStat = afterInspection.value,
+          isDirectory(afterStat),
+          afterStat.st_dev == entryStat.st_dev,
+          afterStat.st_ino == entryStat.st_ino
+        else {
+          throw IosFilesBridgeFailure(
+            code: "invalid_directory_entry",
+            message:
+              "A private staging subdirectory changed before cleanup removal",
+            details: ["name": name]
+          )
+        }
+        let unlink = name.withCString {
+          entry -> (result: Int32, error: Int32) in
+          let result = unlinkat(directoryFD, entry, AT_REMOVEDIR)
+          return (result, result == 0 ? 0 : errno)
+        }
+        if unlink.result != 0 {
+          let unlinkError = unlink.error
+          if unlinkError != ENOENT {
+            throw iosFilesIOFailure(
+              operation: "Removing a private staging subdirectory",
+              errorNumber: unlinkError,
+              codeOverride: "invalid_staging_path"
+            )
+          }
+        }
+      } else {
+        let afterInspection = statEntry(
+          dirFD: directoryFD,
+          name: name,
+          followLinks: false
+        )
+        if afterInspection.error == ENOENT {
+          continue
+        }
+        guard afterInspection.error == 0,
+          let afterStat = afterInspection.value,
+          afterStat.st_dev == entryStat.st_dev,
+          afterStat.st_ino == entryStat.st_ino
+        else {
+          throw IosFilesBridgeFailure(
+            code: "invalid_directory_entry",
+            message: "A private staging entry changed before cleanup removal",
+            details: ["name": name]
+          )
+        }
+        let unlink = name.withCString {
+          entry -> (result: Int32, error: Int32) in
+          let result = unlinkat(directoryFD, entry, 0)
+          return (result, result == 0 ? 0 : errno)
+        }
+        if unlink.result != 0 {
+          let unlinkError = unlink.error
+          if unlinkError != ENOENT {
+            throw iosFilesIOFailure(
+              operation: "Removing a private staging entry",
+              errorNumber: unlinkError
+            )
+          }
+        }
+      }
+    }
+  }
+
+  static func prepareStagedDownloadDirectory(
+    arguments: [String: Any]
+  ) throws -> [String: Any] {
+    guard let rawPath = arguments["path"] as? String else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_arguments",
+        message: "A private staging directory path is required",
+        details: nil
+      )
+    }
+    let parsed = try stagedDownloadPathComponents(rawPath)
+    let supportFD = try openTrustedDirectory(
+      try applicationSupportURL(),
+      operation: "Opening the app Application Support directory"
+    )
+    defer { _ = close(supportFD) }
+
+    var currentFD = supportFD
+    var ownsCurrentFD = false
+    for component in parsed.components {
+      let opened = openOrCreateDirectoryNoFollow(
+        parentFD: currentFD,
+        name: component,
+        mode: 0o700
+      )
+      if ownsCurrentFD {
+        _ = close(currentFD)
+      }
+      if opened.fd < 0 {
+        let codeOverride: String? =
+          (opened.error == ELOOP || opened.error == ENOTDIR)
+          ? "invalid_staging_path"
+          : nil
+        throw iosFilesIOFailure(
+          operation:
+            "Creating or opening the private staging directory without following links",
+          errorNumber: opened.error,
+          codeOverride: codeOverride
+        )
+      }
+      currentFD = opened.fd
+      ownsCurrentFD = true
+    }
+    if ownsCurrentFD {
+      _ = close(currentFD)
+    }
+
+    var preparedURL = parsed.supportURL
+    for component in parsed.components {
+      preparedURL.appendPathComponent(component, isDirectory: true)
+    }
+    return ["path": preparedURL.path]
+  }
+
+  static func discardStagedDownloadDirectory(
+    arguments: [String: Any]
+  ) throws -> [String: Any] {
+    guard let rawPath = arguments["path"] as? String else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_arguments",
+        message: "A private staging directory path is required",
+        details: nil
+      )
+    }
+    let parsed = try stagedDownloadPathComponents(rawPath)
+    let supportFD = try openTrustedDirectory(
+      try applicationSupportURL(),
+      operation: "Opening the app Application Support directory"
+    )
+    defer { _ = close(supportFD) }
+
+    let staging = openDirectoryNoFollow(
+      parentFD: supportFD,
+      name: "RustDeskTransferStaging"
+    )
+    if staging.fd < 0 {
+      if staging.error == ENOENT {
+        return ["removed": false]
+      }
+      throw iosFilesIOFailure(
+        operation: "Opening the private staging root without following links",
+        errorNumber: staging.error,
+        codeOverride: "invalid_staging_path"
+      )
+    }
+    let stagingFD = staging.fd
+    defer { _ = close(stagingFD) }
+
+    let downloads = openDirectoryNoFollow(
+      parentFD: stagingFD,
+      name: "downloads"
+    )
+    if downloads.fd < 0 {
+      if downloads.error == ENOENT {
+        return ["removed": false]
+      }
+      throw iosFilesIOFailure(
+        operation: "Opening the private download staging root without following links",
+        errorNumber: downloads.error,
+        codeOverride: "invalid_staging_path"
+      )
+    }
+    let downloadsFD = downloads.fd
+    defer { _ = close(downloadsFD) }
+
+    let jobName = parsed.components[2]
+    let job = openDirectoryNoFollow(
+      parentFD: downloadsFD,
+      name: jobName
+    )
+    if job.fd < 0 {
+      if job.error == ENOENT {
+        return ["removed": false]
+      }
+      throw iosFilesIOFailure(
+        operation: "Opening the private staging job directory without following links",
+        errorNumber: job.error,
+        codeOverride: "invalid_staging_path"
+      )
+    }
+    let jobFD = job.fd
+    let jobInspection = statDescriptor(jobFD)
+    guard let jobStat = jobInspection.value,
+      jobInspection.error == 0
+    else {
+      let inspectionError = jobInspection.error
+      _ = close(jobFD)
+      throw iosFilesIOFailure(
+        operation: "Inspecting the private staging job directory",
+        errorNumber: inspectionError,
+        codeOverride: "invalid_staging_path"
+      )
+    }
+    guard isDirectory(jobStat) else {
+      _ = close(jobFD)
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message: "The private staging job entry is not a real directory",
+        details: nil
+      )
+    }
+    var jobClosed = false
+    defer {
+      if !jobClosed {
+        _ = close(jobFD)
+      }
+    }
+
+    try removeDirectoryContents(directoryFD: jobFD)
+    let closeResult = close(jobFD)
+    let closeError = closeResult == 0 ? 0 : errno
+    jobClosed = true
+    if closeError != 0 {
+      throw iosFilesIOFailure(
+        operation: "Closing the private staging job directory",
+        errorNumber: closeError
+      )
+    }
+    let jobAfter = statEntry(
+      dirFD: downloadsFD,
+      name: jobName,
+      followLinks: false
+    )
+    if jobAfter.error == ENOENT {
+      return ["removed": false]
+    }
+    guard jobAfter.error == 0,
+      let jobAfterStat = jobAfter.value,
+      isDirectory(jobAfterStat),
+      jobAfterStat.st_dev == jobStat.st_dev,
+      jobAfterStat.st_ino == jobStat.st_ino
+    else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message: "The private staging job directory changed before removal",
+        details: nil
+      )
+    }
+    let unlink = jobName.withCString {
+      entry -> (result: Int32, error: Int32) in
+      let result = unlinkat(downloadsFD, entry, AT_REMOVEDIR)
+      return (result, result == 0 ? 0 : errno)
+    }
+    if unlink.result != 0 {
+      let unlinkError = unlink.error
+      if unlinkError != ENOENT {
+        throw iosFilesIOFailure(
+          operation: "Removing the private staging job directory",
+          errorNumber: unlinkError,
+          codeOverride: "invalid_staging_path"
+        )
+      }
+    }
+    return ["removed": true]
   }
 
   private static func openSupportSubdirectory(
@@ -821,14 +1307,18 @@ private enum IosManagedFileStorage {
       if snapshotDirFD >= 0 {
         if snapshotFilePresent {
           _ = managedFileName.withCString {
-            unlinkat(snapshotDirFD, $0, 0)
+            entry -> (result: Int32, error: Int32) in
+            let result = unlinkat(snapshotDirFD, entry, 0)
+            return (result, result == 0 ? 0 : errno)
           }
         }
         _ = close(snapshotDirFD)
       }
       if snapshotDirPresent {
         _ = snapshotName.withCString {
-          unlinkat(snapshotsFD, $0, AT_REMOVEDIR)
+          entry -> (result: Int32, error: Int32) in
+          let result = unlinkat(snapshotsFD, entry, AT_REMOVEDIR)
+          return (result, result == 0 ? 0 : errno)
         }
       }
     }
@@ -1174,8 +1664,9 @@ private enum IosManagedFileStorage {
       failure = errno
     }
     if failure != 0 {
-      _ = tempName.withCString { entry in
-        unlinkat(quarantineFD, entry, 0)
+      _ = tempName.withCString { entry -> (result: Int32, error: Int32) in
+        let result = unlinkat(quarantineFD, entry, 0)
+        return (result, result == 0 ? 0 : errno)
       }
       return failure
     }
@@ -1188,8 +1679,9 @@ private enum IosManagedFileStorage {
       }
     }
     if renameError != 0 {
-      _ = tempName.withCString { entry in
-        unlinkat(quarantineFD, entry, 0)
+      _ = tempName.withCString { entry -> (result: Int32, error: Int32) in
+        let result = unlinkat(quarantineFD, entry, 0)
+        return (result, result == 0 ? 0 : errno)
       }
       return renameError
     }
@@ -1222,6 +1714,518 @@ private enum IosManagedFileStorage {
     _ = try? updateQuarantineManifest(quarantineFD: quarantineFD) { records in
       records.removeAll { $0.quarantineName == quarantineName }
     }
+  }
+
+  private static func validateStagedDirectoryTree(
+    directoryFD: Int32
+  ) throws -> (fileCount: Int, totalBytes: Int64) {
+    let duplicated = dup(directoryFD)
+    if duplicated < 0 {
+      let duplicateError = errno
+      throw iosFilesIOFailure(
+        operation: "Duplicating the private staged directory descriptor",
+        errorNumber: duplicateError
+      )
+    }
+    guard let stream = fdopendir(duplicated) else {
+      let openError = errno
+      _ = close(duplicated)
+      throw iosFilesIOFailure(
+        operation: "Reading the private staged directory",
+        errorNumber: openError
+      )
+    }
+    defer { _ = closedir(stream) }
+    var fileCount = 0
+    var totalBytes: Int64 = 0
+
+    while true {
+      errno = 0
+      guard let entry = readdir(stream) else {
+        let readError = errno
+        if readError != 0 {
+          throw iosFilesIOFailure(
+            operation: "Reading the private staged directory entries",
+            errorNumber: readError
+          )
+        }
+        break
+      }
+      var rawName = entry.pointee.d_name
+      let name = withUnsafeBytes(of: &rawName) { raw -> String in
+        guard let base = raw.bindMemory(to: CChar.self).baseAddress else {
+          return ""
+        }
+        return String(cString: base)
+      }
+      if name == "." || name == ".." {
+        continue
+      }
+      guard !name.isEmpty,
+        !name.contains("/"),
+        !name.contains("\0")
+      else {
+        throw IosFilesBridgeFailure(
+          code: "invalid_directory_entry",
+          message: "The private staged directory contains an invalid entry name",
+          details: nil
+        )
+      }
+      let inspected = statEntry(
+        dirFD: directoryFD,
+        name: name,
+        followLinks: false
+      )
+      guard inspected.error == 0, let entryStat = inspected.value else {
+        throw iosFilesIOFailure(
+          operation: "Inspecting a private staged directory entry",
+          errorNumber: inspected.error
+        )
+      }
+      let entryType = entryStat.st_mode & mode_t(S_IFMT)
+      if entryType == mode_t(S_IFREG) {
+        fileCount += 1
+        let (sum, overflow) = totalBytes.addingReportingOverflow(
+          Int64(entryStat.st_size)
+        )
+        guard !overflow else {
+          throw IosFilesBridgeFailure(
+            code: "invalid_directory_entry",
+            message: "The private staged directory total size overflowed",
+            details: ["name": name]
+          )
+        }
+        totalBytes = sum
+        continue
+      }
+      if entryType != mode_t(S_IFDIR) {
+        throw IosFilesBridgeFailure(
+          code: "invalid_directory_entry",
+          message:
+            "The private staged directory contains a symbolic link or unsupported entry",
+          details: ["name": name]
+        )
+      }
+      let child = openDirectoryNoFollow(
+        parentFD: directoryFD,
+        name: name
+      )
+      if child.fd < 0 {
+        throw iosFilesIOFailure(
+          operation: "Opening a private staged subdirectory without following links",
+          errorNumber: child.error,
+          codeOverride: "invalid_directory_entry"
+        )
+      }
+      let childStat = statDescriptor(child.fd)
+      guard let childInfo = childStat.value else {
+        _ = close(child.fd)
+        throw iosFilesIOFailure(
+          operation: "Verifying a private staged subdirectory",
+          errorNumber: childStat.error,
+          codeOverride: "invalid_directory_entry"
+        )
+      }
+      guard isDirectory(childInfo),
+        childInfo.st_dev == entryStat.st_dev,
+        childInfo.st_ino == entryStat.st_ino
+      else {
+        _ = close(child.fd)
+        throw IosFilesBridgeFailure(
+          code: "invalid_directory_entry",
+          message: "A private staged subdirectory changed during validation",
+          details: ["name": name]
+        )
+      }
+      do {
+        let childStats = try validateStagedDirectoryTree(
+          directoryFD: child.fd
+        )
+        fileCount += childStats.fileCount
+        let (sum, overflow) = totalBytes.addingReportingOverflow(
+          childStats.totalBytes
+        )
+        guard !overflow else {
+          throw IosFilesBridgeFailure(
+            code: "invalid_directory_entry",
+            message: "The private staged directory total size overflowed",
+            details: ["name": name]
+          )
+        }
+        totalBytes = sum
+      } catch {
+        _ = close(child.fd)
+        throw error
+      }
+      _ = close(child.fd)
+    }
+    return (fileCount, totalBytes)
+  }
+
+  static func publishDirectory(arguments: [String: Any]) throws -> [String: Any] {
+    guard let stagedPath = arguments["path"] as? String,
+      !stagedPath.isEmpty,
+      let candidateName = arguments["name"] as? String,
+      validBaseName(candidateName),
+      let expectedFileCountNumber = arguments["expectedFileCount"] as? NSNumber,
+      let expectedTotalSizeNumber = arguments["expectedTotalSize"] as? NSNumber
+    else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_arguments",
+        message:
+          "A private staging directory path, basename, expectedFileCount and expectedTotalSize are required",
+        details: nil
+      )
+    }
+    let expectedFileCount = expectedFileCountNumber.intValue
+    let expectedTotalSize = expectedTotalSizeNumber.int64Value
+    guard expectedFileCount >= 0, expectedTotalSize >= 0 else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_arguments",
+        message: "Expected directory statistics must not be negative",
+        details: nil
+      )
+    }
+
+    let supportURL = try applicationSupportURL().standardizedFileURL
+    let stagedURL = URL(fileURLWithPath: stagedPath).standardizedFileURL
+    let supportPrefix =
+      supportURL.path.hasSuffix("/")
+      ? supportURL.path
+      : supportURL.path + "/"
+    guard stagedURL.path.hasPrefix(supportPrefix) else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message:
+          "Directory staging must stay inside the private staging area",
+        details: nil
+      )
+    }
+    let normalizedStagedPath =
+      stagedURL.path.hasSuffix("/") && stagedURL.path.count > 1
+      ? String(stagedURL.path.dropLast())
+      : stagedURL.path
+    let relativePath = String(
+      normalizedStagedPath.dropFirst(supportPrefix.count)
+    )
+    let components = relativePath.split(separator: "/").map(String.init)
+    guard components.count == 4,
+      components[0] == "RustDeskTransferStaging",
+      components[1] == "downloads",
+      validBaseName(components[2]),
+      validBaseName(components[3])
+    else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message:
+          "Directory staging must be one job directory inside the controlled staging area",
+        details: nil
+      )
+    }
+    let jobDirectoryName = components[2]
+    let stagedDirectoryName = components[3]
+
+    let supportFD = try openTrustedDirectory(
+      try applicationSupportURL(),
+      operation: "Opening the app Application Support directory"
+    )
+    defer { _ = close(supportFD) }
+    let sourceParent = openDirectoryChain(
+      parentFD: supportFD,
+      components: [
+        "RustDeskTransferStaging",
+        "downloads",
+        jobDirectoryName,
+      ]
+    )
+    if sourceParent.fd < 0 {
+      throw iosFilesIOFailure(
+        operation:
+          "Opening the private directory staging job without following links",
+        errorNumber: sourceParent.error,
+        codeOverride: "invalid_staging_path"
+      )
+    }
+    let sourceParentFD = sourceParent.fd
+    defer { _ = close(sourceParentFD) }
+
+    let source = openDirectoryNoFollow(
+      parentFD: sourceParentFD,
+      name: stagedDirectoryName
+    )
+    if source.fd < 0 {
+      throw iosFilesIOFailure(
+        operation:
+          "Opening the private staged directory without following links",
+        errorNumber: source.error,
+        codeOverride: "invalid_staging_path"
+      )
+    }
+    let sourceFD = source.fd
+    defer { _ = close(sourceFD) }
+    let sourceStat = statDescriptor(sourceFD)
+    guard let sourceInfo = sourceStat.value, isDirectory(sourceInfo) else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message: "The private download staging entry is not a real directory",
+        details: nil
+      )
+    }
+    let stagedIdentity = IosManagedFileIdentity(fileStat: sourceInfo)
+    let stagedStats = try validateStagedDirectoryTree(
+      directoryFD: sourceFD
+    )
+    guard stagedStats.fileCount == expectedFileCount &&
+      stagedStats.totalBytes == expectedTotalSize
+    else {
+      throw IosFilesBridgeFailure(
+        code: "directory_stats_mismatch",
+        message:
+          "The private staged directory contains \(stagedStats.fileCount) files and \(stagedStats.totalBytes) bytes, expected \(expectedFileCount) files and \(expectedTotalSize) bytes",
+        details: [
+          "state": "not_published",
+          "fileCount": stagedStats.fileCount,
+          "totalBytes": stagedStats.totalBytes,
+          "expectedFileCount": expectedFileCount,
+          "expectedTotalSize": expectedTotalSize,
+        ]
+      )
+    }
+    let sourceAfter = statDescriptor(sourceFD)
+    guard let sourceAfterStat = sourceAfter.value,
+      isDirectory(sourceAfterStat),
+      sourceAfterStat.st_dev == sourceInfo.st_dev,
+      sourceAfterStat.st_ino == sourceInfo.st_ino
+    else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message: "The private staged directory changed before publication",
+        details: nil
+      )
+    }
+    guard IosManagedFileIdentity(fileStat: sourceAfterStat).matches(
+      stagedIdentity
+    ) else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message:
+          "The private staged directory changed while it was being validated",
+        details: nil
+      )
+    }
+
+    let documentsFD = try openTrustedDirectory(
+      try documentsDirectoryURL(),
+      operation: "Opening the app Documents directory"
+    )
+    defer { _ = close(documentsFD) }
+    let root = openDownloadsRoot(
+      documentsFD: documentsFD,
+      createIfMissing: true
+    )
+    if root.fd < 0 {
+      throw iosFilesIOFailure(
+        operation: "Opening RustDeskDownloads without following links",
+        errorNumber: root.error,
+        codeOverride: "invalid_root"
+      )
+    }
+    let downloadsFD = root.fd
+    defer { _ = close(downloadsFD) }
+    let rootInspection = statDescriptor(downloadsFD)
+    guard let rootStat = rootInspection.value, isDirectory(rootStat) else {
+      throw iosFilesIOFailure(
+        operation: "Inspecting RustDeskDownloads",
+        errorNumber: rootInspection.error,
+        codeOverride: "invalid_root"
+      )
+    }
+    let rootAtPath = statEntry(
+      dirFD: documentsFD,
+      name: downloadsDirectoryName,
+      followLinks: false
+    )
+    guard let rootPathStat = rootAtPath.value,
+      rootAtPath.error == 0,
+      isDirectory(rootPathStat),
+      rootPathStat.st_dev == rootStat.st_dev,
+      rootPathStat.st_ino == rootStat.st_ino
+    else {
+      throw IosFilesBridgeFailure(
+        code: "download_root_changed",
+        message:
+          "RustDeskDownloads changed while it was being opened; directory publication was aborted",
+        details: [
+          "state": "not_published",
+          "errno": NSNumber(value: Int(rootAtPath.error)),
+        ]
+      )
+    }
+    let preRename = statEntry(
+      dirFD: sourceParentFD,
+      name: stagedDirectoryName,
+      followLinks: false
+    )
+    guard let preRenameStat = preRename.value,
+      preRename.error == 0,
+      isDirectory(preRenameStat),
+      preRenameStat.st_dev == sourceInfo.st_dev,
+      preRenameStat.st_ino == sourceInfo.st_ino
+    else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_staging_path",
+        message:
+          "The private staged directory was replaced before publication",
+        details: nil
+      )
+    }
+
+    var publishedName: String? = nil
+    for index in 0..<maxDirectoryPublishAttempts {
+      let name =
+        index == 0 ? candidateName : "\(candidateName) (\(index))"
+      let moveError = moveEntryExclusive(
+        sourceDirectory: sourceParentFD,
+        sourceName: stagedDirectoryName,
+        destinationDirectory: downloadsFD,
+        destinationName: name
+      )
+      if moveError == 0 {
+        publishedName = name
+        break
+      }
+      if moveError == EEXIST {
+        continue
+      }
+      throw iosFilesIOFailure(
+        operation: "Publishing the completed directory atomically",
+        errorNumber: moveError
+      )
+    }
+    guard let publishedName = publishedName else {
+      throw IosFilesBridgeFailure(
+        code: "too_many_conflicts",
+        message: "Too many directories with the same name in RustDeskDownloads",
+        details: [
+          "maxAttempts": NSNumber(value: maxDirectoryPublishAttempts)
+        ]
+      )
+    }
+
+    let published = statEntry(
+      dirFD: downloadsFD,
+      name: publishedName,
+      followLinks: false
+    )
+    var publishedIdentity: IosManagedFileIdentity? = nil
+    if let publishedStat = published.value,
+      published.error == 0,
+      isDirectory(publishedStat),
+      publishedStat.st_dev == sourceInfo.st_dev,
+      publishedStat.st_ino == sourceInfo.st_ino
+    {
+      publishedIdentity = IosManagedFileIdentity(fileStat: publishedStat)
+    }
+    let rootAfter = statEntry(
+      dirFD: documentsFD,
+      name: downloadsDirectoryName,
+      followLinks: false
+    )
+    var rootUnchanged = false
+    if let rootAfterStat = rootAfter.value,
+      rootAfter.error == 0,
+      isDirectory(rootAfterStat),
+      rootAfterStat.st_dev == rootStat.st_dev,
+      rootAfterStat.st_ino == rootStat.st_ino
+    {
+      rootUnchanged = true
+    }
+    guard let publishedIdentity = publishedIdentity, rootUnchanged else {
+      let publicPath = try documentsDownloadsURL()
+        .appendingPathComponent(publishedName, isDirectory: true).path
+      throw IosFilesBridgeFailure(
+        code: rootUnchanged
+          ? "post_publish_identity_mismatch"
+          : "download_root_changed",
+        message: rootUnchanged
+          ? "The public directory no longer matches the staged directory; it was left in place"
+          : "RustDeskDownloads was moved or replaced during publication; the public directory was left in place",
+        details: [
+          "state": "conflict",
+          "recoverable": true,
+          "rollbackAttempted": false,
+          "published": true,
+          "stagingPath": stagedURL.path,
+          "candidateName": publishedName,
+          "publicPath": publicPath,
+          "rootErrno": NSNumber(value: Int(rootAfter.error)),
+          "publishedErrno": NSNumber(value: Int(published.error)),
+        ]
+      )
+    }
+
+    var response = publishedIdentity.dictionary
+    response["path"] = try documentsDownloadsURL()
+      .appendingPathComponent(publishedName, isDirectory: true).path
+    response["name"] = publishedName
+    response["isDirectory"] = true
+    return response
+  }
+
+  static func statDownloadedDirectory(
+    arguments: [String: Any]
+  ) throws -> [String: Any] {
+    guard let name = arguments["name"] as? String, validBaseName(name) else {
+      throw IosFilesBridgeFailure(
+        code: "invalid_name",
+        message: "A single downloaded directory basename is required",
+        details: nil
+      )
+    }
+    let documentsFD = try openTrustedDirectory(
+      try documentsDirectoryURL(),
+      operation: "Opening the app Documents directory"
+    )
+    defer { _ = close(documentsFD) }
+    let root = openDownloadsRoot(
+      documentsFD: documentsFD,
+      createIfMissing: false
+    )
+    if root.fd < 0 {
+      if root.error == ENOENT {
+        return ["status": "missing"]
+      }
+      throw iosFilesIOFailure(
+        operation: "Opening RustDeskDownloads without following links",
+        errorNumber: root.error,
+        codeOverride: "invalid_root"
+      )
+    }
+    let rootFD = root.fd
+    defer { _ = close(rootFD) }
+    let inspected = inspectManagedEntry(
+      rootDirectory: rootFD,
+      name: name
+    )
+    if inspected.isDirectory, let identity = inspected.identity {
+      var response = identity.dictionary
+      response["status"] = "ok"
+      response["isDirectory"] = true
+      return response
+    }
+    if inspected.error == ENOENT {
+      return ["status": "missing"]
+    }
+    if inspected.error == 0 || inspected.error == ELOOP ||
+      inspected.error == ENXIO || inspected.error == ENOTDIR ||
+      inspected.error == EISDIR
+    {
+      return ["status": "non_directory"]
+    }
+    throw iosFilesIOFailure(
+      operation: "Inspecting the managed downloaded directory",
+      errorNumber: inspected.error
+    )
   }
 
   static func publish(arguments: [String: Any]) throws -> [String: Any] {
@@ -2974,9 +3978,25 @@ private final class IosDocumentPickerBridge: NSObject,
       runStorageCall(call, result: result) {
         try IosManagedFileStorage.publish(arguments: $0)
       }
+    case "publishDownloadedDirectory":
+      runStorageCall(call, result: result) {
+        try IosManagedFileStorage.publishDirectory(arguments: $0)
+      }
+    case "prepareStagedDownloadDirectory":
+      runStorageCall(call, result: result) {
+        try IosManagedFileStorage.prepareStagedDownloadDirectory(arguments: $0)
+      }
+    case "discardStagedDownloadDirectory":
+      runStorageCall(call, result: result) {
+        try IosManagedFileStorage.discardStagedDownloadDirectory(arguments: $0)
+      }
     case "statDownloadedFile":
       runStorageCall(call, result: result) {
         try IosManagedFileStorage.statDownloaded(arguments: $0)
+      }
+    case "statDownloadedDirectory":
+      runStorageCall(call, result: result) {
+        try IosManagedFileStorage.statDownloadedDirectory(arguments: $0)
       }
     case "deleteDownloadedFile":
       runStorageCall(call, result: result) {

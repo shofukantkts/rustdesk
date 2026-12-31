@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../models/file_model.dart';
+import '../../models/ios_directory_io.dart';
 import '../../models/ios_download_jobs.dart';
 
 enum IosTransferDirection { upload, download }
@@ -104,11 +105,13 @@ class _IosManagedFileOperation {
     required this.token,
     required this.path,
     required this.kind,
+    this.isDirectory = false,
   });
 
   final int token;
   final String path;
   final IosManagedFileOperationKind kind;
+  final bool isDirectory;
 }
 
 class IosManagedFileOperations extends ChangeNotifier {
@@ -119,12 +122,17 @@ class IosManagedFileOperations extends ChangeNotifier {
 
   IosFileOperationLease? beginFileOperation(
     String path,
-    IosManagedFileOperationKind kind,
-  ) {
+    IosManagedFileOperationKind kind, {
+    bool isDirectory = false,
+  }) {
     switch (kind) {
       case IosManagedFileOperationKind.publish:
         if (_active.values.any(
-          (operation) => _operationBlocksPublish(operation, path),
+          (operation) => _operationBlocksPublish(
+            operation,
+            path,
+            isDirectory: isDirectory,
+          ),
         )) {
           return null;
         }
@@ -142,12 +150,16 @@ class IosManagedFileOperations extends ChangeNotifier {
               operation.kind == IosManagedFileOperationKind.delete &&
                   _sameFileSystemPath(operation.path, path) ||
               operation.kind == IosManagedFileOperationKind.publish &&
-                  _publishCovers(operation.path, path),
+                  _publishCovers(
+                    operation.path,
+                    path,
+                    isDirectory: operation.isDirectory,
+                  ),
         )) {
           return null;
         }
     }
-    return _add(path, kind);
+    return _add(path, kind, isDirectory: isDirectory);
   }
 
   IosFileOperationLease? beginDelete(String path) {
@@ -159,32 +171,49 @@ class IosManagedFileOperations extends ChangeNotifier {
     return _add(path, IosManagedFileOperationKind.delete);
   }
 
-  IosFileOperationLease? beginPublish(String desiredPath) {
+  IosFileOperationLease? beginPublish(
+    String desiredPath, {
+    bool isDirectory = false,
+  }) {
     if (_active.values.any(
-      (operation) => _operationBlocksPublish(operation, desiredPath),
+      (operation) => _operationBlocksPublish(
+        operation,
+        desiredPath,
+        isDirectory: isDirectory,
+      ),
     )) {
       return null;
     }
-    return _add(desiredPath, IosManagedFileOperationKind.publish);
+    return _add(
+      desiredPath,
+      IosManagedFileOperationKind.publish,
+      isDirectory: isDirectory,
+    );
   }
 
   bool isPublishing(String path) {
     return _active.values.any(
       (operation) =>
           operation.kind == IosManagedFileOperationKind.publish &&
-          _publishCovers(operation.path, path),
+          _publishCovers(
+            operation.path,
+            path,
+            isDirectory: operation.isDirectory,
+          ),
     );
   }
 
   IosFileOperationLease _add(
     String path,
-    IosManagedFileOperationKind kind,
-  ) {
+    IosManagedFileOperationKind kind, {
+    bool isDirectory = false,
+  }) {
     final token = _nextToken++;
     _active[token] = _IosManagedFileOperation(
       token: token,
       path: p.normalize(path),
       kind: kind,
+      isDirectory: isDirectory,
     );
     notifyListeners();
     return IosFileOperationLease._(this, token);
@@ -201,21 +230,34 @@ class IosManagedFileOperations extends ChangeNotifier {
     String path,
   ) {
     if (operation.kind == IosManagedFileOperationKind.publish) {
-      return _publishCovers(operation.path, path);
+      return _publishCovers(
+        operation.path,
+        path,
+        isDirectory: operation.isDirectory,
+      );
     }
     return _sameFileSystemPath(operation.path, path);
   }
 
   bool _operationBlocksPublish(
     _IosManagedFileOperation operation,
-    String path,
-  ) {
+    String path, {
+    required bool isDirectory,
+  }) {
     if (_sameFileSystemPath(operation.path, path)) return true;
-    return _publishCovers(operation.path, path) ||
-        _publishCovers(path, operation.path);
+    return _publishCovers(
+          operation.path,
+          path,
+          isDirectory: operation.isDirectory,
+        ) ||
+        _publishCovers(path, operation.path, isDirectory: isDirectory);
   }
 
-  bool _publishCovers(String desiredPath, String candidatePath) {
+  bool _publishCovers(
+    String desiredPath,
+    String candidatePath, {
+    required bool isDirectory,
+  }) {
     if (_sameFileSystemPath(desiredPath, candidatePath)) return true;
     final normalizedDesired = p.normalize(desiredPath);
     final normalizedCandidate = p.normalize(candidatePath);
@@ -226,21 +268,33 @@ class IosManagedFileOperations extends ChangeNotifier {
       return false;
     }
     final desiredName = p.basename(normalizedDesired);
+    final candidateName = p.basename(normalizedCandidate);
+    if (isDirectory) {
+      final directoryPrefix = '$desiredName (';
+      if (!candidateName.startsWith(directoryPrefix) ||
+          !candidateName.endsWith(')')) {
+        return false;
+      }
+      final number = candidateName.substring(
+        directoryPrefix.length,
+        candidateName.length - 1,
+      );
+      return number.isNotEmpty && RegExp(r'^\d+$').hasMatch(number);
+    }
     final extension = p.extension(desiredName);
     final stem = p.basenameWithoutExtension(desiredName);
-    final candidateName = p.basename(normalizedCandidate);
     final prefix = '$stem (';
     final suffix = ')$extension';
-    if (candidateName.length < prefix.length + suffix.length ||
-        !candidateName.startsWith(prefix) ||
-        !candidateName.endsWith(suffix)) {
-      return false;
+    if (candidateName.length >= prefix.length + suffix.length &&
+        candidateName.startsWith(prefix) &&
+        candidateName.endsWith(suffix)) {
+      final number = candidateName.substring(
+        prefix.length,
+        candidateName.length - suffix.length,
+      );
+      if (RegExp(r'^\d+$').hasMatch(number)) return true;
     }
-    final number = candidateName.substring(
-      prefix.length,
-      candidateName.length - suffix.length,
-    );
-    return RegExp(r'^\d+$').hasMatch(number);
+    return false;
   }
 
   bool _sameFileSystemPath(String left, String right) {
@@ -314,6 +368,7 @@ class IosTransferRecord {
     required this.status,
     this.destination,
     this.isDirectory = false,
+    int? entryType,
     this.totalBytes = 0,
     this.transferredBytes = 0,
     this.speedBytesPerSecond = 0,
@@ -321,12 +376,16 @@ class IosTransferRecord {
     this.readyPath,
     this.fileIdentity,
     this.error,
+    this.warning,
     this.finalizing = false,
     this.publishCompleted = false,
     this.cancelRequested = false,
     this.sessionGeneration = 0,
     this.rustRound = 0,
-  });
+    this.expectedFileCount,
+    this.expectedTotalBytes,
+  }) : entryType = entryType ??
+            (isDirectory ? iosFileEntryTypeDirectory : iosFileEntryTypeFile);
 
   final int jobId;
   final IosTransferDirection direction;
@@ -335,6 +394,7 @@ class IosTransferRecord {
   final String target;
   final String? destination;
   final bool isDirectory;
+  final int entryType;
   final int batchId;
   final IosTransferStatus status;
   final int totalBytes;
@@ -344,11 +404,14 @@ class IosTransferRecord {
   final String? readyPath;
   final IosFileIdentity? fileIdentity;
   final String? error;
+  final String? warning;
   final bool finalizing;
   final bool publishCompleted;
   final bool cancelRequested;
   final int sessionGeneration;
   final int rustRound;
+  final int? expectedFileCount;
+  final int? expectedTotalBytes;
 
   bool get downloadRemoved =>
       direction == IosTransferDirection.download &&
@@ -382,6 +445,9 @@ class IosTransferRecord {
     IosFileIdentity? fileIdentity,
     String? target,
     String? error,
+    String? warning,
+    int? expectedFileCount,
+    int? expectedTotalBytes,
     bool? finalizing,
     bool? publishCompleted,
     bool? cancelRequested,
@@ -397,6 +463,7 @@ class IosTransferRecord {
       target: target ?? this.target,
       destination: destination,
       isDirectory: isDirectory,
+      entryType: entryType,
       batchId: batchId,
       status: status ?? this.status,
       totalBytes: totalBytes ?? this.totalBytes,
@@ -407,11 +474,14 @@ class IosTransferRecord {
       fileIdentity:
           clearFileIdentity ? null : (fileIdentity ?? this.fileIdentity),
       error: clearError ? null : (error ?? this.error),
+      warning: warning ?? this.warning,
       finalizing: finalizing ?? this.finalizing,
       publishCompleted: publishCompleted ?? this.publishCompleted,
       cancelRequested: cancelRequested ?? this.cancelRequested,
       sessionGeneration: sessionGeneration,
       rustRound: rustRound,
+      expectedFileCount: expectedFileCount ?? this.expectedFileCount,
+      expectedTotalBytes: expectedTotalBytes ?? this.expectedTotalBytes,
     );
   }
 }
@@ -425,6 +495,17 @@ typedef IosDownloadPublish = Future<IosPublishedFile> Function(
   String temporaryPath,
   String fileName,
   int expectedBytes,
+);
+
+typedef IosDownloadDirectoryPublish = Future<IosPublishedFile> Function(
+  String temporaryPath,
+  String directoryName, {
+  required int expectedFileCount,
+  required int expectedTotalSize,
+});
+
+typedef IosDownloadStagingDirectoryOperation = Future<void> Function(
+  String path,
 );
 
 class _IosTransferJobState {
@@ -591,6 +672,7 @@ class IosTransferQueue extends ChangeNotifier
     Future<void> Function(int jobId)? cancelJob,
     IosDownloadCommit? commitDownload,
     IosDownloadPublish? publishDownload,
+    IosDownloadDirectoryPublish? publishDirectoryDownload,
   })  : _jobController = jobController,
         _publishDownload = publishDownload ??
             (commitDownload != null
@@ -601,10 +683,10 @@ class IosTransferQueue extends ChangeNotifier
                     );
                   })
                 : IosTransferStorage.publishDownloadedFile) {
+    _publishDirectoryDownload = publishDirectoryDownload ??
+        IosTransferStorage.publishDownloadedDirectory;
     _cancelJob = cancelJob ??
-        (jobController == null
-            ? (_) async {}
-            : jobController.requestCancelJob);
+        (jobController == null ? (_) async {} : jobController.requestCancelJob);
     _jobCoordinator = IosTransferJobCoordinator(
       cancelJob: (jobId) => _cancelJob(jobId),
     );
@@ -620,6 +702,7 @@ class IosTransferQueue extends ChangeNotifier
 
   final JobController? _jobController;
   final IosDownloadPublish _publishDownload;
+  late final IosDownloadDirectoryPublish _publishDirectoryDownload;
   late final Future<void> Function(int jobId) _cancelJob;
   late final IosTransferJobCoordinator _jobCoordinator;
   StreamSubscription<List<JobProgress>>? _jobSubscription;
@@ -800,8 +883,7 @@ class IosTransferQueue extends ChangeNotifier
       return false;
     }
     final upload = record.direction == IosTransferDirection.upload;
-    final stagingPath =
-        upload ? _normalizeStagingPath(record.source) : null;
+    final stagingPath = upload ? _normalizeStagingPath(record.source) : null;
     var dispatched = false;
     try {
       dispatched = await _jobCoordinator.dispatch(
@@ -891,7 +973,8 @@ class IosTransferQueue extends ChangeNotifier
       if (job.type == JobType.transfer &&
           job.state != JobState.done &&
           job.state != JobState.error) {
-        controller.updateJobStatus(jobId, error: 'cancel', state: JobState.done);
+        controller.updateJobStatus(jobId,
+            error: 'cancel', state: JobState.done);
       }
     }
     controller.unregisterTransferConflictJob(jobId);
@@ -934,8 +1017,7 @@ class IosTransferQueue extends ChangeNotifier
       return;
     }
     final temporaryPath = record.temporaryPath;
-    if (temporaryPath != null &&
-        record.status == IosTransferStatus.cancelled) {
+    if (temporaryPath != null && record.status == IosTransferStatus.cancelled) {
       unawaited(_deleteDownloadStagingIfUnreferenced(temporaryPath));
     }
   }
@@ -970,10 +1052,14 @@ class IosTransferQueue extends ChangeNotifier
     required int batchId,
     String? destination,
     bool isDirectory = false,
+    int? entryType,
     int totalBytes = 0,
     String? temporaryPath,
+    String? warning,
     int sessionGeneration = 0,
     int rustRound = 0,
+    int? expectedFileCount,
+    int? expectedTotalBytes,
   }) {
     if (isClosing) return false;
     final current = _records[jobId];
@@ -994,12 +1080,16 @@ class IosTransferQueue extends ChangeNotifier
       target: target,
       destination: destination,
       isDirectory: isDirectory,
+      entryType: entryType,
       batchId: batchId,
       status: IosTransferStatus.inProgress,
       totalBytes: totalBytes,
       temporaryPath: temporaryPath,
+      warning: warning,
       sessionGeneration: sessionGeneration,
       rustRound: rustRound,
+      expectedFileCount: expectedFileCount,
+      expectedTotalBytes: expectedTotalBytes,
     );
     final controller = _jobController;
     final sessionId = controller?.sessionId;
@@ -1074,6 +1164,10 @@ class IosTransferQueue extends ChangeNotifier
     }
     final nextStatus = _statusForJob(job);
     final total = job.totalSize > 0 ? job.totalSize : current.totalBytes;
+    final expectedFileCount =
+        job.hasTransferEstimate ? job.fileCount : current.expectedFileCount;
+    final expectedTotalBytes =
+        job.hasTransferEstimate ? job.totalSize : current.expectedTotalBytes;
     var transferred =
         job.finishedSize >= 0 ? job.finishedSize : current.transferredBytes;
     if (nextStatus == IosTransferStatus.done && total > 0 && transferred == 0) {
@@ -1101,8 +1195,9 @@ class IosTransferQueue extends ChangeNotifier
           : null,
       clearError: nextStatus != IosTransferStatus.failed,
       finalizing: needsDownloadCommit,
-      cancelRequested:
-          terminal && !needsDownloadCommit ? false : null,
+      expectedFileCount: expectedFileCount,
+      expectedTotalBytes: expectedTotalBytes,
+      cancelRequested: terminal && !needsDownloadCommit ? false : null,
     );
     final changed = !_sameState(current, updated);
     if (changed) {
@@ -1144,12 +1239,15 @@ class IosTransferQueue extends ChangeNotifier
         a.transferredBytes == b.transferredBytes &&
         a.speedBytesPerSecond == b.speedBytesPerSecond &&
         a.error == b.error &&
+        a.warning == b.warning &&
         a.finalizing == b.finalizing &&
         a.readyPath == b.readyPath &&
         a.fileIdentity == b.fileIdentity &&
         a.target == b.target &&
         a.publishCompleted == b.publishCompleted &&
-        a.cancelRequested == b.cancelRequested;
+        a.cancelRequested == b.cancelRequested &&
+        a.expectedFileCount == b.expectedFileCount &&
+        a.expectedTotalBytes == b.expectedTotalBytes;
   }
 
   Future<void> cancelJobById(int jobId) async {
@@ -1160,8 +1258,7 @@ class IosTransferQueue extends ChangeNotifier
     if (current.finalizing || _queuedDownloadCommits.contains(jobId)) {
       await _runInJobBoundary(jobId, () async {
         final latest = _records[jobId];
-        if (latest == null ||
-            latest.status != IosTransferStatus.inProgress) {
+        if (latest == null || latest.status != IosTransferStatus.inProgress) {
           return;
         }
         await _cancelJobRecord(latest);
@@ -1390,7 +1487,10 @@ class IosTransferQueue extends ChangeNotifier
             current.publishCompleted) {
           return;
         }
-        final publishLease = await _acquirePublishLease(current.target);
+        final publishLease = await _acquirePublishLease(
+          current.target,
+          isDirectory: current.isDirectory,
+        );
         if (publishLease == null) {
           return;
         }
@@ -1404,15 +1504,50 @@ class IosTransferQueue extends ChangeNotifier
         IosPublishedFile? published;
         var preserveStaging = false;
         try {
-          published = await _publishDownload(
-            temporaryPath,
-            latestBeforePublish.fileName,
-            latestBeforePublish.totalBytes,
-          );
+          if (latestBeforePublish.isDirectory) {
+            final expectedFileCount = latestBeforePublish.expectedFileCount;
+            final expectedTotalBytes = latestBeforePublish.expectedTotalBytes;
+            if (expectedFileCount == null || expectedTotalBytes == null) {
+              throw FileSystemException(
+                'Downloaded directory is missing transfer statistics '
+                '(file count: ${expectedFileCount ?? 'missing'}, '
+                'size: ${expectedTotalBytes ?? 'missing'})',
+                temporaryPath,
+              );
+            }
+            final stats = await IosTransferStorage.measureDownloadedDirectory(
+              temporaryPath,
+            );
+            if (stats.fileCount != expectedFileCount) {
+              throw FileSystemException(
+                'Downloaded directory file count does not match completed '
+                'transfer (${stats.fileCount} != $expectedFileCount)',
+                temporaryPath,
+              );
+            }
+            if (stats.totalBytes != expectedTotalBytes) {
+              throw FileSystemException(
+                'Downloaded directory size does not match completed transfer '
+                '(${stats.totalBytes} != $expectedTotalBytes)',
+                temporaryPath,
+              );
+            }
+            published = await _publishDirectoryDownload(
+              temporaryPath,
+              latestBeforePublish.fileName,
+              expectedFileCount: expectedFileCount,
+              expectedTotalSize: expectedTotalBytes,
+            );
+          } else {
+            published = await _publishDownload(
+              temporaryPath,
+              latestBeforePublish.fileName,
+              latestBeforePublish.totalBytes,
+            );
+          }
         } catch (error, stack) {
           debugPrint('Failed to publish iOS download $jobId: $error\n$stack');
-          preserveStaging =
-              error is IosExclusivePublishException &&
+          preserveStaging = error is IosExclusivePublishException &&
               error.isRecoverableConflict;
           final latest = _records[jobId];
           if (latest != null &&
@@ -1420,7 +1555,7 @@ class IosTransferQueue extends ChangeNotifier
               latest.finalizing) {
             _records[jobId] = latest.copyWith(
               status: IosTransferStatus.failed,
-              error: '保存下载文件失败：$error',
+              error: latest.isDirectory ? '保存下载目录失败：$error' : '保存下载文件失败：$error',
               finalizing: false,
               cancelRequested: false,
             );
@@ -1480,11 +1615,15 @@ class IosTransferQueue extends ChangeNotifier
   }
 
   Future<IosFileOperationLease?> _acquirePublishLease(
-    String desiredPath,
-  ) async {
+    String desiredPath, {
+    required bool isDirectory,
+  }) async {
     final operations = IosManagedFileOperations.shared;
     while (true) {
-      final lease = operations.beginPublish(desiredPath);
+      final lease = operations.beginPublish(
+        desiredPath,
+        isDirectory: isDirectory,
+      );
       if (lease != null) return lease;
       final retry = Completer<void>();
       void onChanged() {
@@ -1493,7 +1632,10 @@ class IosTransferQueue extends ChangeNotifier
 
       operations.addListener(onChanged);
       try {
-        final second = operations.beginPublish(desiredPath);
+        final second = operations.beginPublish(
+          desiredPath,
+          isDirectory: isDirectory,
+        );
         if (second != null) return second;
         await retry.future;
       } finally {
@@ -1543,8 +1685,11 @@ class IosTransferQueue extends ChangeNotifier
   /// they may hide dot files or skip stat failures.
   Future<bool> reconcileCompletedDownloads({
     Future<IosFileIdentity?> Function(String name)? statFile,
+    Future<IosFileIdentity?> Function(String name)? statDirectory,
   }) async {
-    final lookup = statFile ?? IosTransferStorage.statDownloadedFile;
+    final fileLookup = statFile ?? IosTransferStorage.statDownloadedFile;
+    final directoryLookup =
+        statDirectory ?? IosTransferStorage.statDownloadedDirectory;
     final candidates = _records.values
         .where(
           (record) =>
@@ -1562,11 +1707,14 @@ class IosTransferQueue extends ChangeNotifier
       IosFileIdentity? current;
       var invalidRoot = false;
       try {
-        current = await lookup(name);
+        current = record.isDirectory
+            ? await directoryLookup(name)
+            : await fileLookup(name);
       } on IosFileDeleteException catch (error) {
         if (error.code == 'invalid_root') {
           invalidRoot = true;
-        } else if (error.code != 'non_regular') {
+        } else if (error.code != 'non_regular' &&
+            error.code != 'non_directory') {
           debugPrint(
             'Failed to reconcile managed download ${record.fileName}: $error',
           );
@@ -1843,6 +1991,16 @@ typedef IosExclusivePublisher = Future<IosPublishedFile> Function(
   int expectedBytes,
 );
 
+class IosDownloadedDirectoryStats {
+  const IosDownloadedDirectoryStats({
+    required this.fileCount,
+    required this.totalBytes,
+  });
+
+  final int fileCount;
+  final int totalBytes;
+}
+
 class IosTransferStorage {
   static int _sequence = 0;
   static Future<void> _commitBarrier = Future<void>.value();
@@ -1850,8 +2008,13 @@ class IosTransferStorage {
       MethodChannel('rustdesk/ios_files');
   static const int _maxPublishAttempts = 1000;
   static IosExclusivePublisher? _debugExclusivePublisher;
+  static IosDownloadDirectoryPublish? _debugExclusiveDirectoryPublisher;
+  static IosDownloadStagingDirectoryOperation? _debugPrepareDownloadStaging;
+  static IosDownloadStagingDirectoryOperation? _debugDiscardDownloadStaging;
   static Future<IosFileIdentity?> Function(String name)?
       _debugStatDownloadedFile;
+  static Future<IosFileIdentity?> Function(String name)?
+      _debugStatDownloadedDirectory;
   static Future<IosFileDeleteOutcome> Function(
     String name,
     IosFileIdentity identity,
@@ -1867,14 +2030,32 @@ class IosTransferStorage {
   }
 
   @visibleForTesting
+  static void setExclusiveDirectoryPublisherForTesting(
+    IosDownloadDirectoryPublish? publisher,
+  ) {
+    _debugExclusiveDirectoryPublisher = publisher;
+  }
+
+  @visibleForTesting
+  static void setDownloadStagingOperationsForTesting({
+    IosDownloadStagingDirectoryOperation? prepare,
+    IosDownloadStagingDirectoryOperation? discard,
+  }) {
+    _debugPrepareDownloadStaging = prepare;
+    _debugDiscardDownloadStaging = discard;
+  }
+
+  @visibleForTesting
   static void setDownloadedFileOperationsForTesting({
     Future<IosFileIdentity?> Function(String name)? stat,
+    Future<IosFileIdentity?> Function(String name)? statDirectory,
     Future<IosFileDeleteOutcome> Function(
       String name,
       IosFileIdentity identity,
     )? delete,
   }) {
     _debugStatDownloadedFile = stat;
+    _debugStatDownloadedDirectory = statDirectory;
     _debugDeleteDownloadedFile = delete;
   }
 
@@ -1887,26 +2068,65 @@ class IosTransferStorage {
     return directory;
   }
 
+  static Future<void> _prepareDownloadStagingDirectory(String path) async {
+    final debugPrepare = _debugPrepareDownloadStaging;
+    if (debugPrepare != null) {
+      await debugPrepare(path);
+      return;
+    }
+    if (Platform.isIOS) {
+      await _filesChannel.invokeMethod<void>(
+        'prepareStagedDownloadDirectory',
+        {'path': path},
+      );
+      return;
+    }
+    await Directory(path).create(recursive: true);
+  }
+
+  static Future<void> prepareDownloadStagingSubdirectory(String path) {
+    return _prepareDownloadStagingDirectory(path);
+  }
+
   static Future<IosDownloadDestination> prepareDownload(
     int jobId,
-    String fileName,
-  ) async {
+    String fileName, {
+    bool isDirectory = false,
+  }) async {
     final downloads = await downloadsDirectory();
     final support = await getApplicationSupportDirectory();
     final safeName = sanitizeFileName(fileName);
-    final stagingDirectory = Directory(
-      p.join(
-        support.path,
-        'RustDeskTransferStaging',
-        'downloads',
-        '${jobId}_${DateTime.now().microsecondsSinceEpoch}_${_sequence++}',
-      ),
+    final stagingDirectoryPath = p.join(
+      support.path,
+      'RustDeskTransferStaging',
+      'downloads',
+      '${jobId}_${DateTime.now().microsecondsSinceEpoch}_${_sequence++}',
     );
-    await stagingDirectory.create(recursive: true);
+    try {
+      await _prepareDownloadStagingDirectory(stagingDirectoryPath);
+    } catch (_) {
+      await discardDownloadStaging(stagingDirectoryPath);
+      rethrow;
+    }
+    final targetPath = p.join(downloads.path, safeName);
+    if (isDirectory) {
+      final temporaryPath = p.join(stagingDirectoryPath, safeName);
+      try {
+        await _prepareDownloadStagingDirectory(temporaryPath);
+      } catch (_) {
+        await discardDownloadStaging(temporaryPath);
+        rethrow;
+      }
+      return IosDownloadDestination(
+        fileName: safeName,
+        temporaryPath: temporaryPath,
+        targetPath: targetPath,
+      );
+    }
     return IosDownloadDestination(
       fileName: safeName,
-      temporaryPath: p.join(stagingDirectory.path, safeName),
-      targetPath: p.join(downloads.path, safeName),
+      temporaryPath: p.join(stagingDirectoryPath, safeName),
+      targetPath: targetPath,
     );
   }
 
@@ -1929,21 +2149,60 @@ class IosTransferStorage {
         ),
       );
       if (!p.isWithin(stagingRoot, normalized)) return;
-      final file = File(normalized);
-      if (await file.exists()) {
-        await file.delete();
+      final debugDiscard = _debugDiscardDownloadStaging;
+      if (debugDiscard != null) {
+        await debugDiscard(normalized);
+        return;
       }
-      final parent = file.parent;
-      if (p.isWithin(stagingRoot, parent.path) &&
-          await parent.exists() &&
-          await parent.list(followLinks: false).isEmpty) {
-        await parent.delete();
+      if (Platform.isIOS) {
+        await _filesChannel.invokeMethod<void>(
+          'discardStagedDownloadDirectory',
+          {'path': normalized},
+        );
+        return;
+      }
+      final type = await FileSystemEntity.type(normalized, followLinks: false);
+      if (type == FileSystemEntityType.directory) {
+        if (!await _isPrivateStagingTreeWithoutLinks(
+          stagingRoot,
+          normalized,
+        )) {
+          return;
+        }
+        await Directory(normalized).delete(recursive: true);
+      } else if (type == FileSystemEntityType.file) {
+        await File(normalized).delete();
+      } else if (type == FileSystemEntityType.link) {
+        await Link(normalized).delete();
+      }
+      final parentPath = p.dirname(normalized);
+      if (p.isWithin(stagingRoot, parentPath)) {
+        final parent = Directory(parentPath);
+        if (await parent.exists() &&
+            await parent.list(followLinks: false).isEmpty) {
+          await parent.delete();
+        }
       }
     } catch (error) {
       debugPrint(
         'Failed to remove private download staging $temporaryPath: $error',
       );
     }
+  }
+
+  static Future<bool> _isPrivateStagingTreeWithoutLinks(
+    String stagingRoot,
+    String directoryPath,
+  ) async {
+    var current = p.normalize(stagingRoot);
+    final relative = p.relative(directoryPath, from: stagingRoot);
+    for (final segment in p.split(relative)) {
+      if (segment.isEmpty || segment == '.' || segment == '..') return false;
+      current = p.join(current, segment);
+      final type = await FileSystemEntity.type(current, followLinks: false);
+      if (type != FileSystemEntityType.directory) return false;
+    }
+    return true;
   }
 
   static Future<String> availableDownloadPath(String fileName) async {
@@ -2039,6 +2298,179 @@ class IosTransferStorage {
     } finally {
       gate.complete();
     }
+  }
+
+  static Future<IosPublishedFile> publishDownloadedDirectory(
+    String temporaryPath,
+    String directoryName, {
+    required int expectedFileCount,
+    required int expectedTotalSize,
+  }) async {
+    if (expectedFileCount < 0 || expectedTotalSize < 0) {
+      throw FileSystemException(
+        'Invalid expected directory statistics',
+        temporaryPath,
+      );
+    }
+    final previous = _commitBarrier;
+    final gate = Completer<void>();
+    _commitBarrier = gate.future;
+    await previous;
+    try {
+      await _validateDownloadDirectoryStaging(temporaryPath);
+      final baseName = sanitizeFileName(directoryName);
+      final debugPublisher = _debugExclusiveDirectoryPublisher;
+      if (debugPublisher != null) {
+        return debugPublisher(
+          temporaryPath,
+          baseName,
+          expectedFileCount: expectedFileCount,
+          expectedTotalSize: expectedTotalSize,
+        );
+      }
+      if (!Platform.isIOS) {
+        throw UnsupportedError(
+          'Atomic directory publication requires the iOS native handler',
+        );
+      }
+      try {
+        final result = await _filesChannel.invokeMapMethod<String, dynamic>(
+          'publishDownloadedDirectory',
+          {
+            'path': temporaryPath,
+            'name': baseName,
+            'expectedFileCount': expectedFileCount,
+            'expectedTotalSize': expectedTotalSize,
+          },
+        );
+        final readyPath = result?['path'];
+        final normalizedReadyPath =
+            readyPath is String ? p.normalize(readyPath) : null;
+        final downloadsPath = p.normalize((await downloadsDirectory()).path);
+        if (readyPath is! String ||
+            readyPath.isEmpty ||
+            normalizedReadyPath == null ||
+            !p.equals(p.dirname(normalizedReadyPath), downloadsPath) ||
+            !isValidDownloadBaseName(p.basename(readyPath))) {
+          throw const IosExclusivePublishException(
+            'publish_failed',
+            'The iOS native publisher returned an invalid directory path',
+          );
+        }
+        return IosPublishedFile(
+          path: readyPath,
+          identity: IosFileIdentity.tryParse(result),
+        );
+      } on PlatformException catch (error) {
+        throw IosExclusivePublishException(
+          error.code,
+          error.message ?? 'Atomic directory publication failed',
+          details: error.details,
+        );
+      } on MissingPluginException {
+        throw const IosExclusivePublishException(
+          'unavailable',
+          'The iOS native directory publisher is unavailable',
+        );
+      }
+    } finally {
+      gate.complete();
+    }
+  }
+
+  static Future<void> _validateDownloadDirectoryStaging(
+    String temporaryPath,
+  ) async {
+    final type = await FileSystemEntity.type(
+      temporaryPath,
+      followLinks: false,
+    );
+    if (type != FileSystemEntityType.directory) {
+      throw FileSystemException(
+        'Downloaded staging directory is missing or not a real directory',
+        temporaryPath,
+      );
+    }
+    final debugPublisher = _debugExclusiveDirectoryPublisher;
+    if (debugPublisher == null) {
+      if (!Platform.isIOS) {
+        throw UnsupportedError(
+          'Atomic directory publication requires the iOS native handler',
+        );
+      }
+      final support = await getApplicationSupportDirectory();
+      final stagingRoot = p.normalize(
+        p.join(
+          support.path,
+          'RustDeskTransferStaging',
+          'downloads',
+        ),
+      );
+      final normalized = p.normalize(p.absolute(temporaryPath));
+      if (!p.isWithin(stagingRoot, normalized)) {
+        throw FileSystemException(
+          'Downloaded staging directory is outside the private staging area',
+          temporaryPath,
+        );
+      }
+      final relative = p.relative(normalized, from: stagingRoot);
+      final segments = p.split(relative);
+      if (segments.length != 2 ||
+          !isValidDownloadBaseName(segments[0]) ||
+          !isValidDownloadBaseName(segments[1])) {
+        throw FileSystemException(
+          'Downloaded staging directory has an invalid staging layout',
+          temporaryPath,
+        );
+      }
+    }
+    await measureDownloadedDirectory(temporaryPath);
+  }
+
+  static Future<IosDownloadedDirectoryStats> measureDownloadedDirectory(
+    String directoryPath,
+  ) async {
+    final rootType = await FileSystemEntity.type(
+      directoryPath,
+      followLinks: false,
+    );
+    if (rootType != FileSystemEntityType.directory) {
+      throw FileSystemException(
+        'Downloaded staging directory is missing or not a real directory',
+        directoryPath,
+      );
+    }
+    var fileCount = 0;
+    var totalBytes = 0;
+    await for (final entity
+        in Directory(directoryPath).list(recursive: true, followLinks: false)) {
+      if (entity is Link) {
+        throw FileSystemException(
+          'Downloaded staging directory contains a symbolic link',
+          entity.path,
+        );
+      }
+      if (entity is File) {
+        final stat = await entity.stat();
+        if (stat.type != FileSystemEntityType.file) {
+          throw FileSystemException(
+            'Downloaded staging directory contains an unsupported entry',
+            entity.path,
+          );
+        }
+        fileCount++;
+        totalBytes += stat.size;
+      } else if (entity is! Directory) {
+        throw FileSystemException(
+          'Downloaded staging directory contains an unsupported entry',
+          entity.path,
+        );
+      }
+    }
+    return IosDownloadedDirectoryStats(
+      fileCount: fileCount,
+      totalBytes: totalBytes,
+    );
   }
 
   static Future<void> _validateDownloadStaging(
@@ -2161,6 +2593,38 @@ class IosTransferStorage {
       throw IosFileDeleteException(
         error.code,
         error.message ?? 'Unable to inspect downloaded file',
+        details: error.details,
+      );
+    } on MissingPluginException {
+      throw const IosFileDeleteException(
+        'unavailable',
+        'The iOS managed download service is unavailable',
+      );
+    }
+  }
+
+  static Future<IosFileIdentity?> statDownloadedDirectory(String name) async {
+    final debugStat = _debugStatDownloadedDirectory;
+    if (debugStat != null) return debugStat(name);
+    if (!Platform.isIOS) return null;
+    try {
+      final result = await _filesChannel.invokeMapMethod<String, dynamic>(
+        'statDownloadedDirectory',
+        {'name': name},
+      );
+      final status = result?['status'];
+      if (status == 'missing' || status == 'non_directory') return null;
+      if (status != 'ok') {
+        throw const IosFileDeleteException(
+          'stat_failed',
+          'The iOS native service returned an unknown stat status',
+        );
+      }
+      return IosFileIdentity.tryParse(result);
+    } on PlatformException catch (error) {
+      throw IosFileDeleteException(
+        error.code,
+        error.message ?? 'Unable to inspect downloaded directory',
         details: error.details,
       );
     } on MissingPluginException {
@@ -2399,7 +2863,8 @@ class IosTransferStorage {
           uploadStagingMaxAge.inMilliseconds;
       final directoriesToCheck = <String>{};
       var removed = 0;
-      await for (final entity in root.list(recursive: true, followLinks: false)) {
+      await for (final entity
+          in root.list(recursive: true, followLinks: false)) {
         if (entity is Directory) {
           try {
             final stat = await entity.stat();
@@ -2757,9 +3222,8 @@ Future<int> dispatchIosDownloadBatch<T>(
           'Download dispatch outcome unknown for job $jobId; keeping staging: $error',
         );
       } else {
-        final cause = error is IosTransferDispatchUnknownException
-            ? error.cause
-            : error;
+        final cause =
+            error is IosTransferDispatchUnknownException ? error.cause : error;
         onError(job, cause);
         queue.markDispatchRejected(sessionGeneration, rustRound, jobId);
         jobController.unregisterTransferConflictJob(jobId);
@@ -2949,6 +3413,7 @@ class _IosTransferRow extends StatelessWidget {
     final eta = formatIosTransferEta(record.etaSeconds);
     final showCompletedActions = record.status == IosTransferStatus.done &&
         !isUpload &&
+        !record.isDirectory &&
         record.readyPath != null;
 
     return Container(
@@ -3081,6 +3546,30 @@ class _IosTransferRow extends StatelessWidget {
                 ),
             ],
           ),
+          if (record.warning != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 3),
+              child: Text(
+                '注意：${record.warning}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.orangeAccent,
+                  fontSize: 10,
+                ),
+              ),
+            ),
+          if (record.status == IosTransferStatus.done &&
+              !isUpload &&
+              record.isDirectory &&
+              record.readyPath != null)
+            const Padding(
+              padding: EdgeInsets.only(top: 3),
+              child: Text(
+                '目录已在「文件」App 的 RustDeskDownloads 中',
+                style: TextStyle(color: Colors.white54, fontSize: 10),
+              ),
+            ),
           if (showCompletedActions)
             Align(
               alignment: Alignment.centerRight,

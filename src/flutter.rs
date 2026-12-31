@@ -1067,6 +1067,12 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn update_empty_dirs(&self, res: ReadEmptyDirsResponse) {
+        let round = self.connection_round.load(Ordering::SeqCst);
+        self.update_empty_dirs_with_round(round, res);
+    }
+
+    fn update_empty_dirs_with_round(&self, round: u32, res: ReadEmptyDirsResponse) {
+        let round = round.to_string();
         self.push_event(
             "empty_dirs",
             &[
@@ -1075,6 +1081,7 @@ impl InvokeUiSession for FlutterHandler {
                     "value",
                     &crate::common::make_empty_dirs_response_to_json(&res),
                 ),
+                ("round", &round),
             ],
             &[],
         );

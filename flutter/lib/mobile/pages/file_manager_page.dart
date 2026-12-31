@@ -13,6 +13,7 @@ import 'package:toggle_switch/toggle_switch.dart';
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
+import '../../models/ios_directory_io.dart';
 import '../../models/ios_file_sort.dart';
 import '../../models/ios_file_sort_preferences.dart';
 import '../../models/ios_managed_paths.dart';
@@ -24,6 +25,7 @@ typedef _IosTransferSource = ({
   String name,
   int size,
   bool isDirectory,
+  int entryType,
 });
 
 enum IosManagedDeleteHandling { notManaged, handled, deleted }
@@ -446,6 +448,7 @@ class _FileManagerPageState extends State<FileManagerPage>
             name: entry.name,
             size: entry.size,
             isDirectory: entry.isDirectory,
+            entryType: entry.entryType,
           ),
         )
         .toList(growable: false);
@@ -683,7 +686,7 @@ class _FileManagerPageState extends State<FileManagerPage>
           entryPath: entry.path,
         )) {
       if (mounted) {
-        showToast('受管下载目录仅支持逐个安全删除其中的普通文件');
+        showToast('受管下载目录仅支持逐个安全删除其中的普通文件；目录请在「文件」App 中管理');
       }
       return IosManagedDeleteHandling.handled;
     }
@@ -889,24 +892,10 @@ class _FileManagerPageState extends State<FileManagerPage>
       showToast('请先在电脑目录选择文件');
       return;
     }
-    if (selected.any((source) => source.isDirectory)) {
-      await showDialog<void>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('目录下载暂不可用'),
-          content: const Text(
-            '目录下载将在下一阶段通过独立暂存与原子发布接入。'
-            '为避免覆盖已有文件，本版暂不下载目录；'
-            '仍可单独选择文件下载到 iPhone。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('知道了'),
-            ),
-          ],
-        ),
-      );
+    if (selected.any(
+      (source) => isIosFileDirectoryLinkEntryType(source.entryType),
+    )) {
+      showToast('不支持下载符号链接目录');
       return;
     }
     late final Directory downloads;
@@ -957,16 +946,40 @@ class _FileManagerPageState extends State<FileManagerPage>
     final epoch = gFFI.ffiModel.iosReconnectEpoch;
     final startRustRound = gFFI.ffiModel.rustConnectionRound;
     final queue = iosTransferQueue;
+    bool canContinue() =>
+        !gFFI.closed &&
+        gFFI.sessionGeneration == sessionGen &&
+        gFFI.ffiModel.iosReconnectEpoch == epoch &&
+        gFFI.ffiModel.rustConnectionRound == startRustRound &&
+        gFFI.ffiModel.permissions['file'] != false;
     final jobs = <({_IosTransferSource source, int jobId, String target})>[];
+    String? firstWarning;
     for (var index = 0; index < validSources.length; index++) {
       final source = validSources[index];
       final entry = Entry()
         ..name = source.name
         ..path = source.path
         ..size = source.size
-        ..entryType = source.isDirectory ? 0 : 4;
+        ..entryType = source.entryType;
       final target = PathUtil.join(destination, source.name, isWindows);
       final jobId = _jobController.addTransferJob(entry, false);
+      String? warning;
+      var blocked = false;
+      if (source.isDirectory) {
+        final preparation = await prepareIosUploadEmptyDirectories(
+          localRootPath: source.path,
+          destinationDirectoryPath: destination,
+          directoryName: source.name,
+          remoteIsWindows: isWindows,
+          includeHidden: showHidden,
+          createDirectory: (remotePath) =>
+              _jobController.createIosRemoteDirectory(remotePath),
+          canContinue: canContinue,
+        );
+        warning = preparation.errorSummary;
+        blocked = !preparation.canProceed;
+        if (warning != null) firstWarning ??= warning;
+      }
       if (replaceJobId != null && index == 0) {
         queue.removeRecord(replaceJobId);
       }
@@ -979,10 +992,19 @@ class _FileManagerPageState extends State<FileManagerPage>
         batchId: batchId,
         destination: destination,
         isDirectory: source.isDirectory,
+        entryType: entry.entryType,
         totalBytes: source.size,
+        warning: warning,
         sessionGeneration: sessionGen,
         rustRound: startRustRound,
       );
+      if (blocked) {
+        _jobController.updateJobStatus(
+          jobId,
+          error: warning ?? '准备上传目录失败',
+        );
+        continue;
+      }
       jobs.add((source: source, jobId: jobId, target: target));
     }
     _jobController
@@ -993,7 +1015,8 @@ class _FileManagerPageState extends State<FileManagerPage>
         if (gFFI.closed ||
             gFFI.sessionGeneration != sessionGen ||
             gFFI.ffiModel.iosReconnectEpoch != epoch ||
-            gFFI.ffiModel.rustConnectionRound != startRustRound) {
+            gFFI.ffiModel.rustConnectionRound != startRustRound ||
+            gFFI.ffiModel.permissions['file'] == false) {
           throw StateError('会话或连接已变更');
         }
         final dispatched = await queue.dispatchJobAccepted(
@@ -1027,7 +1050,15 @@ class _FileManagerPageState extends State<FileManagerPage>
       }
     }
     if (mounted) {
-      showToast(started > 0 ? '已开始发送 $started 个文件' : '发送失败');
+      if (started > 0) {
+        showToast(
+          firstWarning == null
+              ? '已开始发送 $started 个项目'
+              : '已开始发送 $started 个项目；$firstWarning',
+        );
+      } else {
+        showToast(firstWarning ?? '发送失败');
+      }
     }
   }
 
@@ -1039,6 +1070,8 @@ class _FileManagerPageState extends State<FileManagerPage>
     final sessionGen = gFFI.sessionGeneration;
     final epoch = gFFI.ffiModel.iosReconnectEpoch;
     final startRustRound = gFFI.ffiModel.rustConnectionRound;
+    final isRemoteWindows = model.remoteController.options.value.isWindows;
+    final showHidden = model.remoteController.options.value.showHidden;
     final queue = iosTransferQueue;
     final jobs = <({
       _IosTransferSource source,
@@ -1047,6 +1080,7 @@ class _FileManagerPageState extends State<FileManagerPage>
       String temporaryPath,
     })>[];
     var prepareFailed = 0;
+    String? firstWarning;
     for (var index = 0; index < sources.length; index++) {
       final source = sources[index];
       if (source.path.isEmpty) continue;
@@ -1054,14 +1088,38 @@ class _FileManagerPageState extends State<FileManagerPage>
         ..name = source.name
         ..path = source.path
         ..size = source.size
-        ..entryType = source.isDirectory ? 0 : 4;
+        ..entryType = source.entryType;
+      if (isIosFileDirectoryLinkEntryType(source.entryType)) {
+        prepareFailed++;
+        firstWarning ??= '不支持下载符号链接目录';
+        continue;
+      }
       final jobId = _jobController.addTransferJob(entry, true);
+      IosDownloadDestination? prepared;
       try {
+        prepared = await IosTransferStorage.prepareDownload(
+          jobId,
+          source.name,
+          isDirectory: source.isDirectory,
+        );
+        final destination = prepared;
+        String? warning;
         if (source.isDirectory) {
-          throw UnsupportedError('目录下载暂不可用');
+          final preparation = await readAndPrepareIosDownloadDirectories(
+            sourceRoot: source.path,
+            sourceIsWindows: isRemoteWindows,
+            stagingRoot: destination.temporaryPath,
+            readEmptyDirs: () async {
+              final dirs = await model.remoteController.fileFetcher
+                  .readEmptyDirs(source.path, false, showHidden);
+              return dirs.map((dir) => dir.path).toList(growable: false);
+            },
+            createDirectory:
+                IosTransferStorage.prepareDownloadStagingSubdirectory,
+          );
+          warning = preparation.warning;
+          if (warning != null) firstWarning ??= warning;
         }
-        final destination =
-            await IosTransferStorage.prepareDownload(jobId, source.name);
         final fileName = destination.fileName;
         final targetPath = destination.targetPath;
         final temporaryPath = destination.temporaryPath;
@@ -1078,6 +1136,8 @@ class _FileManagerPageState extends State<FileManagerPage>
           totalBytes: source.size,
           temporaryPath: temporaryPath,
           isDirectory: source.isDirectory,
+          entryType: entry.entryType,
+          warning: warning,
           sessionGeneration: sessionGen,
           rustRound: startRustRound,
         );
@@ -1110,13 +1170,18 @@ class _FileManagerPageState extends State<FileManagerPage>
           ),
         );
       } catch (error) {
+        if (prepared != null) {
+          await IosTransferStorage.discardDownloadStaging(
+            prepared.temporaryPath,
+          );
+        }
         prepareFailed++;
         debugPrint('Failed to prepare download ${source.name}: $error');
         _jobController.updateJobStatus(
           jobId,
           error: source.isDirectory
-              ? '目录下载暂不可用；将在下一阶段通过独立暂存与原子发布接入'
-              : '准备下载目录失败：$error',
+              ? '准备下载目录失败：$error'
+              : '准备下载文件失败：$error',
         );
       }
     }
@@ -1144,7 +1209,7 @@ class _FileManagerPageState extends State<FileManagerPage>
           path: job.source.path,
           to: job.temporaryPath,
           fileNum: 0,
-          includeHidden: false,
+          includeHidden: showHidden,
           isRemote: true,
           expectedRound: startRustRound,
           maxBytes: -1,
@@ -1160,9 +1225,13 @@ class _FileManagerPageState extends State<FileManagerPage>
     );
     if (mounted) {
       if (prepareFailed > 0 && started == 0) {
-        showToast('下载失败');
+        showToast(firstWarning ?? '下载失败');
       } else if (started > 0) {
-        showToast('已开始下载 $started 个文件到 RustDeskDownloads');
+        showToast(
+          firstWarning == null
+              ? '已开始下载 $started 个项目到 RustDeskDownloads'
+              : '已开始下载 $started 个项目；$firstWarning',
+        );
       }
     }
   }
@@ -1174,6 +1243,7 @@ class _FileManagerPageState extends State<FileManagerPage>
       name: record.fileName,
       size: record.totalBytes,
       isDirectory: record.isDirectory,
+      entryType: record.entryType,
     );
     if (record.direction == IosTransferDirection.upload) {
       final destination = record.destination;

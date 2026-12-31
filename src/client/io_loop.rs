@@ -1945,7 +1945,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::FileResponse(fr)) => {
                     match fr.union {
                         Some(file_response::Union::EmptyDirs(res)) => {
-                            self.handler.update_empty_dirs(res);
+                            self.handler.update_empty_dirs_with_round(self.round, res);
                         }
                         Some(file_response::Union::Dir(fd)) => {
                             if !self.is_round_current() {

@@ -12,6 +12,7 @@ import 'package:flutter_hbb/web/dummy.dart'
     if (dart.library.html) 'package:flutter_hbb/web/web_unique.dart';
 
 import '../consts.dart';
+import 'ios_directory_io.dart';
 import 'ios_download_jobs.dart';
 import 'ios_file_sort.dart';
 import 'ios_managed_paths.dart';
@@ -110,7 +111,7 @@ class FileModel {
   }
 
   Future<void> onReady() async {
-    fileFetcher.beginRemoteSession(resetRound: true);
+    fileFetcher.beginRemoteSession(preserveConfirmedRound: true);
     await evtLoop.onReady();
     if (!isWeb) await localController.onReady();
     await remoteController.onReady();
@@ -155,7 +156,12 @@ class FileModel {
   }
 
   void receiveEmptyDirs(Map<String, dynamic> evt) {
-    fileFetcher.tryCompleteEmptyDirsTask(evt['value'], evt['is_local']);
+    final round = int.tryParse(evt['round']?.toString() ?? '');
+    fileFetcher.tryCompleteEmptyDirsTask(
+      evt['value'],
+      evt['is_local'],
+      connectionRound: round,
+    );
   }
 
   // This method fixes a deadlock that occurred when the previous code directly
@@ -674,8 +680,7 @@ class FileController {
       }
       if (_pendingDirectoryRequests == 0 &&
           _directoryRequestIdleWaiters.isNotEmpty) {
-        final waiters =
-            List<Completer<void>>.of(_directoryRequestIdleWaiters);
+        final waiters = List<Completer<void>>.of(_directoryRequestIdleWaiters);
         _directoryRequestIdleWaiters.clear();
         for (final waiter in waiters) {
           if (!waiter.isCompleted) waiter.complete();
@@ -751,6 +756,7 @@ class FileController {
           }
           job.totalSize = totalSize;
           job.fileCount = fileCount;
+          job.hasTransferEstimate = true;
           debugPrint("update receive details: ${fd.path}");
           jobController.jobTable.refresh();
         }
@@ -1225,6 +1231,32 @@ class IosTransferCancelTarget {
   final int rustRound;
 }
 
+class _IosDirectoryCreateOutcome {
+  const _IosDirectoryCreateOutcome.confirmed()
+      : succeeded = true,
+        timedOut = false,
+        error = null;
+
+  const _IosDirectoryCreateOutcome.failed(this.error)
+      : succeeded = false,
+        timedOut = false;
+
+  const _IosDirectoryCreateOutcome.timedOut()
+      : succeeded = false,
+        timedOut = true,
+        error = null;
+
+  final bool succeeded;
+  final bool timedOut;
+  final String? error;
+}
+
+class _IosDirectoryCreateWaiter {
+  final Completer<_IosDirectoryCreateOutcome> completer =
+      Completer<_IosDirectoryCreateOutcome>();
+  Timer? timer;
+}
+
 class JobController {
   @visibleForTesting
   static bool debugForceIosRestoreGuard = false;
@@ -1263,6 +1295,86 @@ class JobController {
   final Map<int, Future<void>> _actIdTails = {};
   final Map<String, int> _actIdPendingCancels = {};
   final Set<String> _cancelledActIds = {};
+  final Map<int, _IosDirectoryCreateWaiter> _iosDirectoryCreateWaiters = {};
+
+  Future<void> createIosRemoteDirectory(
+    String path, {
+    bool isRemote = true,
+    Duration timeout = const Duration(seconds: 10),
+    Future<void> Function(int actId)? send,
+  }) async {
+    final actId = jobID.next();
+    final waiter = _registerIosDirectoryCreateWaiter(actId, timeout);
+    Future<void> submission;
+    try {
+      submission = send != null
+          ? send(actId)
+          : bind.sessionCreateDir(
+              sessionId: sessionId,
+              actId: actId,
+              path: path,
+              isRemote: isRemote,
+            );
+    } catch (error) {
+      _settleIosDirectoryCreateWaiter(
+        actId,
+        _IosDirectoryCreateOutcome.failed('提交目录创建请求失败：$error'),
+      );
+      submission = Future<void>.value();
+    }
+    unawaited(
+      submission.then<void>(
+        (_) {},
+        onError: (Object error, StackTrace stackTrace) {
+          _settleIosDirectoryCreateWaiter(
+            actId,
+            _IosDirectoryCreateOutcome.failed('提交目录创建请求失败：$error'),
+          );
+        },
+      ),
+    );
+    final outcome = await waiter;
+    if (outcome.timedOut) {
+      throw const IosDirectoryCreateException(
+        '等待远端目录创建结果超时，远端是否创建未确认',
+        timedOut: true,
+      );
+    }
+    if (!outcome.succeeded) {
+      throw IosDirectoryCreateException(
+        '远端创建目录失败：${outcome.error ?? '未知错误'}',
+      );
+    }
+  }
+
+  Future<_IosDirectoryCreateOutcome> _registerIosDirectoryCreateWaiter(
+    int actId,
+    Duration timeout,
+  ) {
+    final waiter = _IosDirectoryCreateWaiter();
+    _iosDirectoryCreateWaiters[actId] = waiter;
+    waiter.timer = Timer(timeout, () {
+      if (!identical(_iosDirectoryCreateWaiters[actId], waiter)) return;
+      _iosDirectoryCreateWaiters.remove(actId);
+      if (!waiter.completer.isCompleted) {
+        waiter.completer.complete(const _IosDirectoryCreateOutcome.timedOut());
+      }
+    });
+    return waiter.completer.future;
+  }
+
+  bool _settleIosDirectoryCreateWaiter(
+    int actId,
+    _IosDirectoryCreateOutcome outcome,
+  ) {
+    final waiter = _iosDirectoryCreateWaiters.remove(actId);
+    if (waiter == null) return false;
+    waiter.timer?.cancel();
+    if (!waiter.completer.isCompleted) {
+      waiter.completer.complete(outcome);
+    }
+    return true;
+  }
 
   String _actIdCancelKey(int actId, int? generation, int? round) =>
       '${generation ?? -1}:${round ?? -1}:$actId';
@@ -1370,7 +1482,8 @@ class JobController {
     }
   }
 
-  void unregisterIosTransferTerminalListener(void Function(int jobId) listener) {
+  void unregisterIosTransferTerminalListener(
+      void Function(int jobId) listener) {
     _iosTransferTerminalListeners.remove(listener);
   }
 
@@ -1466,8 +1579,8 @@ class JobController {
     if (id == null || round == null) return;
     var acknowledged = false;
     var rejected = false;
-    for (final coordinator
-        in List<IosTransferCancelCoordinator>.of(_iosTransferCancelCoordinators)) {
+    for (final coordinator in List<IosTransferCancelCoordinator>.of(
+        _iosTransferCancelCoordinators)) {
       if (coordinator.onTransferCancelAck(id, round)) {
         acknowledged = true;
       } else if (coordinator.tracksTransferCancelAck(id)) {
@@ -1565,6 +1678,12 @@ class JobController {
     try {
       id = int.parse(evt['id']);
     } catch (_) {}
+    if (id >= 0) {
+      _settleIosDirectoryCreateWaiter(
+        id,
+        const _IosDirectoryCreateOutcome.confirmed(),
+      );
+    }
     final jobIndex = getJob(id);
     if (jobIndex == -1) {
       unregisterTransferConflictJob(id);
@@ -1616,6 +1735,10 @@ class JobController {
       debugPrint("Ignore job error with invalid id: $evt");
       return;
     }
+    _settleIosDirectoryCreateWaiter(
+      id,
+      _IosDirectoryCreateOutcome.failed(err),
+    );
     int jobIndex = getJob(id);
     if (jobIndex != -1) {
       final job = jobTable[jobIndex];
@@ -1789,8 +1912,7 @@ class JobController {
       currJobId = JobController.jobID.next();
     }
 
-    final guardedIosRestore =
-        isRemote && (isIOS || debugForceIosRestoreGuard);
+    final guardedIosRestore = isRemote && (isIOS || debugForceIosRestoreGuard);
     String? restoreStagingRoot;
     if (guardedIosRestore) {
       String? blockReason;
@@ -1878,7 +2000,8 @@ class JobController {
         try {
           await restoreCancelJob(actId: currJobId);
         } catch (e) {
-          debugPrint('Failed to cancel unregistered restore job $currJobId: $e');
+          debugPrint(
+              'Failed to cancel unregistered restore job $currJobId: $e');
         }
         return;
       }
@@ -1997,6 +2120,7 @@ class JobController {
       final job = jobTable[jobIndex];
       job.fileCount = num_entries;
       job.totalSize = total_size.toInt();
+      job.hasTransferEstimate = true;
       jobTable.refresh();
     }
     debugPrint("update folder files: $info");
@@ -2009,6 +2133,12 @@ class JobController {
     _transferConflictRememberOverrideConfirm = null;
     _cancelledActIds.clear();
     _actIdPendingCancels.clear();
+    for (final actId in _iosDirectoryCreateWaiters.keys.toList()) {
+      _settleIosDirectoryCreateWaiter(
+        actId,
+        const _IosDirectoryCreateOutcome.failed('会话已结束'),
+      );
+    }
     jobResultListener.clear();
   }
 }
@@ -2064,6 +2194,25 @@ class _RemoteReadTask {
   _RemoteReadTask(this.includeHidden, this.round, this.connectionRound);
 }
 
+class _RemoteEmptyDirsTask {
+  final bool includeHidden;
+  final int round;
+  final int connectionRound;
+  final bool awaitingConnectionRound;
+  final Completer<List<FileDirectory>> completer =
+      Completer<List<FileDirectory>>();
+  final Completer<void> released = Completer<void>();
+  Timer? timer;
+  bool awaitingLateResponse = false;
+
+  _RemoteEmptyDirsTask(
+    this.includeHidden,
+    this.round,
+    this.connectionRound,
+    this.awaitingConnectionRound,
+  );
+}
+
 class RemoteHomeRead {
   const RemoteHomeRead({
     required this.home,
@@ -2079,21 +2228,38 @@ class RemoteHomeRead {
 class FileFetcher {
   // Map<String,Completer<FileDirectory>> localTasks = {}; // now we only use read local dir sync
   final Map<String, _RemoteReadTask> _remoteReadTasks = {};
-  Map<String, Completer<List<FileDirectory>>> remoteEmptyDirsTasks = {};
+  final Map<String, _RemoteEmptyDirsTask> _remoteEmptyDirsTasks = {};
   Map<int, Completer<FileDirectory>> readRecursiveTasks = {};
   int _remoteSessionGeneration = 0;
   int _connectionRound = 0;
+  bool _connectionRoundConfirmed = false;
 
   final GetSessionID getSessionID;
   final ReadRemoteDirectory _readRemoteDirectory;
+  late final Future<void> Function(String path, bool includeHidden)
+      _sendRemoteReadEmptyDirs;
+  final Duration _remoteEmptyDirsTimeout;
   SessionID get sessionId => getSessionID();
 
-  FileFetcher(this.getSessionID, {ReadRemoteDirectory? readRemoteDirectory})
-      : _readRemoteDirectory = readRemoteDirectory ??
+  FileFetcher(
+    this.getSessionID, {
+    ReadRemoteDirectory? readRemoteDirectory,
+    Future<void> Function(String path, bool includeHidden)?
+        sendRemoteReadEmptyDirs,
+    Duration remoteEmptyDirsTimeout = const Duration(seconds: 2),
+  })  : _readRemoteDirectory = readRemoteDirectory ??
             ((sessionId, path, includeHidden) => bind.sessionReadRemoteDir(
                 sessionId: sessionId,
                 path: path,
-                includeHidden: includeHidden));
+                includeHidden: includeHidden)),
+        _remoteEmptyDirsTimeout = remoteEmptyDirsTimeout {
+    _sendRemoteReadEmptyDirs = sendRemoteReadEmptyDirs ??
+        ((path, includeHidden) => bind.sessionReadRemoteEmptyDirsRecursiveSync(
+              sessionId: sessionId,
+              path: path,
+              includeHidden: includeHidden,
+            ));
+  }
 
   bool hasPendingRemoteRead(String path) => _remoteReadTasks.containsKey(path);
 
@@ -2103,10 +2269,16 @@ class FileFetcher {
           hasPendingRemoteRead("") &&
           !hasPendingRemoteRead(path));
 
-  void beginRemoteSession({bool resetRound = false}) {
+  void beginRemoteSession({
+    bool resetRound = false,
+    bool preserveConfirmedRound = false,
+  }) {
     _remoteSessionGeneration++;
     if (resetRound) {
       _connectionRound = 0;
+      _connectionRoundConfirmed = false;
+    } else if (!preserveConfirmedRound) {
+      _connectionRoundConfirmed = false;
     }
     final pendingTasks = _remoteReadTasks.entries.toList(growable: false);
     for (final entry in pendingTasks) {
@@ -2114,10 +2286,29 @@ class FileFetcher {
       if (!_removeRemoteReadTask(entry.key, task)) continue;
       task.completer.completeError(StateError(_kRemoteSessionChangedError));
     }
+    final pendingEmptyDirs =
+        _remoteEmptyDirsTasks.entries.toList(growable: false);
+    for (final entry in pendingEmptyDirs) {
+      final task = entry.value;
+      if (!_removeRemoteEmptyDirsTask(entry.key, task)) continue;
+      if (!task.completer.isCompleted) {
+        task.completer.completeError(StateError(_kRemoteSessionChangedError));
+      }
+    }
   }
 
   void setConnectionRound(int round) {
+    if (round <= 0) return;
     _connectionRound = round;
+    _connectionRoundConfirmed = true;
+    final lateTasks = _remoteEmptyDirsTasks.entries
+        .where((entry) =>
+            entry.value.awaitingLateResponse &&
+            entry.value.connectionRound != round)
+        .toList(growable: false);
+    for (final entry in lateTasks) {
+      _removeRemoteEmptyDirsTask(entry.key, entry.value);
+    }
   }
 
   bool isStaleResponse(int? round) =>
@@ -2161,21 +2352,54 @@ class FileFetcher {
   }
 
   Future<List<FileDirectory>> registerReadEmptyDirsTask(
-      bool isLocal, String path) {
-    // final jobs = isLocal?localJobs:remoteJobs; // maybe we will use read local dir async later
-    final tasks = remoteEmptyDirsTasks; // bypass now
-    if (tasks.containsKey(path)) {
+    bool isLocal,
+    String path, {
+    bool includeHidden = false,
+  }) {
+    return _registerRemoteEmptyDirsTask(path, includeHidden);
+  }
+
+  Future<List<FileDirectory>> _registerRemoteEmptyDirsTask(
+    String path,
+    bool includeHidden,
+  ) {
+    if (_remoteEmptyDirsTasks.containsKey(path)) {
       throw "Failed to registerReadEmptyDirsTask, already have same read job";
     }
-    final c = Completer<List<FileDirectory>>();
-    tasks[path] = c;
-
-    Timer(Duration(seconds: 2), () {
-      tasks.remove(path);
-      if (c.isCompleted) return;
-      c.completeError("Failed to read empty dirs, timeout");
+    final task = _RemoteEmptyDirsTask(
+      includeHidden,
+      _remoteSessionGeneration,
+      _connectionRound,
+      !_connectionRoundConfirmed,
+    );
+    _remoteEmptyDirsTasks[path] = task;
+    task.timer = Timer(_remoteEmptyDirsTimeout, () {
+      if (!identical(_remoteEmptyDirsTasks[path], task)) return;
+      task.awaitingLateResponse = true;
+      task.timer = null;
+      if (!task.completer.isCompleted) {
+        task.completer.completeError("Failed to read empty dirs, timeout");
+      }
+      if (!task.released.isCompleted) {
+        task.released.complete();
+      }
     });
-    return c.future;
+    final future = task.completer.future;
+    unawaited(future.then<void>((_) {}, onError: (Object _) {}));
+    return future;
+  }
+
+  bool _removeRemoteEmptyDirsTask(
+    String path,
+    _RemoteEmptyDirsTask task,
+  ) {
+    if (!identical(_remoteEmptyDirsTasks[path], task)) return false;
+    _remoteEmptyDirsTasks.remove(path);
+    task.timer?.cancel();
+    if (!task.released.isCompleted) {
+      task.released.complete();
+    }
+    return true;
   }
 
   Future<FileDirectory> registerReadRecursiveTask(int actID) {
@@ -2194,20 +2418,39 @@ class FileFetcher {
     return c.future;
   }
 
-  tryCompleteEmptyDirsTask(String? msg, String? isLocalStr) {
+  tryCompleteEmptyDirsTask(
+    String? msg,
+    String? isLocalStr, {
+    int? connectionRound,
+  }) {
     if (msg == null || isLocalStr == null) return;
-    late final Map<String, Completer<List<FileDirectory>>> tasks;
     try {
       final map = jsonDecode(msg);
       final String path = map["path"];
+      final task = _remoteEmptyDirsTasks[path];
+      if (task == null) return;
+      if (task.round != _remoteSessionGeneration) {
+        _removeRemoteEmptyDirsTask(path, task);
+        return;
+      }
+      if (connectionRound == null ||
+          !_connectionRoundConfirmed ||
+          connectionRound != _connectionRound ||
+          (task.connectionRound != connectionRound &&
+              !task.awaitingConnectionRound)) {
+        return;
+      }
+      if (task.awaitingLateResponse) {
+        _removeRemoteEmptyDirsTask(path, task);
+        return;
+      }
       final List<dynamic> fdJsons = map["empty_dirs"];
       final List<FileDirectory> fds =
           fdJsons.map((fdJson) => FileDirectory.fromJson(fdJson)).toList();
-
-      tasks = remoteEmptyDirsTasks;
-      final completer = tasks.remove(path);
-
-      completer?.complete(fds);
+      if (!_removeRemoteEmptyDirsTask(path, task)) return;
+      if (!task.completer.isCompleted) {
+        task.completer.complete(fds);
+      }
     } catch (e) {
       debugPrint("tryCompleteJob err: $e");
     }
@@ -2268,9 +2511,43 @@ class FileFetcher {
             fdJsons.map((fdJson) => FileDirectory.fromJson(fdJson)).toList();
         return fds;
       } else {
-        await bind.sessionReadRemoteEmptyDirsRecursiveSync(
-            sessionId: sessionId, path: path, includeHidden: showHidden);
-        return registerReadEmptyDirsTask(isLocal, path);
+        while (true) {
+          final generation = _remoteSessionGeneration;
+          final pending = _remoteEmptyDirsTasks[path];
+          if (pending != null) {
+            if (pending.awaitingLateResponse) {
+              throw StateError(
+                'Remote empty directory read for $path is waiting for a late '
+                'response from a timed out request',
+              );
+            }
+            if (pending.includeHidden == showHidden) {
+              return pending.completer.future;
+            }
+            await pending.released.future;
+            if (generation != _remoteSessionGeneration) {
+              throw StateError(_kRemoteSessionChangedError);
+            }
+            continue;
+          }
+          final taskFuture = _registerRemoteEmptyDirsTask(path, showHidden);
+          final task = _remoteEmptyDirsTasks[path];
+          if (task == null) {
+            throw StateError('Failed to register remote empty dirs task');
+          }
+          unawaited(
+            Future<void>.sync(
+              () => _sendRemoteReadEmptyDirs(path, showHidden),
+            ).catchError((Object error, StackTrace stackTrace) {
+              if (task.awaitingLateResponse) return;
+              if (_removeRemoteEmptyDirsTask(path, task) &&
+                  !task.completer.isCompleted) {
+                task.completer.completeError(error, stackTrace);
+              }
+            }),
+          );
+          return taskFuture;
+        }
       }
     } catch (e) {
       return Future.error(e);
@@ -2489,6 +2766,7 @@ class JobProgress {
   var finishedSize = 0;
   var totalSize = 0;
   var fileCount = 0;
+  var hasTransferEstimate = false;
   // [isRemote == true] means [remote -> local]
   // var isRemote = false;
   // to-do use enum
@@ -2516,6 +2794,7 @@ class JobProgress {
     jobName = "";
     fileName = "";
     fileCount = 0;
+    hasTransferEstimate = false;
     remote = "";
     to = "";
     err = "";
