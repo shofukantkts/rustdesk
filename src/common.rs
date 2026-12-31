@@ -204,6 +204,7 @@ impl PublicIpv6Cache {
             completed: false,
         };
         tokio::spawn(async move {
+            let mut guard = guard;
             cache.run_probe(generation).await;
             guard.completed = true;
         });
