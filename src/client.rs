@@ -1064,8 +1064,16 @@ impl Client {
                                 if s.connect(addr).await.is_ok() {
                                     connect_futures.push(
                                         async move {
+                                            // Avoid stalling for the full 18s CONNECT_TIMEOUT on iOS
+                                            // when a RelayResponse IPv6 punch misses a packet (e.g.
+                                            // cellular NAT transition with no hbbr relay deployed).
+                                            let ipv6_timeout = if cfg!(target_os = "ios") {
+                                                3000
+                                            } else {
+                                                CONNECT_TIMEOUT
+                                            };
                                             let (conn, kcp, typ) =
-                                                udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).await?;
+                                                udp_nat_connect(s, "IPv6", ipv6_timeout).await?;
                                             Ok((conn, kcp, typ, true))
                                         }
                                         .boxed(),
@@ -1155,7 +1163,12 @@ impl Client {
                             webrtc_guard = Some(OffererGuard::new(webrtc.clone()));
                             let mut raced = webrtc;
                             let webrtc_fut = async move {
-                                raced.wait_connected(CONNECT_TIMEOUT).await?;
+                                let webrtc_timeout = if cfg!(target_os = "ios") {
+                                    3000u64.max(Self::relay_fallback_delay_ms())
+                                } else {
+                                    CONNECT_TIMEOUT
+                                };
+                                raced.wait_connected(webrtc_timeout).await?;
                                 // Resolve relayed-ness here, not from the label: WebRTC is only a
                                 // P2P path when ICE nominated a non-TURN pair, and the race has to
                                 // know which it got. Committing a TURN pair as if it were direct

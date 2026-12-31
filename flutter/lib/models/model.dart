@@ -4362,10 +4362,14 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('loss') && evt['loss'] != null) {
         final v = evt['loss'].toString().trim();
-        _data.loss = v.isEmpty ? null : v;
+        if (v.isNotEmpty) {
+          _data.loss = v;
+        }
       } else if (evt.containsKey('frame_loss') && evt['frame_loss'] != null) {
         final v = evt['frame_loss'].toString().trim();
-        _data.loss = v.isEmpty ? null : v;
+        if (v.isNotEmpty) {
+          _data.loss = v;
+        }
       }
       if (evt.containsKey('rx_bytes') && evt['rx_bytes'] != null) {
         final rxBytes = int.tryParse(evt['rx_bytes'].toString().trim());
