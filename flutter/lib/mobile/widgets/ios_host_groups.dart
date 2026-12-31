@@ -11,6 +11,7 @@ import 'package:image_picker/image_picker.dart';
 import '../../common.dart';
 import '../../models/ab_model.dart';
 import '../../models/platform_model.dart';
+import 'ios_linux_wallpaper_sync.dart';
 import 'ios_wallpaper_cache.dart';
 
 const String _iosHostGroupsOptionKey = 'ios-host-groups-v1';
@@ -561,6 +562,7 @@ class IosHostGroups extends ChangeNotifier {
     _replaceGroup(group.copyWith(channelBindingConfirmed: true));
     notifyListeners();
     await _persist();
+    IosLinuxWallpaperSync.instance.notifyGroupAvailable(groupId);
     return true;
   }
 
@@ -999,6 +1001,16 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
     await widget.onConnect(choice.channel.peerId, sourceAb);
   }
 
+  Future<void> _requestWallpaperRefresh(HostGroup? group) async {
+    final resolved = group ??
+        await IosHostGroups.instance.ensureGroupForPeer(
+          widget.peerId,
+          hostname: widget.hostname,
+        );
+    IosLinuxWallpaperSync.instance.requestRefreshForGroup(resolved.id);
+    if (mounted) showToast('已请求刷新壁纸');
+  }
+
   Widget _buildGroupMenu(HostGroup? group, bool grouped) {
     final count = group?.channels.length ?? 0;
     return PopupMenuButton<String>(
@@ -1012,6 +1024,8 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
           unawaited(_connect(quick: true));
         } else if (value == 'manage') {
           unawaited(_openManageSheet());
+        } else if (value == 'refresh-wallpaper') {
+          unawaited(_requestWallpaperRefresh(group));
         }
       },
       itemBuilder: (_) => [
@@ -1038,6 +1052,21 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
               ),
               const SizedBox(width: 10),
               Text(grouped ? '管理渠道' : '合并到同一主机'),
+            ],
+          ),
+        ),
+        const PopupMenuItem<String>(
+          value: 'refresh-wallpaper',
+          height: 44,
+          child: Row(
+            children: [
+              Icon(
+                Icons.refresh,
+                size: 19,
+                color: Color(0xFF60A5FA),
+              ),
+              SizedBox(width: 10),
+              Text('刷新壁纸'),
             ],
           ),
         ),
@@ -1216,12 +1245,14 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
     return ValueListenableBuilder<int>(
       valueListenable: IosWallpaperCache.instance.revision,
       builder: (context, _, __) {
-        final wallpaperFile = IosWallpaperCache.instance.fileForKeys([
+        final wallpaperFile = IosWallpaperCache.instance.fileForGroup(
           group.id,
-          ...group.channels.map((c) => c.peerId),
-          widget.peerId,
-          widget.hostname,
-        ]);
+          legacyKeys: [
+            ...group.channels.map((channel) => channel.peerId),
+            widget.peerId,
+            widget.hostname,
+          ],
+        );
         final lastChannel = group.channels
             .where((c) => c.peerId == group.lastSuccessfulPeerId)
             .cast<HostChannel?>()
@@ -1261,6 +1292,7 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
                         if (wallpaperFile != null)
                           Image.file(
                             wallpaperFile,
+                            key: ValueKey(wallpaperFile.path),
                             fit: BoxFit.cover,
                             gaplessPlayback: true,
                           )
@@ -1899,6 +1931,46 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
     setState(_reload);
   }
 
+  Future<void> _pickCustomWallpaper() async {
+    final group = IosHostGroups.instance.groupById(widget.groupId) ?? _group;
+    if (group == null) return;
+    try {
+      final picker = ImagePicker();
+      final picked = await picker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 1280,
+        imageQuality: 85,
+      );
+      if (picked == null) return;
+      final bytes = await picked.readAsBytes();
+      final saved = await IosWallpaperCache.instance.saveCustomBytes(
+        groupId: group.id,
+        bytes: bytes,
+        name: picked.path,
+      );
+      if (!mounted) return;
+      if (saved) {
+        showToast('已更新主机壁纸');
+        setState(_reload);
+      }
+    } catch (error) {
+      debugPrint('Pick wallpaper failed: $error');
+    }
+  }
+
+  Future<void> _followLinuxWallpaper() async {
+    await IosWallpaperCache.instance.clearCustom(widget.groupId);
+    if (!mounted) return;
+    IosLinuxWallpaperSync.instance.notifyGroupAvailable(widget.groupId);
+    showToast('已改为跟随 Linux');
+    setState(_reload);
+  }
+
+  void _refreshLinuxWallpaper() {
+    IosLinuxWallpaperSync.instance.requestRefreshForGroup(widget.groupId);
+    showToast('已请求刷新壁纸');
+  }
+
   String _probeLabel(HostChannel channel) {
     final freshReal = channel.freshRealDelayMs;
     final realPart = freshReal != null ? ' · 实测 ${freshReal}ms' : '';
@@ -2121,37 +2193,44 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                         ],
                       ),
                     ),
-                    IconButton(
-                      tooltip: '设置壁纸',
+                    PopupMenuButton<String>(
+                      tooltip: '壁纸',
+                      padding: EdgeInsets.zero,
+                      color: const Color(0xFF25252D),
                       icon: const Icon(
                         Icons.wallpaper_outlined,
                         size: 20,
                         color: Colors.white70,
                       ),
-                      onPressed: () async {
-                        try {
-                          final picker = ImagePicker();
-                          final picked = await picker.pickImage(
-                            source: ImageSource.gallery,
-                            maxWidth: 1280,
-                            imageQuality: 85,
-                          );
-                          if (picked == null) return;
-                          final bytes = await picked.readAsBytes();
-                          await IosWallpaperCache.instance.saveCustomBytes(
-                            keys: [
-                              group.id,
-                              ...group.channels.map((c) => c.peerId),
-                              widget.peerId,
-                              widget.hostname,
-                            ],
-                            bytes: bytes,
-                            name: picked.path,
-                          );
-                          if (mounted) showToast('已更新主机壁纸');
-                        } catch (e) {
-                          debugPrint('Pick wallpaper failed: $e');
+                      onSelected: (value) {
+                        if (value == 'custom') {
+                          unawaited(_pickCustomWallpaper());
+                        } else if (value == 'follow-linux') {
+                          unawaited(_followLinuxWallpaper());
+                        } else if (value == 'refresh-linux') {
+                          _refreshLinuxWallpaper();
                         }
+                      },
+                      itemBuilder: (_) {
+                        final hasCustom =
+                            IosWallpaperCache.instance.hasCustomForGroup(
+                          widget.groupId,
+                        );
+                        return [
+                          const PopupMenuItem<String>(
+                            value: 'custom',
+                            child: Text('设置自定义壁纸'),
+                          ),
+                          PopupMenuItem<String>(
+                            value: 'follow-linux',
+                            enabled: hasCustom,
+                            child: const Text('跟随 Linux'),
+                          ),
+                          const PopupMenuItem<String>(
+                            value: 'refresh-linux',
+                            child: Text('刷新壁纸'),
+                          ),
+                        ];
                       },
                     ),
                     IconButton(

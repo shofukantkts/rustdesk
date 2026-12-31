@@ -16,6 +16,7 @@ import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_data_usage.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_files_transfer_sheet.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_host_groups.dart';
+import 'package:flutter_hbb/mobile/widgets/ios_linux_wallpaper_sync.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_uu_overlays.dart';
 import 'package:flutter_hbb/mobile/widgets/remote_keyboard_panel.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -168,6 +169,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _iosPipFrameBusy = false;
   ui.Image? _iosPipLastImage;
   bool _iosSensitivityPerConnection = false;
+  String? _iosWallpaperRoundToken;
+  String? _iosWallpaperActivatingToken;
   double _iosScrollSensitivity = 1.0;
   double _iosCursorSensitivity = 1.0;
   bool _iosHostChannelRecorded = false;
@@ -266,6 +269,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _iosLastReconnectEpoch = gFFI.ffiModel.iosReconnectEpoch;
       _iosLastFilesReconnectEpoch = gFFI.ffiModel.iosReconnectEpoch;
       gFFI.ffiModel.addListener(_onIosFfiModelChanged);
+      _maybeActivateIosLinuxWallpaperSync();
       _initIosNetworkMonitor();
       _iosPipChannel.setMethodCallHandler(_handleIosPipCall);
       unawaited(_initIosPip());
@@ -605,6 +609,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _maybeResetIosKeyboardOnReconnect();
     _invalidateIosFileSessionOnRoundChange();
     _recordIosHostChannel();
+    _maybeActivateIosLinuxWallpaperSync();
   }
 
   void _invalidateIosFileSessionOnRoundChange() {
@@ -623,6 +628,107 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       peerId: widget.id,
       hostname: peerInfo.hostname,
     ));
+  }
+
+  String _currentIosWallpaperRoundToken() {
+    final ffiModel = gFFI.ffiModel;
+    return '${gFFI.sessionGeneration}:${ffiModel.iosReconnectEpoch}:'
+        '${ffiModel.connectionRound}:${ffiModel.rustConnectionRound}';
+  }
+
+  bool _isIosWallpaperRoundCurrent(String token) {
+    if (!isIOS || !mounted || _iosDisposed || gFFI.closed) return false;
+    final ffiModel = gFFI.ffiModel;
+    return _currentIosWallpaperRoundToken() == token &&
+        ffiModel.isPeerInfoReadyForCurrentRound &&
+        ffiModel.isPeerLinux &&
+        ffiModel.permissions['file'] == true;
+  }
+
+  void _maybeActivateIosLinuxWallpaperSync() {
+    if (!isIOS || !mounted || _iosDisposed || gFFI.closed) return;
+    final ffiModel = gFFI.ffiModel;
+    if (!ffiModel.isPeerInfoReadyForCurrentRound ||
+        !ffiModel.isPeerLinux ||
+        ffiModel.permissions['file'] != true) {
+      final registeredToken = _iosWallpaperRoundToken;
+      if (registeredToken != null) {
+        IosLinuxWallpaperSync.instance.unregisterSession(
+          peerId: widget.id,
+          roundToken: registeredToken,
+        );
+        _iosWallpaperRoundToken = null;
+      }
+      return;
+    }
+    final token = _currentIosWallpaperRoundToken();
+    if (_iosWallpaperRoundToken == token ||
+        _iosWallpaperActivatingToken == token) {
+      return;
+    }
+    _iosWallpaperActivatingToken = token;
+    final hostname = ffiModel.pi.hostname;
+    final registeredSessionId = sessionId;
+    unawaited(() async {
+      try {
+        final group = await IosHostGroups.instance.ensureGroupForPeer(
+          widget.id,
+          hostname: hostname,
+        );
+        if (!_isIosWallpaperRoundCurrent(token) ||
+            _iosWallpaperActivatingToken != token) {
+          return;
+        }
+        final previousToken = _iosWallpaperRoundToken;
+        if (previousToken != null && previousToken != token) {
+          IosLinuxWallpaperSync.instance.unregisterSession(
+            peerId: widget.id,
+            roundToken: previousToken,
+          );
+        }
+        _iosWallpaperRoundToken = token;
+        IosLinuxWallpaperSync.instance.registerSession(
+          peerId: widget.id,
+          groupId: group.id,
+          roundToken: token,
+          fileFetcher: gFFI.fileModel.fileFetcher,
+          jobController: gFFI.fileModel.jobController,
+          sendFile: ({
+            required int jobId,
+            required String remotePath,
+            required String localPath,
+          }) =>
+              bind.sessionSendFiles(
+            sessionId: registeredSessionId,
+            actId: jobId,
+            path: remotePath,
+            to: localPath,
+            fileNum: 0,
+            includeHidden: false,
+            isRemote: true,
+            isDir: false,
+          ),
+          isCurrent: () => _isIosWallpaperRoundCurrent(token),
+          canCheck: () {
+            if (!_isIosWallpaperRoundCurrent(token)) return false;
+            final currentGroup = IosHostGroups.instance.groupById(group.id);
+            if (currentGroup == null ||
+                !currentGroup.channels
+                    .any((channel) => channel.peerId == widget.id)) {
+              return false;
+            }
+            return currentGroup.channels.length == 1 ||
+                currentGroup.channelBindingConfirmed;
+          },
+        );
+      } catch (error) {
+        debugPrint('Activate Linux wallpaper sync failed: $error');
+      } finally {
+        if (_iosWallpaperActivatingToken == token) {
+          _iosWallpaperActivatingToken = null;
+        }
+      }
+    }());
   }
 
   void _maybeResetIosKeyboardOnReconnect({bool defer = false}) {
@@ -866,6 +972,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   void dispose() {
     IosSessionRouteOwner.unregister(gFFI, route: _ownerRoute);
+    final wallpaperRoundToken = _iosWallpaperRoundToken;
+    if (wallpaperRoundToken != null) {
+      IosLinuxWallpaperSync.instance.unregisterSession(
+        peerId: widget.id,
+        roundToken: wallpaperRoundToken,
+      );
+      _iosWallpaperRoundToken = null;
+    }
     try {
       WidgetsBinding.instance.removeObserver(this);
       _iosDisposed = true;
@@ -993,6 +1107,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             true, inactive: state == AppLifecycleState.inactive);
       } else if (state == AppLifecycleState.resumed) {
         gFFI.ffiModel.onIosAppResumed();
+        _maybeActivateIosLinuxWallpaperSync();
+        IosLinuxWallpaperSync.instance.onAppResumed();
       }
     }
     if (state == AppLifecycleState.resumed) {
