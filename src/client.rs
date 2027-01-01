@@ -81,6 +81,7 @@ pub use helper::*;
 use scrap::{
     codec::Decoder,
     record::{Recorder, RecorderContext},
+    video_diag,
     CodecFormat, ImageFormat, ImageRgb, ImageTexture,
 };
 
@@ -3095,6 +3096,7 @@ pub struct VideoHandler {
     recorder: Arc<Mutex<Option<Recorder>>>,
     record: bool,
     _display: usize, // useful for debug
+    round: u32,
     fail_counter: usize,
     first_frame: bool,
 }
@@ -3111,7 +3113,7 @@ impl VideoHandler {
     }
 
     /// Create a new video handler.
-    pub fn new(format: CodecFormat, _display: usize) -> Self {
+    pub fn new(format: CodecFormat, _display: usize, round: u32) -> Self {
         let luid = Self::get_adapter_luid();
         log::info!("new video handler for display #{_display}, format: {format:?}, luid: {luid:?}");
         let rgba_format =
@@ -3120,13 +3122,18 @@ impl VideoHandler {
             } else {
                 ImageFormat::ARGB
             };
+        let mut decoder = Decoder::new(format, luid);
+        if video_diag::enabled() {
+            decoder.set_diag_context(_display, round);
+        }
         VideoHandler {
-            decoder: Decoder::new(format, luid),
+            decoder,
             rgb: ImageRgb::new(rgba_format, crate::get_dst_align_rgba()),
             texture: Default::default(),
             recorder: Default::default(),
             record: false,
             _display,
+            round,
             fail_counter: 0,
             first_frame: true,
         }
@@ -3197,6 +3204,9 @@ impl VideoHandler {
         let luid = Self::get_adapter_luid();
         let format = format.unwrap_or(self.decoder.format());
         self.decoder = Decoder::new(format, luid);
+        if video_diag::enabled() {
+            self.decoder.set_diag_context(self._display, self.round);
+        }
         self.fail_counter = 0;
         self.first_frame = true;
     }
@@ -4687,6 +4697,78 @@ pub enum MediaData {
 
 pub type MediaSender = mpsc::Sender<MediaData>;
 
+struct DecodeThreadDiag {
+    window_start: std::time::Instant,
+    frames: u64,
+    empty_wakeups: u64,
+    decode_errors: u64,
+    rebuilds: u64,
+    resets: u64,
+    discard_skips: u64,
+    decode_ms: video_diag::DiagWindow,
+}
+
+impl DecodeThreadDiag {
+    fn new() -> Self {
+        Self {
+            window_start: std::time::Instant::now(),
+            frames: 0,
+            empty_wakeups: 0,
+            decode_errors: 0,
+            rebuilds: 0,
+            resets: 0,
+            discard_skips: 0,
+            decode_ms: video_diag::DiagWindow::new(),
+        }
+    }
+
+    fn roll_if_due(&mut self, display: usize, round: u32) {
+        let elapsed = self.window_start.elapsed();
+        if elapsed < std::time::Duration::from_secs(2) {
+            return;
+        }
+        let frames = self.frames;
+        let empty_wakeups = self.empty_wakeups;
+        let decode_errors = self.decode_errors;
+        let rebuilds = self.rebuilds;
+        let resets = self.resets;
+        let discard_skips = self.discard_skips;
+        let samples = self.decode_ms.len();
+        let mean_ms = self.decode_ms.mean_ms();
+        let max_ms = self.decode_ms.max_ms();
+        let p50_ms = self.decode_ms.p50_ms();
+        let p95_ms = self.decode_ms.p95_ms();
+        self.window_start = std::time::Instant::now();
+        self.frames = 0;
+        self.empty_wakeups = 0;
+        self.decode_errors = 0;
+        self.rebuilds = 0;
+        self.resets = 0;
+        self.discard_skips = 0;
+        self.decode_ms.clear();
+        log::info!(
+            "ios_video_diag display={} round={} kind=decode frames={} empty_wakeups={} \
+             decode_errors={} rebuilds={} resets={} discard_skips={} decode_samples={} \
+             decode_mean_ms={:.3} decode_max_ms={:.3} decode_p50_ms={:.3} \
+             decode_p95_ms={:.3} window_ms={}",
+            display,
+            round,
+            frames,
+            empty_wakeups,
+            decode_errors,
+            rebuilds,
+            resets,
+            discard_skips,
+            samples,
+            mean_ms,
+            max_ms,
+            p50_ms,
+            p95_ms,
+            elapsed.as_millis()
+        );
+    }
+}
+
 /// Start video thread.
 ///
 /// # Arguments
@@ -4695,6 +4777,7 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
+    round: u32,
     video_receiver: mpsc::Receiver<MediaData>,
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     fps: Arc<RwLock<Option<usize>>>,
@@ -4717,6 +4800,11 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        let mut diag_state = if video_diag::enabled() {
+            Some(DecodeThreadDiag::new())
+        } else {
+            None
+        };
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
@@ -4727,13 +4815,26 @@ pub fn start_video_thread<F, T>(
                                 *vf
                             }
                             MediaData::VideoQueue => {
-                                if let Some(vf) = video_queue.read().unwrap().pop() {
-                                    if discard_queue.read().unwrap().clone() {
+                                let popped = video_queue.read().unwrap().pop();
+                                match popped {
+                                    Some(vf) => {
+                                        let discard = *discard_queue.read().unwrap();
+                                        if discard {
+                                            if let Some(diag) = diag_state.as_mut() {
+                                                diag.discard_skips += 1;
+                                                diag.roll_if_due(display, round);
+                                            }
+                                            continue;
+                                        }
+                                        vf
+                                    }
+                                    None => {
+                                        if let Some(diag) = diag_state.as_mut() {
+                                            diag.empty_wakeups += 1;
+                                            diag.roll_if_due(display, round);
+                                        }
                                         continue;
                                     }
-                                    vf
-                                } else {
-                                    continue;
                                 }
                             }
                             _ => {
@@ -4741,11 +4842,14 @@ pub fn start_video_thread<F, T>(
                                 continue;
                             }
                         };
+                        if let Some(diag) = diag_state.as_mut() {
+                            diag.frames += 1;
+                        }
                         let display = vf.display as usize;
                         let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
                         if video_handler.is_none() {
-                            let mut handler = VideoHandler::new(format, display);
+                            let mut handler = VideoHandler::new(format, display, round);
                             let record_state = session.lc.read().unwrap().record_state;
                             let record_permission = session.lc.read().unwrap().record_permission;
                             let id = session.lc.read().unwrap().id.clone();
@@ -4753,12 +4857,46 @@ pub fn start_video_thread<F, T>(
                                 handler.record_screen(true, id, display, is_view_camera);
                             }
                             video_handler = Some(handler);
+                            if let Some(diag) = diag_state.as_mut() {
+                                diag.rebuilds += 1;
+                                log::info!(
+                                    "ios_video_diag display={} round={} kind=action \
+                                     action=create_decoder format={:?}",
+                                    display,
+                                    round,
+                                    format
+                                );
+                            }
                         }
                         if let Some(handler) = video_handler.as_mut() {
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            if format_changed {
+                                if let Some(diag) = diag_state.as_mut() {
+                                    diag.resets += 1;
+                                    diag.roll_if_due(display, round);
+                                    log::info!(
+                                        "ios_video_diag display={} round={} kind=action \
+                                         action=format_reset format={:?}",
+                                        display,
+                                        round,
+                                        format
+                                    );
+                                }
+                            }
+                            let frame_start = diag_state
+                                .as_ref()
+                                .map(|_| std::time::Instant::now());
+                            let frame_result =
+                                handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma);
+                            if let Some(start) = frame_start {
+                                if let Some(diag) = diag_state.as_mut() {
+                                    diag.decode_ms
+                                        .push(start.elapsed().as_secs_f64() * 1000.0);
+                                }
+                            }
+                            match frame_result {
                                 Ok(true) => {
                                     video_callback(
                                         display,
@@ -4784,6 +4922,9 @@ pub fn start_video_thread<F, T>(
                                     );
                                 }
                                 Err(e) => {
+                                    if let Some(diag) = diag_state.as_mut() {
+                                        diag.decode_errors += 1;
+                                    }
                                     // This is a simple workaround.
                                     //
                                     // I only see the following error:
@@ -4799,6 +4940,9 @@ pub fn start_video_thread<F, T>(
                                     session.refresh_video(display as _);
                                 }
                                 _ => {}
+                            }
+                            if let Some(diag) = diag_state.as_mut() {
+                                diag.roll_if_due(display, round);
                             }
                         }
 
@@ -4825,6 +4969,15 @@ pub fn start_video_thread<F, T>(
                     }
                     MediaData::Reset => {
                         if let Some(handler) = video_handler.as_mut() {
+                            if let Some(diag) = diag_state.as_mut() {
+                                diag.resets += 1;
+                                diag.roll_if_due(display, round);
+                                log::info!(
+                                    "ios_video_diag display={} round={} kind=action action=reset",
+                                    display,
+                                    round
+                                );
+                            }
                             handler.reset(None);
                         }
                     }

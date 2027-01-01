@@ -1,5 +1,6 @@
 use crate::{
     codec::{base_bitrate, codec_thread_num, enable_hwcodec_option, EncoderApi, EncoderCfg},
+    common::video_diag::{self, DiagWindow},
     convert::*,
     CodecFormat, EncodeInput, ImageFormat, ImageRgb, Pixfmt, HW_STRIDE_ALIGN,
 };
@@ -17,12 +18,16 @@ use hwcodec::{
         Quality::{self, *},
         RateControl::{self, *},
     },
-    ffmpeg::AVPixelFormat,
+    ffmpeg::{AVHWDeviceType, AVPixelFormat},
     ffmpeg_ram::{
         decode::{DecodeContext, DecodeFrame, Decoder},
         encode::{EncodeContext, EncodeFrame, Encoder},
         ffmpeg_linesize_offset_length, CodecInfo,
     },
+};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 const DEFAULT_PIXFMT: AVPixelFormat = AVPixelFormat::AV_PIX_FMT_NV12;
@@ -307,6 +312,261 @@ impl HwRamEncoder {
 pub struct HwRamDecoder {
     decoder: Decoder,
     pub info: CodecInfo,
+    diag: Option<Box<HwDecodeDiag>>,
+}
+
+static HW_DECODE_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn video_diag_enabled() -> bool {
+    video_diag::enabled()
+}
+
+fn hwram_backend(format: CodecFormat) -> &'static str {
+    match format {
+        CodecFormat::H264 => "hwram-h264",
+        CodecFormat::H265 => "hwram-h265",
+        _ => "hwram-other",
+    }
+}
+
+fn hwram_source(info: &CodecInfo) -> &'static str {
+    if info.hwdevice == AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
+        "soft"
+    } else {
+        "hardware"
+    }
+}
+
+fn hwram_platform_note() -> &'static str {
+    if cfg!(target_os = "ios") {
+        "ios_ffmpeg_hwaccels_videotoolbox_disabled"
+    } else {
+        "none"
+    }
+}
+
+struct HwDecodeDiag {
+    gen: u64,
+    display: usize,
+    round: u32,
+    backend: &'static str,
+    name: String,
+    decode_ms: DiagWindow,
+    to_fmt_ms: DiagWindow,
+    window_start: Option<Instant>,
+    in_pkts: u64,
+    in_bytes: u64,
+    out_frames: u64,
+    errors: u64,
+    to_fmt_errors: u64,
+    last_key: bool,
+    last_pts: i64,
+    pending_key: bool,
+    pending_pts: i64,
+    last_width: i32,
+    last_height: i32,
+    last_pixfmt: Option<AVPixelFormat>,
+    last_to_fmt_error_log: Option<Instant>,
+}
+
+struct HwDecodeDiagSnapshot {
+    samples: usize,
+    mean_ms: f64,
+    max_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    to_fmt_samples: usize,
+    to_fmt_mean_ms: f64,
+    to_fmt_max_ms: f64,
+    to_fmt_p50_ms: f64,
+    to_fmt_p95_ms: f64,
+    window_ms: u128,
+    in_pkts: u64,
+    in_bytes: u64,
+    out_frames: u64,
+    errors: u64,
+    to_fmt_errors: u64,
+    last_key: bool,
+    last_pts: i64,
+    last_width: i32,
+    last_height: i32,
+    last_pixfmt: Option<AVPixelFormat>,
+}
+
+impl HwDecodeDiag {
+    fn new(gen: u64, name: String, backend: &'static str) -> Self {
+        Self {
+            gen,
+            display: 0,
+            round: 0,
+            backend,
+            name,
+            decode_ms: DiagWindow::new(),
+            to_fmt_ms: DiagWindow::new(),
+            window_start: None,
+            in_pkts: 0,
+            in_bytes: 0,
+            out_frames: 0,
+            errors: 0,
+            to_fmt_errors: 0,
+            last_key: false,
+            last_pts: 0,
+            pending_key: false,
+            pending_pts: 0,
+            last_width: 0,
+            last_height: 0,
+            last_pixfmt: None,
+            last_to_fmt_error_log: None,
+        }
+    }
+
+    fn snapshot(&self, window_ms: u128) -> HwDecodeDiagSnapshot {
+        HwDecodeDiagSnapshot {
+            samples: self.decode_ms.len(),
+            mean_ms: self.decode_ms.mean_ms(),
+            max_ms: self.decode_ms.max_ms(),
+            p50_ms: self.decode_ms.p50_ms(),
+            p95_ms: self.decode_ms.p95_ms(),
+            to_fmt_samples: self.to_fmt_ms.len(),
+            to_fmt_mean_ms: self.to_fmt_ms.mean_ms(),
+            to_fmt_max_ms: self.to_fmt_ms.max_ms(),
+            to_fmt_p50_ms: self.to_fmt_ms.p50_ms(),
+            to_fmt_p95_ms: self.to_fmt_ms.p95_ms(),
+            window_ms,
+            in_pkts: self.in_pkts,
+            in_bytes: self.in_bytes,
+            out_frames: self.out_frames,
+            errors: self.errors,
+            to_fmt_errors: self.to_fmt_errors,
+            last_key: self.last_key,
+            last_pts: self.last_pts,
+            last_width: self.last_width,
+            last_height: self.last_height,
+            last_pixfmt: self.last_pixfmt,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.decode_ms.clear();
+        self.to_fmt_ms.clear();
+        self.window_start = Some(Instant::now());
+        self.in_pkts = 0;
+        self.in_bytes = 0;
+        self.out_frames = 0;
+        self.errors = 0;
+        self.to_fmt_errors = 0;
+    }
+
+    fn record_input(&mut self, key: bool, pts: i64) {
+        self.pending_key = key;
+        self.pending_pts = pts;
+    }
+
+    fn emit(&self, snapshot: &HwDecodeDiagSnapshot) {
+        log::info!(
+            "hwcodec_dec_diag gen={} display={} round={} backend={} name={} samples={} \
+             mean_ms={:.3} max_ms={:.3} p50_ms={:.3} p95_ms={:.3} to_fmt_samples={} \
+             to_fmt_mean_ms={:.3} to_fmt_max_ms={:.3} to_fmt_p50_ms={:.3} \
+             to_fmt_p95_ms={:.3} in_pkts={} in_bytes={} out_frames={} errors={} \
+             to_fmt_errors={} last_key={} last_pts={} last_w={} last_h={} last_pixfmt={:?} \
+             window_ms={}",
+            self.gen,
+            self.display,
+            self.round,
+            self.backend,
+            self.name,
+            snapshot.samples,
+            snapshot.mean_ms,
+            snapshot.max_ms,
+            snapshot.p50_ms,
+            snapshot.p95_ms,
+            snapshot.to_fmt_samples,
+            snapshot.to_fmt_mean_ms,
+            snapshot.to_fmt_max_ms,
+            snapshot.to_fmt_p50_ms,
+            snapshot.to_fmt_p95_ms,
+            snapshot.in_pkts,
+            snapshot.in_bytes,
+            snapshot.out_frames,
+            snapshot.errors,
+            snapshot.to_fmt_errors,
+            snapshot.last_key,
+            snapshot.last_pts,
+            snapshot.last_width,
+            snapshot.last_height,
+            snapshot.last_pixfmt,
+            snapshot.window_ms
+        );
+    }
+
+    fn record_decode(
+        &mut self,
+        elapsed: Duration,
+        in_bytes: usize,
+        out_frames: usize,
+        is_err: bool,
+    ) {
+        if let Some(start) = self.window_start {
+            let window_elapsed = start.elapsed();
+            if window_elapsed >= Duration::from_secs(2) {
+                let snapshot = self.snapshot(window_elapsed.as_millis());
+                self.reset();
+                self.emit(&snapshot);
+            }
+        }
+        if self.window_start.is_none() {
+            self.window_start = Some(Instant::now());
+        }
+        self.in_pkts += 1;
+        self.in_bytes += in_bytes as u64;
+        self.out_frames += out_frames as u64;
+        if is_err {
+            self.errors += 1;
+        }
+        self.last_key = self.pending_key;
+        self.last_pts = self.pending_pts;
+        self.decode_ms.push(elapsed.as_secs_f64() * 1000.0);
+    }
+
+    fn record_to_fmt(
+        &mut self,
+        elapsed: Duration,
+        ok: bool,
+        width: i32,
+        height: i32,
+        pixfmt: AVPixelFormat,
+    ) {
+        if self.window_start.is_none() {
+            self.window_start = Some(Instant::now());
+        }
+        if !ok {
+            self.to_fmt_errors += 1;
+        }
+        self.last_width = width;
+        self.last_height = height;
+        self.last_pixfmt = Some(pixfmt);
+        self.to_fmt_ms.push(elapsed.as_secs_f64() * 1000.0);
+    }
+
+    fn log_to_fmt_error(&mut self, error: &hbb_common::anyhow::Error) {
+        let now = Instant::now();
+        let due = match self.last_to_fmt_error_log {
+            Some(instant) => now.duration_since(instant) >= Duration::from_secs(2),
+            None => true,
+        };
+        if due {
+            self.last_to_fmt_error_log = Some(now);
+            log::warn!(
+                "hwcodec_to_fmt_error gen={} display={} round={} backend={} name={} error={}",
+                self.gen,
+                self.display,
+                self.round,
+                self.backend,
+                self.name,
+                error
+            );
+        }
+    }
 }
 
 impl HwRamDecoder {
@@ -349,23 +609,124 @@ impl HwRamDecoder {
         let info = HwRamDecoder::try_get(format);
         log::info!("try create {info:?} ram decoder");
         let Some(info) = info else {
+            if video_diag_enabled() {
+                log::warn!(
+                    "hwram_decoder_create_failed format={:?} source=soft \
+                     enable_hwcodec_option={} reason=unsupported_format platform_note={}",
+                    format,
+                    enable_hwcodec_option(),
+                    hwram_platform_note()
+                );
+            }
             bail!("unsupported format: {:?}", format);
         };
+        let thread_count = codec_thread_num(16);
         let ctx = DecodeContext {
             name: info.name.clone(),
             device_type: info.hwdevice.clone(),
-            thread_count: codec_thread_num(16) as _,
+            thread_count: thread_count as _,
         };
         match Decoder::new(ctx) {
-            Ok(decoder) => Ok(HwRamDecoder { decoder, info }),
+            Ok(decoder) => {
+                let diag = if video_diag_enabled() {
+                    let gen = HW_DECODE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+                    let backend = hwram_backend(format);
+                    log::info!(
+                        "hwram_decoder_select gen={} format={:?} source={} \
+                         enable_hwcodec_option={} name={} device_type={:?} thread_count={} \
+                         platform={} platform_note={} backend={}",
+                        gen,
+                        format,
+                        hwram_source(&info),
+                        enable_hwcodec_option(),
+                        info.name,
+                        info.hwdevice,
+                        thread_count,
+                        std::env::consts::OS,
+                        hwram_platform_note(),
+                        backend
+                    );
+                    Some(Box::new(HwDecodeDiag::new(
+                        gen,
+                        info.name.clone(),
+                        backend,
+                    )))
+                } else {
+                    None
+                };
+                Ok(HwRamDecoder { decoder, info, diag })
+            }
             Err(_) => {
+                if video_diag_enabled() {
+                    log::warn!(
+                        "hwram_decoder_create_failed format={:?} source={} name={} \
+                         device_type={:?} thread_count={} enable_hwcodec_option={} \
+                         error=decoder_new_failed platform_note={}",
+                        format,
+                        hwram_source(&info),
+                        info.name,
+                        info.hwdevice,
+                        thread_count,
+                        enable_hwcodec_option(),
+                        hwram_platform_note()
+                    );
+                }
                 HwCodecConfig::clear(false, false);
                 Err(anyhow!(format!("Failed to create decoder")))
             }
         }
     }
+
+    pub fn set_diag_context(&mut self, display: usize, round: u32) {
+        if let Some(diag) = self.diag.as_deref_mut() {
+            diag.display = display;
+            diag.round = round;
+            log::info!(
+                "decoder_diag_bind gen={} display={} round={} backend={}",
+                diag.gen,
+                diag.display,
+                diag.round,
+                diag.backend
+            );
+        }
+    }
+
+    pub(crate) fn diag_record_input(&mut self, key: bool, pts: i64) {
+        if let Some(diag) = self.diag.as_deref_mut() {
+            diag.record_input(key, pts);
+        }
+    }
+
+    pub(crate) fn diag_record_to_fmt(
+        &mut self,
+        elapsed: Duration,
+        ok: bool,
+        width: i32,
+        height: i32,
+        pixfmt: AVPixelFormat,
+    ) {
+        if let Some(diag) = self.diag.as_deref_mut() {
+            diag.record_to_fmt(elapsed, ok, width, height, pixfmt);
+        }
+    }
+
+    pub(crate) fn diag_log_to_fmt_error(&mut self, error: &hbb_common::anyhow::Error) {
+        if let Some(diag) = self.diag.as_deref_mut() {
+            diag.log_to_fmt_error(error);
+        }
+    }
+
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
-        match self.decoder.decode(data) {
+        let start = self.diag.as_ref().map(|_| Instant::now());
+        let result = self.decoder.decode(data);
+        if let (Some(start), Some(diag)) = (start, self.diag.as_deref_mut()) {
+            let (out_frames, is_err) = match &result {
+                Ok(frames) => (frames.len(), false),
+                Err(_) => (0, true),
+            };
+            diag.record_decode(start.elapsed(), data.len(), out_frames, is_err);
+        }
+        match result {
             Ok(v) => Ok(v.iter().map(|f| HwRamDecoderImage { frame: f }).collect()),
             Err(e) => Err(anyhow!(e)),
         }
@@ -377,6 +738,10 @@ pub struct HwRamDecoderImage<'a> {
 }
 
 impl HwRamDecoderImage<'_> {
+    pub(crate) fn diag_frame_info(&self) -> (i32, i32, AVPixelFormat) {
+        (self.frame.width, self.frame.height, self.frame.pixfmt)
+    }
+
     // rgb [in/out] fmt and stride must be set in ImageRgb
     pub fn to_fmt(&self, rgb: &mut ImageRgb, i420: &mut Vec<u8>) -> ResultType<()> {
         let frame = self.frame;

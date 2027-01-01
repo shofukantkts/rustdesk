@@ -1,8 +1,11 @@
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 #[cfg(feature = "hwcodec")]
@@ -13,7 +16,10 @@ use crate::mediacodec::{MediaCodecDecoder, H264_DECODER_SUPPORT, H265_DECODER_SU
 use crate::vram::*;
 use crate::{
     aom::{self, AomDecoder, AomEncoder, AomEncoderConfig},
-    common::GoogleImage,
+    common::{
+        video_diag::{self, DiagWindow},
+        GoogleImage,
+    },
     vpxcodec::{self, VpxDecoder, VpxDecoderConfig, VpxEncoder, VpxEncoderConfig, VpxVideoCodecId},
     CodecFormat, EncodeInput, EncodeYuvFormat, ImageRgb, ImageTexture,
 };
@@ -118,6 +124,7 @@ pub struct Decoder {
     h265_media_codec: MediaCodecDecoder,
     format: CodecFormat,
     valid: bool,
+    soft_diag: Option<Box<SoftDecodeDiag>>,
     #[cfg(feature = "hwcodec")]
     i420: Vec<u8>,
 }
@@ -420,6 +427,93 @@ impl Encoder {
     }
 }
 
+static SOFT_DECODE_GEN: AtomicU64 = AtomicU64::new(0);
+
+struct SoftDecodeDiag {
+    gen: u64,
+    display: usize,
+    round: u32,
+    backend: &'static str,
+    window_start: Instant,
+    window: DiagWindow,
+    frames: u64,
+    errors: u64,
+}
+
+struct SoftDecodeSnapshot {
+    samples: usize,
+    mean_ms: f64,
+    max_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    frames: u64,
+    errors: u64,
+    window_ms: u128,
+}
+
+impl SoftDecodeDiag {
+    fn new(gen: u64, backend: &'static str) -> Self {
+        Self {
+            gen,
+            display: 0,
+            round: 0,
+            backend,
+            window_start: Instant::now(),
+            window: DiagWindow::new(),
+            frames: 0,
+            errors: 0,
+        }
+    }
+
+    fn snapshot(&self, window_ms: u128) -> SoftDecodeSnapshot {
+        SoftDecodeSnapshot {
+            samples: self.window.len(),
+            mean_ms: self.window.mean_ms(),
+            max_ms: self.window.max_ms(),
+            p50_ms: self.window.p50_ms(),
+            p95_ms: self.window.p95_ms(),
+            frames: self.frames,
+            errors: self.errors,
+            window_ms,
+        }
+    }
+
+    fn record(&mut self, elapsed: Duration, ok: bool, produced: bool) {
+        self.window.push(elapsed.as_secs_f64() * 1000.0);
+        if ok && produced {
+            self.frames += 1;
+        }
+        if !ok {
+            self.errors += 1;
+        }
+        let window_elapsed = self.window_start.elapsed();
+        if window_elapsed < Duration::from_secs(2) {
+            return;
+        }
+        let snapshot = self.snapshot(window_elapsed.as_millis());
+        self.window_start = Instant::now();
+        self.window.clear();
+        self.frames = 0;
+        self.errors = 0;
+        log::info!(
+            "soft_decoder_diag gen={} display={} round={} backend={} samples={} mean_ms={:.3} \
+             max_ms={:.3} p50_ms={:.3} p95_ms={:.3} frames={} errors={} window_ms={}",
+            self.gen,
+            self.display,
+            self.round,
+            self.backend,
+            snapshot.samples,
+            snapshot.mean_ms,
+            snapshot.max_ms,
+            snapshot.p50_ms,
+            snapshot.p95_ms,
+            snapshot.frames,
+            snapshot.errors,
+            snapshot.window_ms
+        );
+    }
+}
+
 impl Decoder {
     pub fn supported_decodings(
         id_for_perfer: Option<&str>,
@@ -596,6 +690,58 @@ impl Decoder {
         } else {
             log::info!("create {format:?} decoder success");
         }
+        let soft_diag = if video_diag::enabled() {
+            let mut backend = "none";
+            if vp8.is_some() {
+                backend = "vpx-vp8";
+            } else if vp9.is_some() {
+                backend = "vpx-vp9";
+            } else if av1.is_some() {
+                backend = "aom-av1";
+            }
+            #[cfg(feature = "vram")]
+            if backend == "none" && h264_vram.is_some() {
+                backend = "vram-h264";
+            }
+            #[cfg(feature = "vram")]
+            if backend == "none" && h265_vram.is_some() {
+                backend = "vram-h265";
+            }
+            #[cfg(feature = "hwcodec")]
+            if backend == "none" && h264_ram.is_some() {
+                backend = "hwram-h264";
+            }
+            #[cfg(feature = "hwcodec")]
+            if backend == "none" && h265_ram.is_some() {
+                backend = "hwram-h265";
+            }
+            #[cfg(feature = "mediacodec")]
+            if backend == "none" && h264_media_codec.is_some() {
+                backend = "mediacodec-h264";
+            }
+            #[cfg(feature = "mediacodec")]
+            if backend == "none" && h265_media_codec.is_some() {
+                backend = "mediacodec-h265";
+            }
+            let i444_supported = matches!(backend, "vpx-vp9" | "aom-av1") && valid;
+            log::info!(
+                "decoder_select format={:?} backend={} valid={} thread_count=n/a i444_supported={}",
+                format,
+                backend,
+                valid,
+                i444_supported
+            );
+            if matches!(backend, "vpx-vp8" | "vpx-vp9" | "aom-av1") {
+                Some(Box::new(SoftDecodeDiag::new(
+                    SOFT_DECODE_GEN.fetch_add(1, Ordering::Relaxed) + 1,
+                    backend,
+                )))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Decoder {
             vp8,
             vp9,
@@ -614,6 +760,7 @@ impl Decoder {
             h265_media_codec,
             format,
             valid,
+            soft_diag,
             #[cfg(feature = "hwcodec")]
             i420: vec![],
         }
@@ -625,6 +772,29 @@ impl Decoder {
 
     pub fn valid(&self) -> bool {
         self.valid
+    }
+
+    pub fn set_diag_context(&mut self, display: usize, round: u32) {
+        if let Some(diag) = self.soft_diag.as_deref_mut() {
+            diag.display = display;
+            diag.round = round;
+            log::info!(
+                "decoder_diag_bind gen={} display={} round={} backend={}",
+                diag.gen,
+                diag.display,
+                diag.round,
+                diag.backend
+            );
+        }
+        #[cfg(feature = "hwcodec")]
+        {
+            if let Some(decoder) = self.h264_ram.as_mut() {
+                decoder.set_diag_context(display, round);
+            }
+            if let Some(decoder) = self.h265_ram.as_mut() {
+                decoder.set_diag_context(display, round);
+            }
+        }
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb
@@ -639,21 +809,48 @@ impl Decoder {
         match frame {
             video_frame::Union::Vp8s(vp8s) => {
                 if let Some(vp8) = &mut self.vp8 {
-                    Decoder::handle_vpxs_video_frame(vp8, vp8s, rgb, chroma)
+                    let start = self.soft_diag.as_ref().map(|_| Instant::now());
+                    let result = Decoder::handle_vpxs_video_frame(vp8, vp8s, rgb, chroma);
+                    if let (Some(start), Some(diag)) = (start, self.soft_diag.as_deref_mut()) {
+                        diag.record(
+                            start.elapsed(),
+                            result.is_ok(),
+                            result.as_ref().map(|v| *v).unwrap_or(false),
+                        );
+                    }
+                    result
                 } else {
                     bail!("vp8 decoder not available");
                 }
             }
             video_frame::Union::Vp9s(vp9s) => {
                 if let Some(vp9) = &mut self.vp9 {
-                    Decoder::handle_vpxs_video_frame(vp9, vp9s, rgb, chroma)
+                    let start = self.soft_diag.as_ref().map(|_| Instant::now());
+                    let result = Decoder::handle_vpxs_video_frame(vp9, vp9s, rgb, chroma);
+                    if let (Some(start), Some(diag)) = (start, self.soft_diag.as_deref_mut()) {
+                        diag.record(
+                            start.elapsed(),
+                            result.is_ok(),
+                            result.as_ref().map(|v| *v).unwrap_or(false),
+                        );
+                    }
+                    result
                 } else {
                     bail!("vp9 decoder not available");
                 }
             }
             video_frame::Union::Av1s(av1s) => {
                 if let Some(av1) = &mut self.av1 {
-                    Decoder::handle_av1s_video_frame(av1, av1s, rgb, chroma)
+                    let start = self.soft_diag.as_ref().map(|_| Instant::now());
+                    let result = Decoder::handle_av1s_video_frame(av1, av1s, rgb, chroma);
+                    if let (Some(start), Some(diag)) = (start, self.soft_diag.as_deref_mut()) {
+                        diag.record(
+                            start.elapsed(),
+                            result.is_ok(),
+                            result.as_ref().map(|v| *v).unwrap_or(false),
+                        );
+                    }
+                    result
                 } else {
                     bail!("av1 decoder not available");
                 }
@@ -777,12 +974,37 @@ impl Decoder {
         i420: &mut Vec<u8>,
     ) -> ResultType<bool> {
         let mut ret = false;
+        let diag = video_diag::enabled();
         for h264 in frames.frames.iter() {
+            if diag {
+                decoder.diag_record_input(h264.key, h264.pts);
+            }
+            let mut to_fmt_diag = if diag { Some(Vec::new()) } else { None };
+            let mut to_fmt_err = None;
             for image in decoder.decode(&h264.data)? {
+                let start = if diag { Some(Instant::now()) } else { None };
                 // TODO: just process the last frame
-                if image.to_fmt(rgb, i420).is_ok() {
-                    ret = true;
+                let result = image.to_fmt(rgb, i420);
+                if let (Some(start), Some(records)) = (start, to_fmt_diag.as_mut()) {
+                    let (width, height, pixfmt) = image.diag_frame_info();
+                    records.push((start.elapsed(), result.is_ok(), width, height, pixfmt));
                 }
+                match result {
+                    Ok(()) => ret = true,
+                    Err(e) => {
+                        if diag && to_fmt_err.is_none() {
+                            to_fmt_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if let Some(records) = to_fmt_diag {
+                for (elapsed, ok, width, height, pixfmt) in records {
+                    decoder.diag_record_to_fmt(elapsed, ok, width, height, pixfmt);
+                }
+            }
+            if let Some(err) = to_fmt_err {
+                decoder.diag_log_to_fmt_error(&err);
             }
         }
         return Ok(ret);

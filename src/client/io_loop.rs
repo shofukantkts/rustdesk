@@ -71,7 +71,7 @@ use hbb_common::{
 };
 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
 use hbb_common::{tokio::sync::Mutex as TokioMutex, ResultType};
-use scrap::CodecFormat;
+use scrap::{video_diag, CodecFormat};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
@@ -1832,6 +1832,7 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         }
         // send refresh
+        let round = self.round;
         for (display, thread) in self.video_threads.iter_mut() {
             let ctl = &mut thread.fps_control;
             let video_queue = thread.video_queue.read().unwrap();
@@ -1846,6 +1847,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 log::info!("Refresh display {} to reduce delay", display);
                 ctl.refresh_times += 1;
                 ctl.last_refresh_instant = Some(Instant::now());
+                if let Some(d) = thread.diag.as_mut() {
+                    d.refresh_requests += 1;
+                    d.roll_if_due(*display, round);
+                }
             }
         }
     }
@@ -1911,19 +1916,40 @@ impl<T: InvokeUiSession> Remote<T> {
                         return true;
                     };
                     thread.recv_frame_count.fetch_add(1, Ordering::Relaxed);
+                    if let Some(d) = thread.diag.as_mut() {
+                        d.recv_pkts += 1;
+                    }
                     if Self::contains_key_frame(&vf) {
                         thread
                             .video_sender
                             .send(MediaData::VideoFrame(Box::new(vf)))
                             .ok();
+                        if let Some(d) = thread.diag.as_mut() {
+                            d.roll_if_due(display, self.round);
+                        }
                     } else {
                         let video_queue = thread.video_queue.read().unwrap();
                         if video_queue.force_push(vf).is_some() {
                             thread.drop_frame_count.fetch_add(1, Ordering::Relaxed);
+                            if let Some(d) = thread.diag.as_mut() {
+                                d.queue_hwm = d.queue_hwm.max(video_queue.len());
+                                d.overwrite_drops += 1;
+                            }
                             drop(video_queue);
                             self.handler.refresh_video(display as _);
+                            if let Some(d) = thread.diag.as_mut() {
+                                d.refresh_requests += 1;
+                                d.roll_if_due(display, self.round);
+                            }
                         } else {
+                            if let Some(d) = thread.diag.as_mut() {
+                                d.queue_hwm = d.queue_hwm.max(video_queue.len());
+                            }
                             thread.video_sender.send(MediaData::VideoQueue).ok();
+                            drop(video_queue);
+                            if let Some(d) = thread.diag.as_mut() {
+                                d.roll_if_due(display, self.round);
+                            }
                         }
                     }
                 }
@@ -3070,6 +3096,15 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn new_video_thread(&mut self, display: usize) {
+        let diag_enabled = video_diag::enabled();
+        if diag_enabled {
+            log::info!(
+                "video_thread_create display={} round={} queue_capacity={}",
+                display,
+                self.round,
+                client::VIDEO_QUEUE_SIZE
+            );
+        }
         let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
@@ -3086,12 +3121,18 @@ impl<T: InvokeUiSession> Remote<T> {
             drop_frame_count,
             fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
+            diag: if diag_enabled {
+                Some(VideoThreadDiag::new())
+            } else {
+                None
+            },
         };
         let handler = self.handler.ui_handler.clone();
         let round = self.round;
         crate::client::start_video_thread(
             self.handler.clone(),
             display,
+            round,
             video_receiver,
             video_queue,
             decode_fps,
@@ -3192,6 +3233,54 @@ struct VideoThread {
     drop_frame_count: Arc<AtomicUsize>,
     discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
+    diag: Option<VideoThreadDiag>,
+}
+
+struct VideoThreadDiag {
+    window_start: std::time::Instant,
+    recv_pkts: u64,
+    queue_hwm: usize,
+    overwrite_drops: u64,
+    refresh_requests: u64,
+}
+
+impl VideoThreadDiag {
+    fn new() -> Self {
+        Self {
+            window_start: std::time::Instant::now(),
+            recv_pkts: 0,
+            queue_hwm: 0,
+            overwrite_drops: 0,
+            refresh_requests: 0,
+        }
+    }
+
+    fn roll_if_due(&mut self, display: usize, round: u32) {
+        let elapsed = self.window_start.elapsed();
+        if elapsed < std::time::Duration::from_secs(2) {
+            return;
+        }
+        let recv_pkts = self.recv_pkts;
+        let queue_hwm = self.queue_hwm;
+        let overwrite_drops = self.overwrite_drops;
+        let refresh_requests = self.refresh_requests;
+        self.window_start = std::time::Instant::now();
+        self.recv_pkts = 0;
+        self.queue_hwm = 0;
+        self.overwrite_drops = 0;
+        self.refresh_requests = 0;
+        log::info!(
+            "ios_video_diag display={} round={} kind=recv recv_pkts={} queue_hwm={} \
+             overwrite_drops={} refresh_requests={} window_ms={}",
+            display,
+            round,
+            recv_pkts,
+            queue_hwm,
+            overwrite_drops,
+            refresh_requests,
+            elapsed.as_millis()
+        );
+    }
 }
 
 impl Drop for VideoThread {

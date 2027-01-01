@@ -14,6 +14,7 @@ use hbb_common::{
     rendezvous_proto::ConnType, ResultType,
 };
 use base::message_proto::*;
+use scrap::video_diag;
 use serde::Serialize;
 use serde_json::json;
 #[cfg(target_os = "windows")]
@@ -231,6 +232,7 @@ pub struct FlutterHandler {
     // local jobs yet; the last one releases closing_event_streams
     active_io_rounds: Arc<Mutex<ActiveIoRounds>>,
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
+    ui_diag: Option<Arc<Mutex<UiDiagState>>>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
     connection_round: Arc<AtomicU32>,
@@ -255,6 +257,11 @@ impl Default for FlutterHandler {
             closing_event_streams: Default::default(),
             active_io_rounds: Default::default(),
             display_rgbas: Default::default(),
+            ui_diag: if video_diag::enabled() {
+                Some(Arc::new(Mutex::new(UiDiagState::default())))
+            } else {
+                None
+            },
             peer_info: Default::default(),
             use_texture_render: Arc::new(
                 AtomicBool::new(crate::ui_interface::use_texture_render()),
@@ -280,6 +287,36 @@ struct RgbaData {
     in_flight: bool,
     valid: bool,
     round: u32,
+}
+
+#[derive(Default)]
+struct UiSlotDiag {
+    window_start: Option<std::time::Instant>,
+    busy_skips: u64,
+    stale_round_drops: u64,
+    next_rgba_pulls: u64,
+}
+
+const MAX_UI_DIAG_ENTRIES: usize = 32;
+
+#[derive(Default)]
+struct UiDiagState {
+    current_round: u32,
+    entries: HashMap<(usize, u32), UiSlotDiag>,
+}
+
+impl UiDiagState {
+    fn advance_round(&mut self, round: u32) {
+        self.current_round = self.current_round.max(round);
+        let current_round = self.current_round;
+        self.entries.retain(|&(_, r), _| r >= current_round);
+    }
+}
+
+enum UiDiagEvent {
+    BusySkip,
+    StaleRound,
+    NextRgbaPull,
 }
 
 pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
@@ -983,6 +1020,9 @@ impl InvokeUiSession for FlutterHandler {
         let _guard = self.connection_ready_lock.lock().unwrap();
         if round > self.connection_round.load(Ordering::SeqCst) {
             self.connection_round.store(round, Ordering::SeqCst);
+            if let Some(state) = self.ui_diag.as_ref() {
+                state.lock().unwrap().advance_round(round);
+            }
             #[cfg(any(target_os = "ios", test))]
             self.push_event(
                 "connection_round",
@@ -1458,11 +1498,19 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     fn next_rgba(&self, _display: usize) {
         let round = self.connection_round.load(Ordering::SeqCst);
-        if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&_display) {
-            rgba_data.in_flight = false;
-            if rgba_data.round == round {
-                rgba_data.valid = false;
+        let mut slot_exists = false;
+        {
+            let mut display_rgbas = self.display_rgbas.write().unwrap();
+            if let Some(rgba_data) = display_rgbas.get_mut(&_display) {
+                slot_exists = true;
+                rgba_data.in_flight = false;
+                if rgba_data.round == round {
+                    rgba_data.valid = false;
+                }
             }
+        }
+        if slot_exists {
+            self.record_ui_diag(_display, round, UiDiagEvent::NextRgbaPull);
         }
     }
 
@@ -1551,47 +1599,125 @@ impl InvokeUiSession for FlutterHandler {
 }
 
 impl FlutterHandler {
+    fn record_ui_diag(&self, display: usize, round: u32, event: UiDiagEvent) {
+        let Some(state) = self.ui_diag.as_ref() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let snapshot = {
+            let mut state = state.lock().unwrap();
+            if round < state.current_round {
+                return;
+            }
+            if round > state.current_round {
+                state.advance_round(round);
+            }
+            if !state.entries.contains_key(&(display, round))
+                && state.entries.len() >= MAX_UI_DIAG_ENTRIES
+            {
+                return;
+            }
+            let rolled = {
+                let diag = state.entries.entry((display, round)).or_default();
+                let start = *diag.window_start.get_or_insert(now);
+                match event {
+                    UiDiagEvent::BusySkip => diag.busy_skips += 1,
+                    UiDiagEvent::StaleRound => diag.stale_round_drops += 1,
+                    UiDiagEvent::NextRgbaPull => diag.next_rgba_pulls += 1,
+                }
+                let elapsed = now.saturating_duration_since(start);
+                if elapsed < std::time::Duration::from_secs(2) {
+                    None
+                } else {
+                    let snapshot = (
+                        diag.busy_skips,
+                        diag.stale_round_drops,
+                        diag.next_rgba_pulls,
+                        elapsed.as_millis(),
+                    );
+                    *diag = UiSlotDiag::default();
+                    Some(snapshot)
+                }
+            };
+            if rolled.is_some() {
+                let current_round = state.current_round;
+                state.entries.retain(|&(_, r), _| r >= current_round);
+            }
+            rolled
+        };
+        if let Some((busy_skips, stale_round_drops, next_rgba_pulls, window_ms)) = snapshot {
+            log::info!(
+                "ios_video_diag display={} round={} kind=ui busy_skips={} stale_round_drops={} \
+                 next_rgba_pulls={} window_ms={}",
+                display,
+                round,
+                busy_skips,
+                stale_round_drops,
+                next_rgba_pulls,
+                window_ms
+            );
+        }
+    }
+
     fn get_rgba_size(&self, display: usize) -> usize {
         let round = self.connection_round.load(Ordering::SeqCst);
-        let mut display_rgbas = self.display_rgbas.write().unwrap();
-        if let Some(rgba_data) = display_rgbas.get_mut(&display) {
-            if rgba_data.in_flight {
-                return 0;
+        let (size, diag_event) = {
+            let mut display_rgbas = self.display_rgbas.write().unwrap();
+            match display_rgbas.get_mut(&display) {
+                Some(rgba_data) if rgba_data.in_flight => {
+                    (0, Some(UiDiagEvent::BusySkip))
+                }
+                Some(rgba_data) if rgba_data.valid && rgba_data.round == round => {
+                    rgba_data.copy.clear();
+                    rgba_data.copy.extend_from_slice(&rgba_data.data);
+                    rgba_data.in_flight = true;
+                    (rgba_data.copy.len(), None)
+                }
+                Some(rgba_data) if rgba_data.valid && rgba_data.round != round => {
+                    (0, Some(UiDiagEvent::StaleRound))
+                }
+                _ => (0, None),
             }
-            if rgba_data.valid && rgba_data.round == round {
-                rgba_data.copy.clear();
-                rgba_data.copy.extend_from_slice(&rgba_data.data);
-                rgba_data.in_flight = true;
-                return rgba_data.copy.len();
-            }
+        };
+        if let Some(event) = diag_event {
+            self.record_ui_diag(display, round, event);
         }
-        0
+        size
     }
 
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb, round: u32) {
         // If the current rgba is not fetched by flutter, i.e., is valid.
         // We give up sending a new event to flutter.
-        let mut rgba_write_lock = self.display_rgbas.write().unwrap();
-        if self.connection_round.load(Ordering::SeqCst) != round {
-            return;
-        }
-        if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
-            if rgba_data.valid && rgba_data.round == round {
+        let mut busy_skip = false;
+        {
+            let mut rgba_write_lock = self.display_rgbas.write().unwrap();
+            if self.connection_round.load(Ordering::SeqCst) != round {
+                drop(rgba_write_lock);
+                self.record_ui_diag(display, round, UiDiagEvent::StaleRound);
                 return;
             }
-            rgba_data.valid = true;
-            rgba_data.round = round;
-            // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-        } else {
-            let mut rgba_data = RgbaData::default();
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-            rgba_data.valid = true;
-            rgba_data.round = round;
-            rgba_write_lock.insert(display, rgba_data);
+            if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
+                if rgba_data.valid && rgba_data.round == round {
+                    busy_skip = true;
+                } else {
+                    rgba_data.valid = true;
+                    rgba_data.round = round;
+                    // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
+                    std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
+                }
+            } else {
+                let mut rgba_data = RgbaData::default();
+                std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
+                rgba_data.valid = true;
+                rgba_data.round = round;
+                rgba_write_lock.insert(display, rgba_data);
+            }
         }
-        drop(rgba_write_lock);
+        if busy_skip {
+            self.record_ui_diag(display, round, UiDiagEvent::BusySkip);
+            return;
+        }
 
         let mut is_sent = false;
         let is_multi_sessions = self.is_multi_ui_session();

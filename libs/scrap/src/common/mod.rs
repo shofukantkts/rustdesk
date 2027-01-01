@@ -55,6 +55,7 @@ pub mod aom;
 #[cfg(not(any(target_os = "ios")))]
 pub mod camera;
 pub mod record;
+pub mod video_diag;
 mod vpx;
 
 #[repr(usize)]

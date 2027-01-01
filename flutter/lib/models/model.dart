@@ -2845,7 +2845,59 @@ class VirtualMouseMode with ChangeNotifier {
   }
 }
 
+class _VideoDiag {
+  final int display;
+  final int round;
+  Stopwatch? _window;
+  int _fetchCount = 0;
+  int _fetchMicros = 0;
+  int _createCount = 0;
+  int _createMicros = 0;
+
+  _VideoDiag(this.display, this.round);
+
+  void record({int? fetchMicros, int? createMicros}) {
+    final sw = _window ??= Stopwatch()..start();
+    if (fetchMicros != null) {
+      _fetchCount++;
+      _fetchMicros += fetchMicros;
+    }
+    if (createMicros != null) {
+      _createCount++;
+      _createMicros += createMicros;
+    }
+    if (sw.elapsedMilliseconds < 2000) return;
+    final windowMs = sw.elapsedMilliseconds;
+    final fetchCount = _fetchCount;
+    final createCount = _createCount;
+    final fetchMeanMs =
+        fetchCount == 0 ? 0.0 : _fetchMicros / fetchCount / 1000.0;
+    final createMeanMs =
+        createCount == 0 ? 0.0 : _createMicros / createCount / 1000.0;
+    debugPrint('ios_video_diag display=$display round=$round kind=ui_image '
+        'fetch_count=$fetchCount '
+        'fetch_mean_ms=${fetchMeanMs.toStringAsFixed(3)} '
+        'create_count=$createCount '
+        'create_mean_ms=${createMeanMs.toStringAsFixed(3)} '
+        'window_ms=$windowMs');
+    _fetchCount = 0;
+    _fetchMicros = 0;
+    _createCount = 0;
+    _createMicros = 0;
+    sw.reset();
+    sw.start();
+  }
+}
+
 class ImageModel with ChangeNotifier {
+  static const bool kEnableVideoDiag =
+      String.fromEnvironment('RUSTDESK_VIDEO_DIAG') == '1' ||
+      String.fromEnvironment('RUSTDESK_VIDEO_DIAG') == 'true';
+  static const int kMaxVideoDiags = 32;
+
+  final Map<String, _VideoDiag> _videoDiags = {};
+  int _videoDiagEpoch = 0;
+
   ui.Image? _image;
 
   ui.Image? get image => _image;
@@ -2869,6 +2921,7 @@ class ImageModel with ChangeNotifier {
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 
   clearImage() {
+    _resetVideoDiags();
     if (isIOS && _image != null && parent.target?.closed != true) {
       return;
     }
@@ -2897,10 +2950,13 @@ class ImageModel with ChangeNotifier {
   }
 
   onRgba(int display, Uint8List rgba,
-      {bool Function()? isCurrentSession, bool releaseNextRgba = true}) async {
+      {bool Function()? isCurrentSession,
+      bool releaseNextRgba = true,
+      int? rustRound}) async {
     if (isCurrentSession != null && !isCurrentSession()) return;
     try {
-      await decodeAndUpdate(display, rgba, isCurrentSession: isCurrentSession);
+      await decodeAndUpdate(display, rgba,
+          isCurrentSession: isCurrentSession, rustRound: rustRound);
     } catch (e) {
       debugPrint('onRgba error: $e');
     }
@@ -2916,10 +2972,15 @@ class ImageModel with ChangeNotifier {
   }
 
   decodeAndUpdate(int display, Uint8List rgba,
-      {bool Function()? isCurrentSession}) async {
+      {bool Function()? isCurrentSession, int? rustRound}) async {
     if (isCurrentSession != null && !isCurrentSession()) return;
     final pid = parent.target?.id;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
+    final createWatch =
+        ImageModel.kEnableVideoDiag ? (Stopwatch()..start()) : null;
+    final startRound =
+        rustRound ?? parent.target?.ffiModel.connectionRound ?? -1;
+    final startEpoch = _videoDiagEpoch;
     final image = await img.decodeImageFromPixels(
       rgba,
       rect?.width.toInt() ?? 0,
@@ -2928,6 +2989,7 @@ class ImageModel with ChangeNotifier {
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,
     );
+    createWatch?.stop();
     if (isCurrentSession != null && !isCurrentSession()) {
       image?.dispose();
       return;
@@ -2935,6 +2997,15 @@ class ImageModel with ChangeNotifier {
     if (parent.target?.id != pid) {
       image?.dispose();
       return;
+    }
+    if (createWatch != null) {
+      recordVideoDiagCreate(
+        display,
+        createWatch.elapsedMicroseconds,
+        startRound: startRound,
+        startEpoch: startEpoch,
+        rustRound: rustRound,
+      );
     }
     await update(image, isCurrentSession: isCurrentSession);
   }
@@ -3015,6 +3086,59 @@ class ImageModel with ChangeNotifier {
   void disposeImage() {
     _image?.dispose();
     _image = null;
+    _resetVideoDiags();
+  }
+
+  void _resetVideoDiags() {
+    _videoDiags.clear();
+    _videoDiagEpoch++;
+  }
+
+  _VideoDiag? _videoDiagFor(int display, int round) {
+    final key = '$display:$round';
+    final existing = _videoDiags[key];
+    if (existing != null) return existing;
+    _videoDiags.removeWhere((_, diag) => diag.round < round);
+    if (_videoDiags.length >= kMaxVideoDiags) return null;
+    final diag = _VideoDiag(display, round);
+    _videoDiags[key] = diag;
+    return diag;
+  }
+
+  void recordVideoDiagFetch(int display, int micros, {int? rustRound}) {
+    if (!kEnableVideoDiag) return;
+    if (parent.target?.closed == true) return;
+    if (rustRound != null) {
+      if (parent.target?.ffiModel.isRustRoundCurrent(rustRound) != true) {
+        return;
+      }
+      _videoDiagFor(display, rustRound)?.record(fetchMicros: micros);
+      return;
+    }
+    final round = parent.target?.ffiModel.connectionRound ?? -1;
+    _videoDiagFor(display, round)?.record(fetchMicros: micros);
+  }
+
+  void recordVideoDiagCreate(int display, int micros,
+      {required int startRound, required int startEpoch, int? rustRound}) {
+    if (!kEnableVideoDiag) return;
+    if (parent.target?.closed == true) return;
+    if (startEpoch != _videoDiagEpoch) return;
+    if (rustRound != null) {
+      if (rustRound != startRound ||
+          parent.target?.ffiModel.isRustRoundCurrent(rustRound) != true) {
+        return;
+      }
+      _videoDiagFor(display, rustRound)?.record(createMicros: micros);
+      return;
+    }
+    final round = parent.target?.ffiModel.connectionRound ?? -1;
+    if (round != startRound) return;
+    _videoDiagFor(display, round)?.record(createMicros: micros);
+  }
+
+  void clearVideoDiag() {
+    _resetVideoDiags();
   }
 }
 
@@ -5514,6 +5638,7 @@ class FFI {
   }) {
     final generation = ++_sessionGeneration;
     fileModel.beginNewSession();
+    imageModel.clearVideoDiag();
     ffiModel.resetConnectionRoundsForNewSession();
     ffiModel.bumpConnectionRound();
     closed = false;
@@ -5778,7 +5903,14 @@ class FFI {
       return;
     }
     try {
+      final fetchWatch =
+          ImageModel.kEnableVideoDiag ? (Stopwatch()..start()) : null;
       final rgba = platformFFI.getRgba(sessionId, display, size);
+      if (fetchWatch != null) {
+        fetchWatch.stop();
+        imageModel.recordVideoDiagFetch(
+            display, fetchWatch.elapsedMicroseconds, rustRound: round);
+      }
       if (rgba == null) return;
       await onEvent2UIRgba(round: round, frameCheck: isCurrentFrame);
       if (!isCurrentFrame()) return;
@@ -5787,9 +5919,12 @@ class FFI {
         rgba,
         isCurrentSession: isCurrentFrame,
         releaseNextRgba: false,
+        rustRound: round,
       );
     } finally {
-      platformFFI.nextRgba(sessionId, display);
+      if (generation == _sessionGeneration && (!isMobile || !closed)) {
+        platformFFI.nextRgba(sessionId, display);
+      }
     }
   }
 
@@ -5950,6 +6085,7 @@ class FFI {
         if (closingGeneration != _sessionGeneration) return;
       }
       imageModel.callbacksOnFirstImage.clear();
+      imageModel.clearVideoDiag();
       await imageModel.update(null);
       if (closingGeneration != _sessionGeneration) return;
       cursorModel.clear();
