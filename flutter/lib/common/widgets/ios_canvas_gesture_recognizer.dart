@@ -36,7 +36,13 @@ enum IosCanvasGestureState {
 
 enum IosCanvasButton { left, right }
 
-enum IosTwoFingerIntent { pending, pinch, verticalScroll, pan }
+enum IosTwoFingerIntent {
+  pending,
+  pinch,
+  verticalScroll,
+  horizontalScroll,
+  pan,
+}
 
 /// Converts vertical drag distance (points) into integer wheel steps while
 /// preserving the fractional remainder between calls.
@@ -145,6 +151,7 @@ class IosTwoFingerGestureTracker {
     Offset? secondLocal,
     double? scale,
     bool Function(Offset centroid)? isPrimaryAxisPannable,
+    bool enableHorizontalScroll = true,
   }) {
     final baseline = _baselineFocal;
     if (baseline == null) return IosTwoFingerIntent.pending;
@@ -169,6 +176,14 @@ class IosTwoFingerGestureTracker {
         (deltaD == null || deltaD.abs() <= 0.55 * cy.abs()) &&
         _fingersMoveVerticalSameDirection(firstLocal, secondLocal, cy)) {
       return IosTwoFingerIntent.verticalScroll;
+    }
+
+    if (enableHorizontalScroll &&
+        cx.abs() >= 6.0 &&
+        cx.abs() >= 1.35 * cy.abs() &&
+        (deltaD == null || deltaD.abs() <= 0.55 * cx.abs()) &&
+        _fingersMoveHorizontalSameDirection(firstLocal, secondLocal, cx)) {
+      return IosTwoFingerIntent.horizontalScroll;
     }
 
     if (centroid.distance >= 7.0 &&
@@ -215,6 +230,22 @@ class IosTwoFingerGestureTracker {
     final sign = cy > 0 ? 1.0 : -1.0;
     return (firstLocal.dy - first0.dy) * sign >= 2.0 &&
         (secondLocal.dy - second0.dy) * sign >= 2.0;
+  }
+
+  bool _fingersMoveHorizontalSameDirection(
+      Offset? firstLocal, Offset? secondLocal, double cx) {
+    if (cx == 0) return false;
+    final first0 = _initialFirstLocal;
+    final second0 = _initialSecondLocal;
+    if (firstLocal == null ||
+        secondLocal == null ||
+        first0 == null ||
+        second0 == null) {
+      return true;
+    }
+    final sign = cx > 0 ? 1.0 : -1.0;
+    return (firstLocal.dx - first0.dx) * sign >= 2.0 &&
+        (secondLocal.dx - second0.dx) * sign >= 2.0;
   }
 }
 

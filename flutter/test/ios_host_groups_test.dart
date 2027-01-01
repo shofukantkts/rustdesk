@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io' as io;
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/widgets/ios_host_groups.dart';
@@ -759,6 +760,160 @@ void main() {
 
       expect(choice, isNull,
           reason: 'a new member clears binding confirmation while probes run');
+    });
+  });
+
+  group('IosHostGroupSheet manual channel selection', () {
+    Future<HostConnectionPlan?> openSheetAndTapChannel(
+      WidgetTester tester, {
+      required String groupId,
+      required String peerId,
+      required String hostname,
+      required String tapText,
+    }) async {
+      HostConnectionPlan? result;
+      await tester.pumpWidget(MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: Center(
+              child: ElevatedButton(
+                onPressed: () async {
+                  result = await showModalBottomSheet<HostConnectionPlan>(
+                    context: context,
+                    isScrollControlled: true,
+                    builder: (_) => IosHostGroupSheet(
+                      groupId: groupId,
+                      peerId: peerId,
+                      hostname: hostname,
+                    ),
+                  );
+                },
+                child: const Text('open-sheet'),
+              ),
+            ),
+          ),
+        ),
+      ));
+      await tester.tap(find.text('open-sheet'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(tapText));
+      await tester.pumpAndSettle();
+      // Let the fire-and-forget direct-address probe time out and settle so no
+      // timer outlives the widget test.
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      return result;
+    }
+
+    testWidgets('tapping a direct channel returns a single-candidate plan',
+        (tester) async {
+      IosHostGroups.instance.resetForTest();
+      addTearDown(IosHostGroups.instance.resetForTest);
+      final created = await IosHostGroups.instance.ensureGroupForPeer(
+        '192.168.1.8:21118',
+        hostname: 'host',
+      );
+      final channel = created.channels.first;
+      expect(channel.isDirectAddress, isTrue);
+
+      final plan = await openSheetAndTapChannel(
+        tester,
+        groupId: created.id,
+        peerId: channel.peerId,
+        hostname: 'host',
+        tapText: '192.168.1.8:21118',
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(plan, isNotNull);
+      expect(plan!.groupId, created.id);
+      expect(plan.bindingConfirmed, isFalse);
+      expect(plan.autoFallback, isFalse);
+      expect(plan.manualSelection, isTrue);
+      expect(plan.candidates, hasLength(1));
+      expect(plan.first.channel.peerId, channel.peerId);
+      expect(plan.first.connectId, hostChannelConnectId(channel.peerId));
+      expect(plan.first.connectId, '192.168.1.8');
+      expect(plan.first.kind, hostChannelKind(channel));
+    });
+
+    testWidgets(
+        'tapping a channel in an unconfirmed multi-channel group returns it',
+        (tester) async {
+      IosHostGroups.instance.resetForTest();
+      addTearDown(IosHostGroups.instance.resetForTest);
+      final created = await IosHostGroups.instance.ensureGroupForPeer(
+        '192.168.1.8:21118',
+        hostname: 'host',
+      );
+      await IosHostGroups.instance
+          .addChannelToGroup(created.id, '1335010209');
+      final group = IosHostGroups.instance.groupById(created.id)!;
+      expect(group.channels, hasLength(2));
+      expect(group.channelBindingConfirmed, isFalse);
+
+      final plan = await openSheetAndTapChannel(
+        tester,
+        groupId: created.id,
+        peerId: '192.168.1.8:21118',
+        hostname: 'host',
+        tapText: '1335010209',
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(plan, isNotNull);
+      expect(plan!.groupId, created.id);
+      expect(plan.autoFallback, isFalse);
+      expect(plan.manualSelection, isTrue);
+      expect(plan.candidates, hasLength(1));
+      expect(plan.first.channel.peerId, '1335010209');
+      expect(plan.first.connectId, hostChannelConnectId('1335010209'));
+      expect(plan.first.kind, HostChannelKind.id);
+      expect(plan.allowsAutomaticFallback, isFalse);
+    });
+
+    testWidgets('tapping an ID channel returns a manual non-fallback plan',
+        (tester) async {
+      IosHostGroups.instance.resetForTest();
+      addTearDown(IosHostGroups.instance.resetForTest);
+      final created = await IosHostGroups.instance.ensureGroupForPeer(
+        '1335010209',
+        hostname: 'host',
+      );
+      final group = IosHostGroups.instance.groupById(created.id)!;
+      final candidate = group.channels.first;
+      expect(hostChannelKind(candidate), HostChannelKind.id);
+
+      final plan = await openSheetAndTapChannel(
+        tester,
+        groupId: created.id,
+        peerId: candidate.peerId,
+        hostname: 'host',
+        tapText: '1335010209',
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(plan, isNotNull);
+      expect(plan!.groupId, created.id);
+      expect(plan.manualSelection, isTrue);
+      expect(plan.autoFallback, isFalse);
+      expect(plan.allowsAutomaticFallback, isFalse);
+      expect(plan.candidates, hasLength(1));
+      expect(plan.first.channel.peerId, candidate.peerId);
+      expect(plan.first.kind, HostChannelKind.id);
+
+      final anyDirectCandidate =
+          plan.candidates.any((c) => c.kind != HostChannelKind.id);
+      final choice = HostChannelChoice(
+        channel: plan.first.channel,
+        fallback: !plan.manualSelection &&
+            plan.first.kind == HostChannelKind.id &&
+            !anyDirectCandidate,
+        rttMs: plan.first.rttMs,
+      );
+      expect(choice.toastText, 'ID · ID 协商');
+      expect(choice.toastText, isNot(contains('失败')));
+      expect(choice.toastText, isNot(contains('改用')));
     });
   });
 

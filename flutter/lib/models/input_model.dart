@@ -30,6 +30,30 @@ const _kMouseEventDown = 'mousedown';
 const _kMouseEventUp = 'mouseup';
 const _kMouseEventMove = 'mousemove';
 
+Map<String, dynamic> buildWheelMouseEventPayload({
+  required String id,
+  required int y,
+  int x = 0,
+  int? expectedRound,
+  String? peerPlatform,
+  required Map<String, dynamic> Function(Map<String, dynamic>) modify,
+}) {
+  final evt = <String, dynamic>{
+    'id': id,
+    'type': 'wheel',
+    'y': y.toString(),
+    if (x != 0) 'x': x.toString(),
+  };
+  if (expectedRound != null && expectedRound > 0) {
+    evt['expected_round'] = '$expectedRound';
+  }
+  modify(evt);
+  if (x != 0 && y == 0 && peerPlatform == kPeerPlatformMacOS) {
+    evt.remove('shift');
+  }
+  return evt;
+}
+
 class _IosMouseButtonCommit {
   const _IosMouseButtonCommit({
     required this.round,
@@ -1362,18 +1386,18 @@ class InputModel {
   }
 
   /// Send scroll event with scroll distance [y].
-  Future<void> scroll(int y, {int? expectedRound}) async {
+  Future<void> scroll(int y, {int x = 0, int? expectedRound}) async {
     if (isViewCamera) return;
-    final evt = <String, dynamic>{
-      'id': id,
-      'type': 'wheel',
-      'y': y.toString(),
-    };
-    if (expectedRound != null && expectedRound > 0) {
-      evt['expected_round'] = '$expectedRound';
-    }
+    final evt = buildWheelMouseEventPayload(
+      id: id,
+      y: y,
+      x: x,
+      expectedRound: expectedRound,
+      peerPlatform: peerPlatform,
+      modify: modify,
+    );
     await bind.sessionSendMouse(
-        sessionId: sessionId, msg: json.encode(modify(evt)));
+        sessionId: sessionId, msg: json.encode(evt));
   }
 
   /// Reset key modifiers to false, including [shift], [ctrl], [alt] and [command].

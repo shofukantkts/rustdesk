@@ -339,6 +339,7 @@ class HostConnectionPlan {
     required this.bindingConfirmed,
     this.autoPublicPeerIds = const <String>{},
     required this.autoFallback,
+    this.manualSelection = false,
   });
 
   final String groupId;
@@ -346,6 +347,7 @@ class HostConnectionPlan {
   final bool bindingConfirmed;
   final Set<String> autoPublicPeerIds;
   final bool autoFallback;
+  final bool manualSelection;
 
   HostConnectionCandidate get first => candidates.first;
 
@@ -354,7 +356,10 @@ class HostConnectionPlan {
   /// Only confirmed bindings may switch channels automatically; a single
   /// unconfirmed address never becomes a multi-channel fallback plan.
   bool get allowsAutomaticFallback =>
-      bindingConfirmed && autoFallback && candidates.length > 1;
+      bindingConfirmed &&
+      autoFallback &&
+      candidates.length > 1 &&
+      !manualSelection;
 }
 
 /// Builds the ordered, de-duplicated candidate list for a host group.
@@ -1496,7 +1501,9 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
     final choice = HostChannelChoice(
       channel: candidate.channel,
       rttMs: candidate.rttMs,
-      fallback: candidate.kind == HostChannelKind.id && !anyDirectCandidate,
+      fallback: !plan.manualSelection &&
+          candidate.kind == HostChannelKind.id &&
+          !anyDirectCandidate,
     );
     showToast(choice.toastText, timeout: const Duration(seconds: 2));
     await widget.onConnect(
@@ -2271,14 +2278,29 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
   }
 
   void _connectChannel(HostChannel channel) {
+    final group = _group;
     final probe = _probes[channel.peerId];
-    Navigator.pop(
+    final plan = HostConnectionPlan(
+      groupId: group?.id ?? widget.groupId,
+      bindingConfirmed: group?.channelBindingConfirmed ?? false,
+      autoPublicPeerIds: group?.autoPublicPeerIds ?? const <String>{},
+      autoFallback: false,
+      manualSelection: true,
+      candidates: [
+        HostConnectionCandidate(
+          channel: channel,
+          kind: hostChannelKind(channel),
+          connectId: hostChannelConnectId(channel.peerId),
+          priority: 0,
+          ipv6Preferred: false,
+          rttMs:
+              probe?.state == HostProbeState.reachable ? probe?.rttMs : null,
+        ),
+      ],
+    );
+    Navigator.pop<HostConnectionPlan>(
       context,
-      HostChannelChoice(
-        channel: channel,
-        fallback: false,
-        rttMs: probe?.state == HostProbeState.reachable ? probe?.rttMs : null,
-      ),
+      plan,
     );
   }
 
@@ -2396,7 +2418,7 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
       showToast('暂无可自动使用的渠道，请先开启公网端点自动授权，或点选具体渠道连接');
       return;
     }
-    Navigator.pop(context, plan);
+    Navigator.pop<HostConnectionPlan>(context, plan);
   }
 
   Future<void> _confirmGroupBinding() async {

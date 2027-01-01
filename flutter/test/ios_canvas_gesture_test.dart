@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common/widgets/ios_canvas_gesture_recognizer.dart';
 import 'package:flutter_hbb/common/widgets/remote_input.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
@@ -2820,6 +2821,668 @@ void main() {
       expect(allowed, 2);
       expect(sends, 1);
     });
+
+    test('horizontal dx keeps sign and hit-remote gating', () {
+      final accumulator = IosWheelAccumulator();
+      expect(
+        iosTwoFingerWheelSteps(
+          hitsRemote: true,
+          accumulator: accumulator,
+          dy: 40,
+          sensitivity: 1.0,
+        ),
+        2,
+      );
+      expect(
+        iosTwoFingerWheelSteps(
+          hitsRemote: true,
+          accumulator: accumulator,
+          dy: -24,
+          sensitivity: 1.0,
+        ),
+        -1,
+      );
+      expect(accumulator.integral, closeTo(0.0, 1e-9));
+      expect(
+        iosTwoFingerWheelSteps(
+          hitsRemote: false,
+          accumulator: accumulator,
+          dy: -80,
+          sensitivity: 1.0,
+        ),
+        0,
+      );
+      expect(accumulator.integral, closeTo(0.0, 1e-9));
+    });
+  });
+
+  group('iOS two-finger scroll intent resolution', () {
+    test('remote scroll is kept when both fingers hit remote and can control',
+        () {
+      for (final intent in [
+        IosTwoFingerIntent.verticalScroll,
+        IosTwoFingerIntent.horizontalScroll,
+      ]) {
+        expect(
+          resolveIosTwoFingerScrollIntent(
+            intent: intent,
+            hitsRemote: true,
+            canControl: true,
+            primaryAxisPannable: false,
+          ),
+          intent,
+        );
+        expect(
+          resolveIosTwoFingerScrollIntent(
+            intent: intent,
+            hitsRemote: true,
+            canControl: true,
+            primaryAxisPannable: true,
+          ),
+          intent,
+        );
+      }
+    });
+
+    test('view-only canvas pans when zoomed, stays pending when not', () {
+      for (final intent in [
+        IosTwoFingerIntent.verticalScroll,
+        IosTwoFingerIntent.horizontalScroll,
+      ]) {
+        expect(
+          resolveIosTwoFingerScrollIntent(
+            intent: intent,
+            hitsRemote: true,
+            canControl: false,
+            primaryAxisPannable: true,
+          ),
+          IosTwoFingerIntent.pan,
+        );
+        expect(
+          resolveIosTwoFingerScrollIntent(
+            intent: intent,
+            hitsRemote: true,
+            canControl: false,
+            primaryAxisPannable: false,
+          ),
+          IosTwoFingerIntent.pending,
+        );
+      }
+    });
+
+    test('off-remote two-finger drag pans when zoomed, stays pending when not',
+        () {
+      for (final intent in [
+        IosTwoFingerIntent.verticalScroll,
+        IosTwoFingerIntent.horizontalScroll,
+      ]) {
+        expect(
+          resolveIosTwoFingerScrollIntent(
+            intent: intent,
+            hitsRemote: false,
+            canControl: true,
+            primaryAxisPannable: true,
+          ),
+          IosTwoFingerIntent.pan,
+        );
+        expect(
+          resolveIosTwoFingerScrollIntent(
+            intent: intent,
+            hitsRemote: false,
+            canControl: true,
+            primaryAxisPannable: false,
+          ),
+          IosTwoFingerIntent.pending,
+        );
+      }
+    });
+
+    test('horizontal scroll without peer support pans or stays pending', () {
+      expect(
+        resolveIosTwoFingerScrollIntent(
+          intent: IosTwoFingerIntent.horizontalScroll,
+          hitsRemote: true,
+          canControl: true,
+          primaryAxisPannable: true,
+          supportsHorizontalScroll: false,
+        ),
+        IosTwoFingerIntent.pan,
+      );
+      expect(
+        resolveIosTwoFingerScrollIntent(
+          intent: IosTwoFingerIntent.horizontalScroll,
+          hitsRemote: true,
+          canControl: true,
+          primaryAxisPannable: false,
+          supportsHorizontalScroll: false,
+        ),
+        IosTwoFingerIntent.pending,
+      );
+      expect(
+        resolveIosTwoFingerScrollIntent(
+          intent: IosTwoFingerIntent.horizontalScroll,
+          hitsRemote: false,
+          canControl: false,
+          primaryAxisPannable: true,
+          supportsHorizontalScroll: false,
+        ),
+        IosTwoFingerIntent.pan,
+      );
+      expect(
+        resolveIosTwoFingerScrollIntent(
+          intent: IosTwoFingerIntent.horizontalScroll,
+          hitsRemote: false,
+          canControl: false,
+          primaryAxisPannable: false,
+          supportsHorizontalScroll: false,
+        ),
+        IosTwoFingerIntent.pending,
+      );
+    });
+
+    test('vertical scroll still works when horizontal scroll is unsupported',
+        () {
+      expect(
+        resolveIosTwoFingerScrollIntent(
+          intent: IosTwoFingerIntent.verticalScroll,
+          hitsRemote: true,
+          canControl: true,
+          primaryAxisPannable: false,
+          supportsHorizontalScroll: false,
+        ),
+        IosTwoFingerIntent.verticalScroll,
+      );
+      expect(
+        resolveIosTwoFingerScrollIntent(
+          intent: IosTwoFingerIntent.verticalScroll,
+          hitsRemote: false,
+          canControl: true,
+          primaryAxisPannable: true,
+          supportsHorizontalScroll: false,
+        ),
+        IosTwoFingerIntent.pan,
+      );
+      expect(
+        resolveIosTwoFingerScrollIntent(
+          intent: IosTwoFingerIntent.verticalScroll,
+          hitsRemote: false,
+          canControl: true,
+          primaryAxisPannable: false,
+          supportsHorizontalScroll: false,
+        ),
+        IosTwoFingerIntent.pending,
+      );
+    });
+  });
+
+  group('iOS two-finger pending blocked scroll', () {
+    test('letterbox diagonal before entering remote never replays backlog', () {
+      final blockedAfterLetterbox = iosTwoFingerPendingHadBlockedScrollUpdate(
+        hadBlockedScroll: false,
+        hitsRemote: false,
+        canControl: true,
+        classified: IosTwoFingerIntent.pending,
+        resolved: IosTwoFingerIntent.pending,
+      );
+      expect(blockedAfterLetterbox, isTrue);
+
+      final blockedAfterCommit = iosTwoFingerPendingHadBlockedScrollUpdate(
+        hadBlockedScroll: blockedAfterLetterbox,
+        hitsRemote: true,
+        canControl: true,
+        classified: IosTwoFingerIntent.horizontalScroll,
+        resolved: IosTwoFingerIntent.horizontalScroll,
+      );
+      expect(blockedAfterCommit, isTrue);
+
+      const accumulatedDelta = Offset(24, 24);
+      const frameDelta = Offset(8, 0);
+      expect(
+        iosTwoFingerInitialScrollDelta(
+          firstFrame: true,
+          hadBlockedScroll: blockedAfterCommit,
+          accumulatedDelta: accumulatedDelta.dx,
+          frameDelta: frameDelta.dx,
+        ),
+        0.0,
+      );
+      expect(
+        iosTwoFingerInitialScrollDelta(
+          firstFrame: true,
+          hadBlockedScroll: false,
+          accumulatedDelta: accumulatedDelta.dx,
+          frameDelta: frameDelta.dx,
+        ),
+        accumulatedDelta.dx,
+      );
+
+      final accumulator = IosWheelAccumulator();
+      final crossingFrameDelta = iosTwoFingerInitialScrollDelta(
+        firstFrame: true,
+        hadBlockedScroll: blockedAfterCommit,
+        accumulatedDelta: accumulatedDelta.dy,
+        frameDelta: 21,
+      );
+      expect(
+        iosTwoFingerWheelSteps(
+          hitsRemote: true,
+          accumulator: accumulator,
+          dy: crossingFrameDelta,
+          sensitivity: 1.0,
+        ),
+        0,
+      );
+      expect(accumulator.integral, 0.0);
+
+      final followingFrameDelta = iosTwoFingerInitialScrollDelta(
+        firstFrame: false,
+        hadBlockedScroll: blockedAfterCommit,
+        accumulatedDelta: accumulatedDelta.dy,
+        frameDelta: 18,
+      );
+      expect(
+        iosTwoFingerWheelSteps(
+          hitsRemote: true,
+          accumulator: accumulator,
+          dy: followingFrameDelta,
+          sensitivity: 1.0,
+        ),
+        1,
+      );
+    });
+
+    test('letterbox touch-down zeroes the first scroll frame after crossing',
+        () {
+      const visible = Rect.fromLTWH(100, 0, 700, 600);
+      bool hitsRemote(Offset local) =>
+          isPointInIosRemoteRect(local, visible, visible);
+      bool hits(Offset first, Offset second) => iosTwoFingerWheelHitsRemote(
+            hitsRemote: hitsRemote,
+            firstLocal: first,
+            secondLocal: second,
+          );
+
+      var first = const Offset(99, 100);
+      var second = const Offset(105, 200);
+      expect(hits(first, second), isFalse);
+      var blocked = iosTwoFingerInitialBlockedScroll(
+        hitsRemote: hits(first, second),
+        canControl: true,
+      );
+      expect(blocked, isTrue);
+
+      final tracker = IosTwoFingerGestureTracker();
+      tracker.begin(
+        focalLocal: (first + second) / 2,
+        firstLocal: first,
+        secondLocal: second,
+      );
+
+      var gesture = IosTwoFingerIntent.pending;
+      var accumulatedDelta = Offset.zero;
+      final accumulator = IosWheelAccumulator();
+
+      int feed(Offset nextFirst, Offset nextSecond, Offset delta) {
+        first = nextFirst;
+        second = nextSecond;
+        accumulatedDelta += delta;
+        var firstFrame = false;
+        if (gesture == IosTwoFingerIntent.pending) {
+          final hitsNow = hits(first, second);
+          final classified = tracker.classify(
+            focalLocal: (first + second) / 2,
+            firstLocal: first,
+            secondLocal: second,
+            isPrimaryAxisPannable: (_) => false,
+          );
+          final resolved = resolveIosTwoFingerScrollIntent(
+            intent: classified,
+            hitsRemote: hitsNow,
+            canControl: true,
+            primaryAxisPannable: false,
+          );
+          blocked = iosTwoFingerPendingHadBlockedScrollUpdate(
+            hadBlockedScroll: blocked,
+            hitsRemote: hitsNow,
+            canControl: true,
+            classified: classified,
+            resolved: resolved,
+          );
+          if (resolved == IosTwoFingerIntent.pending) return 0;
+          gesture = resolved;
+          firstFrame = true;
+        }
+        if (gesture != IosTwoFingerIntent.horizontalScroll) return 0;
+        final dx = iosTwoFingerInitialScrollDelta(
+          firstFrame: firstFrame,
+          hadBlockedScroll: blocked,
+          accumulatedDelta: accumulatedDelta.dx,
+          frameDelta: delta.dx,
+        );
+        return iosTwoFingerWheelSteps(
+          hitsRemote: hits(first, second),
+          accumulator: accumulator,
+          dy: dx,
+          sensitivity: 2.0,
+        );
+      }
+
+      expect(feed(const Offset(109, 100), second, const Offset(10, 0)), 0);
+      expect(gesture, IosTwoFingerIntent.pending);
+
+      expect(
+        feed(const Offset(115, 100), const Offset(111, 200),
+            const Offset(6, 0)),
+        0,
+      );
+      expect(gesture, IosTwoFingerIntent.horizontalScroll);
+      expect(accumulatedDelta.dx, 16);
+      expect(accumulator.integral, 0.0);
+
+      expect(
+        feed(const Offset(123, 100), const Offset(119, 200),
+            const Offset(8, 0)),
+        1,
+      );
+      expect(accumulator.integral, 0.0);
+    });
+
+    test('remote touch-down preserves first-frame accumulated delta', () {
+      bool hitsRemote(Offset local) => local.dx >= 100;
+      bool hits(Offset first, Offset second) => iosTwoFingerWheelHitsRemote(
+            hitsRemote: hitsRemote,
+            firstLocal: first,
+            secondLocal: second,
+          );
+      const first = Offset(105, 100);
+      const second = Offset(115, 200);
+      expect(hits(first, second), isTrue);
+
+      final blocked = iosTwoFingerInitialBlockedScroll(
+        hitsRemote: hits(first, second),
+        canControl: true,
+      );
+      expect(blocked, isFalse);
+      expect(
+        iosTwoFingerInitialScrollDelta(
+          firstFrame: true,
+          hadBlockedScroll: blocked,
+          accumulatedDelta: 40,
+          frameDelta: 10,
+        ),
+        40,
+      );
+      expect(
+        iosTwoFingerInitialBlockedScroll(
+          hitsRemote: true,
+          canControl: false,
+        ),
+        isTrue,
+      );
+    });
+
+    test('scroll blocked by view-only or off-remote is marked blocked', () {
+      for (final hitsRemote in [true, false]) {
+        for (final canControl in [true, false]) {
+          if (hitsRemote && canControl) continue;
+          expect(
+            iosTwoFingerPendingHadBlockedScrollUpdate(
+              hadBlockedScroll: false,
+              hitsRemote: hitsRemote,
+              canControl: canControl,
+              classified: IosTwoFingerIntent.verticalScroll,
+              resolved: IosTwoFingerIntent.pending,
+            ),
+            isTrue,
+          );
+        }
+      }
+    });
+
+    test('off-remote unclassified drag marks blocked immediately', () {
+      expect(
+        iosTwoFingerPendingHadBlockedScrollUpdate(
+          hadBlockedScroll: false,
+          hitsRemote: false,
+          canControl: true,
+          classified: IosTwoFingerIntent.pan,
+          resolved: IosTwoFingerIntent.pan,
+        ),
+        isTrue,
+      );
+      expect(
+        iosTwoFingerPendingHadBlockedScrollUpdate(
+          hadBlockedScroll: false,
+          hitsRemote: true,
+          canControl: true,
+          classified: IosTwoFingerIntent.horizontalScroll,
+          resolved: IosTwoFingerIntent.horizontalScroll,
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  group('iOS two-finger scroll re-entry baseline', () {
+    for (final intent in [
+      IosTwoFingerIntent.verticalScroll,
+      IosTwoFingerIntent.horizontalScroll,
+    ]) {
+      test('${intent.name} resets after leaving and re-entering remote', () {
+        final accumulator = IosWheelAccumulator();
+        var wasOffRemote = false;
+
+        int feed({required bool hitsRemote, required double delta}) {
+          final decision = iosTwoFingerScrollFrameDecision(
+            hitsRemote: hitsRemote,
+            wasOffRemote: wasOffRemote,
+          );
+          wasOffRemote = decision.nextWasOffRemote;
+          if (decision.resetAccumulator) {
+            accumulator.reset();
+          }
+          if (decision.suppress) {
+            return 0;
+          }
+          return iosTwoFingerWheelSteps(
+            hitsRemote: hitsRemote,
+            accumulator: accumulator,
+            dy: delta,
+            sensitivity: 1.0,
+          );
+        }
+
+        expect(feed(hitsRemote: true, delta: 48), 3);
+        expect(accumulator.integral, 0.0);
+        expect(feed(hitsRemote: true, delta: 8), 0);
+        expect(accumulator.integral, closeTo(0.5, 1e-9));
+        expect(wasOffRemote, isFalse);
+
+        expect(feed(hitsRemote: false, delta: 8), 0);
+        expect(accumulator.integral, 0.0);
+        expect(wasOffRemote, isTrue);
+
+        expect(feed(hitsRemote: true, delta: 21), 0);
+        expect(accumulator.integral, 0.0);
+        expect(wasOffRemote, isFalse);
+
+        expect(feed(hitsRemote: true, delta: 8), 0);
+        expect(accumulator.integral, closeTo(0.5, 1e-9));
+        expect(feed(hitsRemote: true, delta: 8), 1);
+        expect(accumulator.integral, 0.0);
+      });
+    }
+  });
+
+  group('iOS wheel mouse payload', () {
+    Map<String, dynamic> Function(Map<String, dynamic>) modifiers({
+      bool shift = false,
+      bool ctrl = false,
+      bool alt = false,
+      bool command = false,
+    }) {
+      return (evt) {
+        if (ctrl) evt['ctrl'] = 'true';
+        if (shift) evt['shift'] = 'true';
+        if (alt) evt['alt'] = 'true';
+        if (command) evt['command'] = 'true';
+        return evt;
+      };
+    }
+
+    test('macOS horizontal wheel drops shift but keeps other modifiers', () {
+      final payload = buildWheelMouseEventPayload(
+        id: 'peer-1',
+        y: 0,
+        x: 2,
+        expectedRound: 7,
+        peerPlatform: kPeerPlatformMacOS,
+        modify: modifiers(shift: true, ctrl: true, alt: true, command: true),
+      );
+      expect(payload.containsKey('shift'), isFalse);
+      expect(payload['ctrl'], 'true');
+      expect(payload['alt'], 'true');
+      expect(payload['command'], 'true');
+      expect(payload['x'], '2');
+      expect(payload['y'], '0');
+      expect(payload['expected_round'], '7');
+      expect(payload['type'], 'wheel');
+      expect(payload['id'], 'peer-1');
+    });
+
+    test('macOS vertical wheel keeps shift', () {
+      final payload = buildWheelMouseEventPayload(
+        id: 'peer-1',
+        y: 2,
+        peerPlatform: kPeerPlatformMacOS,
+        modify: modifiers(shift: true),
+      );
+      expect(payload['shift'], 'true');
+      expect(payload.containsKey('x'), isFalse);
+    });
+
+    test('Linux horizontal wheel keeps shift', () {
+      final payload = buildWheelMouseEventPayload(
+        id: 'peer-1',
+        y: 0,
+        x: 2,
+        peerPlatform: kPeerPlatformLinux,
+        modify: modifiers(shift: true),
+      );
+      expect(payload['shift'], 'true');
+      expect(payload['x'], '2');
+      expect(payload['y'], '0');
+    });
+
+    test('vertical-only wheel omits x and non-positive expected_round', () {
+      final payload = buildWheelMouseEventPayload(
+        id: 'peer-1',
+        y: 1,
+        expectedRound: 0,
+        modify: modifiers(),
+      );
+      expect(payload.containsKey('x'), isFalse);
+      expect(payload.containsKey('expected_round'), isFalse);
+      expect(payload.keys.toSet(), {'id', 'type', 'y'});
+    });
+  });
+
+  group('iOS two-finger initial scroll delta', () {
+    test('first frame replays accumulated delta when not previously blocked',
+        () {
+      expect(
+        iosTwoFingerInitialScrollDelta(
+          firstFrame: true,
+          hadBlockedScroll: false,
+          accumulatedDelta: 40,
+          frameDelta: 6,
+        ),
+        40,
+      );
+    });
+
+    test('first frame after a blocked letterbox scroll zeroes delta', () {
+      expect(
+        iosTwoFingerInitialScrollDelta(
+          firstFrame: true,
+          hadBlockedScroll: true,
+          accumulatedDelta: 40,
+          frameDelta: 21,
+        ),
+        0.0,
+      );
+    });
+
+    test('subsequent frames always use only frame delta', () {
+      expect(
+        iosTwoFingerInitialScrollDelta(
+          firstFrame: false,
+          hadBlockedScroll: false,
+          accumulatedDelta: 40,
+          frameDelta: 6,
+        ),
+        6,
+      );
+      expect(
+        iosTwoFingerInitialScrollDelta(
+          firstFrame: false,
+          hadBlockedScroll: true,
+          accumulatedDelta: 40,
+          frameDelta: 6,
+        ),
+        6,
+      );
+    });
+  });
+
+  group('iOS two-finger classification without horizontal scroll', () {
+    test('6.5pt horizontal move stays pending instead of panning', () {
+      final tracker = IosTwoFingerGestureTracker();
+      tracker.begin(
+        focalLocal: const Offset(200, 300),
+        firstLocal: const Offset(200, 250),
+        secondLocal: const Offset(200, 350),
+      );
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(206.5, 300),
+          firstLocal: const Offset(206.5, 250),
+          secondLocal: const Offset(206.5, 350),
+          isPrimaryAxisPannable: (_) => true,
+          enableHorizontalScroll: false,
+        ),
+        IosTwoFingerIntent.pending,
+      );
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(206.5, 300),
+          firstLocal: const Offset(181.5, 250),
+          secondLocal: const Offset(231.5, 350),
+          isPrimaryAxisPannable: (_) => true,
+          enableHorizontalScroll: false,
+        ),
+        IosTwoFingerIntent.pinch,
+      );
+    });
+
+    test('7.5pt horizontal move commits pan', () {
+      final tracker = IosTwoFingerGestureTracker();
+      tracker.begin(
+        focalLocal: const Offset(200, 300),
+        firstLocal: const Offset(200, 250),
+        secondLocal: const Offset(200, 350),
+      );
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(207.5, 300),
+          firstLocal: const Offset(207.5, 250),
+          secondLocal: const Offset(207.5, 350),
+          isPrimaryAxisPannable: (_) => true,
+          enableHorizontalScroll: false,
+        ),
+        IosTwoFingerIntent.pan,
+      );
+    });
   });
 
   group('iOS two-finger intent classification', () {
@@ -2963,21 +3626,147 @@ void main() {
       );
       expect(
         tracker.classify(
-          focalLocal: const Offset(208, 300),
-          firstLocal: const Offset(158, 300),
-          secondLocal: const Offset(258, 300),
+          focalLocal: const Offset(206, 306),
+          firstLocal: const Offset(156, 306),
+          secondLocal: const Offset(256, 306),
           isPrimaryAxisPannable: (_) => false,
         ),
         IosTwoFingerIntent.pending,
       );
       expect(
         tracker.classify(
-          focalLocal: const Offset(208, 300),
-          firstLocal: const Offset(158, 300),
-          secondLocal: const Offset(258, 300),
+          focalLocal: const Offset(206, 306),
+          firstLocal: const Offset(156, 306),
+          secondLocal: const Offset(256, 306),
           isPrimaryAxisPannable: (_) => true,
         ),
         IosTwoFingerIntent.pan,
+      );
+    });
+
+    test('horizontal scroll needs both fingers moving horizontally at least 2pt',
+        () {
+      final tracker = IosTwoFingerGestureTracker();
+      tracker.begin(
+        focalLocal: const Offset(200, 300),
+        firstLocal: const Offset(200, 250),
+        secondLocal: const Offset(200, 350),
+      );
+      // Only one finger moved: centroid is 4.5pt, below the 6pt threshold.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(204.5, 300),
+          firstLocal: const Offset(209, 250),
+          secondLocal: const Offset(200, 350),
+          isPrimaryAxisPannable: (_) => true,
+        ),
+        IosTwoFingerIntent.pending,
+      );
+      // Both fingers moved right 4pt together: centroid is 4pt.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(204, 300),
+          firstLocal: const Offset(204, 250),
+          secondLocal: const Offset(204, 350),
+          isPrimaryAxisPannable: (_) => true,
+        ),
+        IosTwoFingerIntent.pending,
+      );
+      // Both fingers moved right 7pt: horizontal scroll.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(207, 300),
+          firstLocal: const Offset(207, 250),
+          secondLocal: const Offset(207, 350),
+          isPrimaryAxisPannable: (_) => false,
+        ),
+        IosTwoFingerIntent.horizontalScroll,
+      );
+      // Both fingers moved left 7pt: horizontal scroll in the reverse direction.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(193, 300),
+          firstLocal: const Offset(193, 250),
+          secondLocal: const Offset(193, 350),
+          isPrimaryAxisPannable: (_) => false,
+        ),
+        IosTwoFingerIntent.horizontalScroll,
+      );
+    });
+
+    test('horizontal scroll dominates vertical when |cx| >= 1.35 * |cy|', () {
+      final tracker = IosTwoFingerGestureTracker();
+      tracker.begin(
+        focalLocal: const Offset(200, 300),
+        firstLocal: const Offset(150, 300),
+        secondLocal: const Offset(250, 300),
+      );
+      // |cx| = 10, |cy| = 7: 10 >= 1.35 * 7 = 9.45 -> horizontal scroll.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(210, 307),
+          firstLocal: const Offset(160, 307),
+          secondLocal: const Offset(260, 307),
+          isPrimaryAxisPannable: (_) => false,
+        ),
+        IosTwoFingerIntent.horizontalScroll,
+      );
+      // |cx| = 7, |cy| = 10: 10 >= 1.35 * 7 = 9.45 -> vertical scroll.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(207, 310),
+          firstLocal: const Offset(157, 310),
+          secondLocal: const Offset(257, 310),
+          isPrimaryAxisPannable: (_) => false,
+        ),
+        IosTwoFingerIntent.verticalScroll,
+      );
+      // |cx| = 10, |cy| = 8: neither axis clears 1.35x -> diagonal pan.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(210, 308),
+          firstLocal: const Offset(160, 308),
+          secondLocal: const Offset(260, 308),
+          isPrimaryAxisPannable: (_) => true,
+        ),
+        IosTwoFingerIntent.pan,
+      );
+    });
+
+    test('horizontal scroll can still become pinch before first wheel', () {
+      final tracker = IosTwoFingerGestureTracker();
+      tracker.begin(
+        focalLocal: const Offset(200, 300),
+        firstLocal: const Offset(150, 300),
+        secondLocal: const Offset(250, 300),
+      );
+      // Centroid drifts right 7pt with no span change: horizontal scroll wins.
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(207, 300),
+          firstLocal: const Offset(157, 300),
+          secondLocal: const Offset(257, 300),
+          isPrimaryAxisPannable: (_) => false,
+        ),
+        IosTwoFingerIntent.horizontalScroll,
+      );
+      // Spreading 20pt more clears both pinch thresholds before any wheel step.
+      expect(
+        tracker.isPinchIntent(
+          focalLocal: const Offset(207, 300),
+          firstLocal: const Offset(147, 300),
+          secondLocal: const Offset(267, 300),
+        ),
+        isTrue,
+      );
+      expect(
+        tracker.classify(
+          focalLocal: const Offset(207, 300),
+          firstLocal: const Offset(147, 300),
+          secondLocal: const Offset(267, 300),
+          isPrimaryAxisPannable: (_) => false,
+        ),
+        IosTwoFingerIntent.pinch,
       );
     });
   });
@@ -3116,6 +3905,11 @@ void main() {
           iosTwoFingerIntentAllowedWithCanvasLock(
               canvasLocked: true,
               intent: IosTwoFingerIntent.verticalScroll),
+          isTrue);
+      expect(
+          iosTwoFingerIntentAllowedWithCanvasLock(
+              canvasLocked: true,
+              intent: IosTwoFingerIntent.horizontalScroll),
           isTrue);
       expect(
           iosTwoFingerIntentAllowedWithCanvasLock(

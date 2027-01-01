@@ -60,7 +60,13 @@ bool isSpecialHoldDragActive = false;
 // Cache the last focal point to calculate deltas in special hold-drag mode.
 Offset _lastSpecialHoldDragFocalPoint = Offset.zero;
 
-enum _IosTwoFingerGesture { pending, pinch, verticalScroll, pan }
+enum _IosTwoFingerGesture {
+  pending,
+  pinch,
+  verticalScroll,
+  horizontalScroll,
+  pan,
+}
 
 enum _IosThreeFingerIntent { pending, scroll, appSwitch }
 
@@ -84,7 +90,8 @@ bool iosTwoFingerIntentAllowedWithCanvasLock({
   required IosTwoFingerIntent intent,
 }) {
   if (!canvasLocked) return true;
-  return intent == IosTwoFingerIntent.verticalScroll;
+  return intent == IosTwoFingerIntent.verticalScroll ||
+      intent == IosTwoFingerIntent.horizontalScroll;
 }
 
 bool iosTwoFingerWheelHitsRemote({
@@ -94,6 +101,86 @@ bool iosTwoFingerWheelHitsRemote({
 }) {
   if (firstLocal == null || secondLocal == null) return false;
   return hitsRemote(firstLocal) && hitsRemote(secondLocal);
+}
+
+bool iosTwoFingerInitialBlockedScroll({
+  required bool hitsRemote,
+  required bool canControl,
+}) =>
+    !hitsRemote || !canControl;
+
+IosTwoFingerIntent resolveIosTwoFingerScrollIntent({
+  required IosTwoFingerIntent intent,
+  required bool hitsRemote,
+  required bool canControl,
+  required bool primaryAxisPannable,
+  bool supportsHorizontalScroll = true,
+}) {
+  if (intent != IosTwoFingerIntent.verticalScroll &&
+      intent != IosTwoFingerIntent.horizontalScroll) {
+    return intent;
+  }
+  if (intent == IosTwoFingerIntent.horizontalScroll &&
+      !supportsHorizontalScroll) {
+    return primaryAxisPannable
+        ? IosTwoFingerIntent.pan
+        : IosTwoFingerIntent.pending;
+  }
+  if (hitsRemote && canControl) return intent;
+  if (primaryAxisPannable) return IosTwoFingerIntent.pan;
+  return IosTwoFingerIntent.pending;
+}
+
+bool iosTwoFingerPendingHadBlockedScrollUpdate({
+  required bool hadBlockedScroll,
+  required bool hitsRemote,
+  required bool canControl,
+  required IosTwoFingerIntent classified,
+  required IosTwoFingerIntent resolved,
+}) {
+  if (hadBlockedScroll) return true;
+  if (!hitsRemote || !canControl) return true;
+  if (resolved != IosTwoFingerIntent.pending) return false;
+  return classified == IosTwoFingerIntent.verticalScroll ||
+      classified == IosTwoFingerIntent.horizontalScroll;
+}
+
+double iosTwoFingerInitialScrollDelta({
+  required bool firstFrame,
+  required bool hadBlockedScroll,
+  required double accumulatedDelta,
+  required double frameDelta,
+}) {
+  if (firstFrame) {
+    return hadBlockedScroll ? 0.0 : accumulatedDelta;
+  }
+  return frameDelta;
+}
+
+({bool suppress, bool nextWasOffRemote, bool resetAccumulator})
+    iosTwoFingerScrollFrameDecision({
+  required bool hitsRemote,
+  required bool wasOffRemote,
+}) {
+  if (!hitsRemote) {
+    return (
+      suppress: true,
+      nextWasOffRemote: true,
+      resetAccumulator: true,
+    );
+  }
+  if (wasOffRemote) {
+    return (
+      suppress: true,
+      nextWasOffRemote: false,
+      resetAccumulator: true,
+    );
+  }
+  return (
+    suppress: false,
+    nextWasOffRemote: false,
+    resetAccumulator: false,
+  );
 }
 
 int iosTwoFingerWheelSteps({
@@ -163,6 +250,8 @@ class _RawTouchGestureDetectorRegionState
   bool _iosScrollHapticSent = false;
   _IosTwoFingerGesture _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
   Offset _iosTwoFingerDelta = Offset.zero;
+  bool _iosTwoFingerPendingHadBlockedScroll = false;
+  bool _iosTwoFingerScrollWasOffRemote = false;
   final IosWheelAccumulator _iosTwoFingerWheel = IosWheelAccumulator();
   final IosWheelAccumulator _iosThreeFingerWheel = IosWheelAccumulator();
   bool _iosTwoFingerHadMouseDown = false;
@@ -292,6 +381,8 @@ class _RawTouchGestureDetectorRegionState
   void _resetIosMultiFingerGesture() {
     _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
     _iosTwoFingerDelta = Offset.zero;
+    _iosTwoFingerPendingHadBlockedScroll = false;
+    _iosTwoFingerScrollWasOffRemote = false;
     _iosTwoFingerWheel.reset();
     _iosTwoFingerHadMouseDown = false;
     _iosTwoFingerTracker.reset();
@@ -494,6 +585,11 @@ class _RawTouchGestureDetectorRegionState
       Offset focalLocal, Offset? firstLocal, Offset? secondLocal) {
     _iosTwoFingerGesture = _IosTwoFingerGesture.pending;
     _iosTwoFingerDelta = Offset.zero;
+    _iosTwoFingerPendingHadBlockedScroll = iosTwoFingerInitialBlockedScroll(
+      hitsRemote: _iosTwoFingersHitRemote(firstLocal, secondLocal),
+      canControl: _iosGestureBridge.canControl,
+    );
+    _iosTwoFingerScrollWasOffRemote = false;
     _iosTwoFingerWheel.reset();
     _iosScrollHapticSent = false;
     _scale = 1.0;
@@ -532,6 +628,7 @@ class _RawTouchGestureDetectorRegionState
       secondLocal: secondLocal,
       scale: scale,
       isPrimaryAxisPannable: _iosPrimaryAxisPannable,
+      enableHorizontalScroll: !ffiModel.isPeerMobile,
     );
   }
 
@@ -569,28 +666,44 @@ class _RawTouchGestureDetectorRegionState
     final tracker = _iosTwoFingerTracker;
     var firstFrame = false;
     if (_iosTwoFingerGesture == _IosTwoFingerGesture.pending) {
-      var intent = _classifyIosTwoFingerIntent(
+      final hitsRemote = _iosTwoFingersHitRemote(firstLocal, secondLocal);
+      final canControl = _iosGestureBridge.canControl;
+      final classified = _classifyIosTwoFingerIntent(
         localFocal: localFocal,
         firstLocal: firstLocal,
         secondLocal: secondLocal,
         scale: scale,
       );
-      if (intent == IosTwoFingerIntent.verticalScroll &&
-          !_iosTwoFingersHitRemote(firstLocal, secondLocal)) {
-        intent = _iosPrimaryAxisPannable(_iosTwoFingerDelta)
-            ? IosTwoFingerIntent.pan
-            : IosTwoFingerIntent.pending;
+      final intent = resolveIosTwoFingerScrollIntent(
+        intent: classified,
+        hitsRemote: hitsRemote,
+        canControl: canControl,
+        primaryAxisPannable: _iosPrimaryAxisPannable(_iosTwoFingerDelta),
+        supportsHorizontalScroll: !ffiModel.isPeerMobile,
+      );
+      _iosTwoFingerPendingHadBlockedScroll =
+          iosTwoFingerPendingHadBlockedScrollUpdate(
+        hadBlockedScroll: _iosTwoFingerPendingHadBlockedScroll,
+        hitsRemote: hitsRemote,
+        canControl: canControl,
+        classified: classified,
+        resolved: intent,
+      );
+      if (intent == IosTwoFingerIntent.pending) {
+        return;
       }
-      if (intent == IosTwoFingerIntent.pending) return;
       _iosTwoFingerGesture = switch (intent) {
         IosTwoFingerIntent.pinch => _IosTwoFingerGesture.pinch,
         IosTwoFingerIntent.verticalScroll =>
           _IosTwoFingerGesture.verticalScroll,
+        IosTwoFingerIntent.horizontalScroll =>
+          _IosTwoFingerGesture.horizontalScroll,
         IosTwoFingerIntent.pan => _IosTwoFingerGesture.pan,
         IosTwoFingerIntent.pending => _IosTwoFingerGesture.pending,
       };
       firstFrame = true;
-    } else if (_iosTwoFingerGesture == _IosTwoFingerGesture.verticalScroll &&
+    } else if ((_iosTwoFingerGesture == _IosTwoFingerGesture.verticalScroll ||
+            _iosTwoFingerGesture == _IosTwoFingerGesture.horizontalScroll) &&
         !_iosTwoFingerScrollLocked) {
       if (tracker.isPinchIntent(
         focalLocal: localFocal,
@@ -608,6 +721,8 @@ class _RawTouchGestureDetectorRegionState
       _IosTwoFingerGesture.pending => IosTwoFingerIntent.pending,
       _IosTwoFingerGesture.pinch => IosTwoFingerIntent.pinch,
       _IosTwoFingerGesture.verticalScroll => IosTwoFingerIntent.verticalScroll,
+      _IosTwoFingerGesture.horizontalScroll =>
+        IosTwoFingerIntent.horizontalScroll,
       _IosTwoFingerGesture.pan => IosTwoFingerIntent.pan,
     };
     if (!iosTwoFingerIntentAllowedWithCanvasLock(
@@ -619,10 +734,28 @@ class _RawTouchGestureDetectorRegionState
 
     switch (_iosTwoFingerGesture) {
       case _IosTwoFingerGesture.verticalScroll:
-        final dy = firstFrame ? _iosTwoFingerDelta.dy : delta.dy;
+        final dy = iosTwoFingerInitialScrollDelta(
+          firstFrame: firstFrame,
+          hadBlockedScroll: _iosTwoFingerPendingHadBlockedScroll,
+          accumulatedDelta: _iosTwoFingerDelta.dy,
+          frameDelta: delta.dy,
+        );
         _scrollFromIosTwoFingerDrag(
           dy,
           hitsRemote: _iosTwoFingersHitRemote(firstLocal, secondLocal),
+        );
+        return;
+      case _IosTwoFingerGesture.horizontalScroll:
+        final dx = iosTwoFingerInitialScrollDelta(
+          firstFrame: firstFrame,
+          hadBlockedScroll: _iosTwoFingerPendingHadBlockedScroll,
+          accumulatedDelta: _iosTwoFingerDelta.dx,
+          frameDelta: delta.dx,
+        );
+        _scrollFromIosTwoFingerDrag(
+          dx,
+          hitsRemote: _iosTwoFingersHitRemote(firstLocal, secondLocal),
+          horizontal: true,
         );
         return;
       case _IosTwoFingerGesture.pan:
@@ -773,12 +906,15 @@ class _RawTouchGestureDetectorRegionState
     }
   }
 
-  void _enqueueIosScroll(int steps, IosInputRound round) {
+  void _enqueueIosScroll(int y, IosInputRound round, {int x = 0}) {
     final bridge = _iosGestureBridge;
     inputModel.iosInputQueue.enqueue(() async {
       if (!bridge.canControl || !bridge.isRoundAlive(round)) return;
-      await inputModel.scroll(steps,
-          expectedRound: round.rustConnectionRound);
+      await inputModel.scroll(
+        y,
+        x: x,
+        expectedRound: round.rustConnectionRound,
+      );
     });
   }
 
@@ -1238,11 +1374,26 @@ class _RawTouchGestureDetectorRegionState
     }
   }
 
-  void _scrollFromIosTwoFingerDrag(double dy, {required bool hitsRemote}) {
+  void _scrollFromIosTwoFingerDrag(
+    double delta, {
+    required bool hitsRemote,
+    bool horizontal = false,
+  }) {
     final round = _iosTwoFingerRound;
     if (round == null ||
         !_iosGestureBridge.canControl ||
         !_iosGestureBridge.isRoundAlive(round)) {
+      return;
+    }
+    final decision = iosTwoFingerScrollFrameDecision(
+      hitsRemote: hitsRemote,
+      wasOffRemote: _iosTwoFingerScrollWasOffRemote,
+    );
+    _iosTwoFingerScrollWasOffRemote = decision.nextWasOffRemote;
+    if (decision.resetAccumulator) {
+      _iosTwoFingerWheel.reset();
+    }
+    if (decision.suppress) {
       return;
     }
     // Linear, high-sensitivity accumulation preserving fractional deltas so
@@ -1250,12 +1401,16 @@ class _RawTouchGestureDetectorRegionState
     final steps = iosTwoFingerWheelSteps(
       hitsRemote: hitsRemote,
       accumulator: _iosTwoFingerWheel,
-      dy: dy,
+      dy: delta,
       sensitivity: IosRemoteInputSensitivity.scrollMultiplier,
     );
     if (steps != 0) {
       _iosTwoFingerScrollLocked = true;
-      _enqueueIosScroll(steps, round);
+      if (horizontal) {
+        _enqueueIosScroll(0, round, x: steps);
+      } else {
+        _enqueueIosScroll(steps, round);
+      }
       if (!_iosScrollHapticSent) {
         _iosScrollHapticSent = true;
         HapticFeedback.selectionClick();
@@ -1289,7 +1444,8 @@ class _RawTouchGestureDetectorRegionState
     if (!isSpecialHoldDragActive &&
         !(isIOS &&
             !widget.isCamera &&
-            iosGesture == _IosTwoFingerGesture.verticalScroll &&
+            (iosGesture == _IosTwoFingerGesture.verticalScroll ||
+                iosGesture == _IosTwoFingerGesture.horizontalScroll) &&
             !iosHadMouseDown)) {
       await inputModel.sendMouse('up', MouseButtons.left,
           expectedRound: iosRound?.rustConnectionRound);
