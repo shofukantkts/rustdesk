@@ -70,6 +70,7 @@ class RemotePage extends StatefulWidget {
   RemotePage(
       {Key? key,
       required this.id,
+      this.iosChannelPeerId,
       this.password,
       this.isSharedPassword,
       this.forceRelay,
@@ -77,6 +78,7 @@ class RemotePage extends StatefulWidget {
       : super(key: key);
 
   final String id;
+  final String? iosChannelPeerId;
   final String? password;
   final bool? isSharedPassword;
   final bool? forceRelay;
@@ -181,6 +183,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final Set<int> _iosCanvasPhysicalPointers = <int>{};
   PointerEvent? _iosCanvasLastPointerEvent;
   bool _iosHostChannelRecorded = false;
+  bool _iosHostChannelOutcomeRecorded = false;
   int _iosLastDelaySampleRevision = 0;
 
   Worker? _waylandKeyboardGateWorker;
@@ -212,13 +215,25 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
     );
+    _sessionGeneration = gFFI.sessionGeneration;
+    if (_sessionRegistered) {
+      registerIosMobileSessionToken(
+        widget.sessionToken,
+        sessionId,
+        sessionGeneration: _sessionGeneration,
+      );
+      IosChannelFallbackCoordinator.instance.onPageStarted(
+        token: widget.sessionToken,
+        sessionId: sessionId,
+        sessionGeneration: _sessionGeneration,
+      );
+    }
     _iosCursorSize = IosCursorSizeController(
       peerId: widget.id,
       readOption: (key) => bind.mainGetLocalOption(key: key),
       writeOption: (key, value) =>
           bind.mainSetLocalOption(key: key, value: value),
     );
-    _sessionGeneration = gFFI.sessionGeneration;
     if (!_sessionRegistered) {
       widget.sessionToken?.settleFromPage();
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -647,12 +662,27 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void _recordIosHostChannel() {
-    if (!isIOS || _iosHostChannelRecorded) return;
-    final peerInfo = gFFI.ffiModel.pi;
+    if (!isIOS) return;
+    final ffiModel = gFFI.ffiModel;
+    final rawPeerId = widget.iosChannelPeerId ?? widget.id;
+    final peerInfo = ffiModel.pi;
+    if (!_iosHostChannelOutcomeRecorded &&
+        ffiModel.isPeerInfoReadyForCurrentRound &&
+        peerInfo.isSet.value) {
+      _iosHostChannelOutcomeRecorded = true;
+      final direct = ffiModel.direct == true;
+      final streamType = ffiModel.cachedPeerData.streamType;
+      unawaited(IosHostGroups.instance.recordChannelSuccess(
+        rawPeerId,
+        direct: direct,
+        streamType: streamType,
+      ));
+    }
+    if (_iosHostChannelRecorded) return;
     if (!peerInfo.isSet.value || peerInfo.hostname.trim().isEmpty) return;
     _iosHostChannelRecorded = true;
     unawaited(IosHostGroups.instance.recordConnectedHost(
-      peerId: widget.id,
+      peerId: rawPeerId,
       hostname: peerInfo.hostname,
     ));
   }
@@ -1088,6 +1118,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             await bind.sessionClose(sessionId: closingSessionId);
           } catch (error, stack) {
             debugPrint('Session close failed: $error\n$stack');
+            notifyIosMobileSessionCloseFailed(
+              closingSessionId,
+              sessionGeneration: closingGeneration,
+            );
           }
         }
         if (registered && ownsSession()) {

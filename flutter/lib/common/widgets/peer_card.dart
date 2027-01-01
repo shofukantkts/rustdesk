@@ -11,6 +11,7 @@ import 'package:provider/provider.dart';
 
 import '../../common.dart';
 import '../../common/formatter/id_formatter.dart';
+import '../../mobile/widgets/ios_host_groups.dart';
 import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
@@ -1546,13 +1547,17 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
     bool isRDP = false,
     bool isTerminal = false,
     String? connectId,
-    BaseAb? sourceAb}) async {
+    BaseAb? sourceAb,
+    HostConnectionPlan? iosConnectionPlan,
+    String? iosChannelPeerId}) async {
   var password = '';
   bool isSharedPassword = false;
+  BaseAb? capturedBook;
   if (tab == PeerTabIndex.ab) {
     // Capture credentials synchronously before any await so a later address
     // book switch cannot change the password used for this connection.
     final ab = sourceAb ?? gFFI.abModel.current;
+    capturedBook = ab;
     if (!ab.isPersonal()) {
       if (peer.password.isNotEmpty) {
         password = peer.password;
@@ -1576,6 +1581,16 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       );
     }
   }
+  IosCredentialsResolver? iosCredentialResolver;
+  if (iosConnectionPlan != null) {
+    final book = capturedBook;
+    if (tab == PeerTabIndex.ab && book != null) {
+      iosCredentialResolver =
+          iosAddressBookCredentialResolver(book, iosConnectionPlan);
+    } else {
+      iosCredentialResolver = (_) => const IosConnectionCredentials();
+    }
+  }
   connect(context, connectId ?? peer.id,
       password: password,
       isSharedPassword: isSharedPassword,
@@ -1583,5 +1598,8 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       isTerminal: isTerminal,
       isViewCamera: isViewCamera,
       isTcpTunneling: isTcpTunneling,
-      isRDP: isRDP);
+      isRDP: isRDP,
+      iosConnectionPlan: iosConnectionPlan,
+      iosChannelPeerId: iosChannelPeerId ?? peer.id,
+      iosCredentialResolver: iosCredentialResolver);
 }

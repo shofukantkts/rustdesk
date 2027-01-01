@@ -234,10 +234,12 @@ class _PeersViewState extends State<_PeersView>
   /// tab may use address book credentials; recent/favorite/LAN entries with the
   /// same id must not inherit the shared password.
   void _connectResolvedPeer(BuildContext context, String originalId,
-      {BaseAb? sourceAb}) {
+      {BaseAb? sourceAb, HostConnectionPlan? iosConnectionPlan}) {
     final dialId = hostChannelConnectId(originalId);
     if (widget.peerTabIndex != PeerTabIndex.ab) {
-      connect(context, dialId);
+      connect(context, dialId,
+          iosConnectionPlan: iosConnectionPlan,
+          iosChannelPeerId: originalId);
       return;
     }
     final book = sourceAb ?? gFFI.abModel.current;
@@ -249,7 +251,12 @@ class _PeersViewState extends State<_PeersView>
       }
     }
     if (peer == null) {
-      connect(context, dialId);
+      connect(context, dialId,
+          iosConnectionPlan: iosConnectionPlan,
+          iosChannelPeerId: originalId,
+          iosCredentialResolver: iosConnectionPlan == null
+              ? null
+              : iosAddressBookCredentialResolver(book, iosConnectionPlan));
       return;
     }
     connectInPeerTab(
@@ -258,6 +265,8 @@ class _PeersViewState extends State<_PeersView>
       PeerTabIndex.ab,
       connectId: dialId,
       sourceAb: book,
+      iosConnectionPlan: iosConnectionPlan,
+      iosChannelPeerId: originalId,
     );
   }
 
@@ -296,7 +305,7 @@ class _PeersViewState extends State<_PeersView>
                         isMultiSelectionMode: () =>
                             gFFI.peerTabModel.multiSelectionMode,
                         onSelect: () => gFFI.peerTabModel.select(peer),
-                        onConnect: (selectedPeerId, sourceAb) async {
+                        onConnect: (selectedPeerId, sourceAb, plan) async {
                           final selectedPeer = selectedPeerId == peer.id
                               ? peer
                               : Peer.fromJson({
@@ -308,6 +317,7 @@ class _PeersViewState extends State<_PeersView>
                             selectedPeer,
                             widget.peerTabIndex,
                             sourceAb: sourceAb,
+                            iosConnectionPlan: plan,
                           );
                         },
                         child: peerCard,
@@ -423,8 +433,9 @@ class _PeersViewState extends State<_PeersView>
           platform: peer.platform,
           isMultiSelectionMode: () => gFFI.peerTabModel.multiSelectionMode,
           onSelect: () => gFFI.peerTabModel.select(peer),
-          onConnect: (selectedPeerId, sourceAb) async {
-            _connectResolvedPeer(context, selectedPeerId, sourceAb: sourceAb);
+          onConnect: (selectedPeerId, sourceAb, plan) async {
+            _connectResolvedPeer(context, selectedPeerId,
+                sourceAb: sourceAb, iosConnectionPlan: plan);
           },
           child: peerCard,
         ),

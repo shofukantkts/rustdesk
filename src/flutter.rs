@@ -229,7 +229,7 @@ pub struct FlutterHandler {
     closing_event_streams: Arc<RwLock<HashMap<SessionID, StreamSink<EventToUI>>>>,
     // connection rounds of this session that have not finished settling their
     // local jobs yet; the last one releases closing_event_streams
-    active_io_rounds: Arc<Mutex<HashSet<u32>>>,
+    active_io_rounds: Arc<Mutex<ActiveIoRounds>>,
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
@@ -240,6 +240,12 @@ pub struct FlutterHandler {
     recorded_events: Arc<RwLock<Vec<String>>>,
     #[cfg(test)]
     closing_event_deliveries: Arc<RwLock<Vec<String>>>,
+}
+
+#[derive(Default)]
+struct ActiveIoRounds {
+    rounds: HashSet<u32>,
+    closed: bool,
 }
 
 impl Default for FlutterHandler {
@@ -698,32 +704,52 @@ impl FlutterHandler {
     /// Drops the event sinks retained for ui sessions closed while the
     /// connection round was still finishing its local jobs.
     pub(crate) fn release_closing_event_streams(&self) {
-        let streams: Vec<StreamSink<EventToUI>> = {
-            let rounds = self.active_io_rounds.lock().unwrap();
-            if !rounds.is_empty() {
+        let streams: Vec<(SessionID, StreamSink<EventToUI>)> = {
+            let active = self.active_io_rounds.lock().unwrap();
+            if !active.closed || !active.rounds.is_empty() {
                 return;
             }
             self.closing_event_streams
                 .write()
                 .unwrap()
                 .drain()
-                .map(|(_, stream)| stream)
                 .collect()
         };
-        for stream in streams {
+        for (session_id, stream) in streams {
+            // Tell the UI that every active I/O round of this closed session
+            // has settled before the stream is closed.
+            let out = serde_json::json!({
+                "name": "session_io_closed",
+                "session_id": session_id.to_string(),
+            })
+            .to_string();
+            stream.add(EventToUI::Event(out.clone()));
+            #[cfg(test)]
+            self.closing_event_deliveries
+                .write()
+                .unwrap()
+                .push(out);
             try_send_close_event(&Some(stream));
         }
     }
 
     pub(crate) fn register_active_io_round(&self, round: u32) {
-        self.active_io_rounds.lock().unwrap().insert(round);
+        let mut active = self.active_io_rounds.lock().unwrap();
+        if active.closed {
+            return;
+        }
+        active.rounds.insert(round);
+    }
+
+    pub(crate) fn close_io_rounds(&self) {
+        self.active_io_rounds.lock().unwrap().closed = true;
     }
 
     pub(crate) fn unregister_active_io_round(&self, round: u32) {
         let is_empty = {
-            let mut rounds = self.active_io_rounds.lock().unwrap();
-            rounds.remove(&round);
-            rounds.is_empty()
+            let mut active = self.active_io_rounds.lock().unwrap();
+            active.rounds.remove(&round);
+            active.rounds.is_empty()
         };
         if is_empty {
             self.release_closing_event_streams();
@@ -957,6 +983,12 @@ impl InvokeUiSession for FlutterHandler {
         let _guard = self.connection_ready_lock.lock().unwrap();
         if round > self.connection_round.load(Ordering::SeqCst) {
             self.connection_round.store(round, Ordering::SeqCst);
+            #[cfg(any(target_os = "ios", test))]
+            self.push_event(
+                "connection_round",
+                &[("round", &round.to_string())],
+                &[],
+            );
         }
     }
 
@@ -1186,6 +1218,11 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn set_peer_info(&self, pi: &PeerInfo) {
+        let round = self.connection_round.load(Ordering::SeqCst);
+        self.set_peer_info_for_round(round, pi);
+    }
+
+    fn set_peer_info_for_round(&self, round: u32, pi: &PeerInfo) {
         let displays = Self::make_displays_msg(&pi.displays);
         let mut features: HashMap<&str, bool> = Default::default();
         for ref f in pi.features.iter() {
@@ -1222,6 +1259,7 @@ impl InvokeUiSession for FlutterHandler {
                 ("current_display", &pi.current_display.to_string()),
                 ("resolutions", &resolutions),
                 ("platform_additions", &pi.platform_additions),
+                ("round", &round.to_string()),
             ],
             &[],
         );
@@ -1290,6 +1328,33 @@ impl InvokeUiSession for FlutterHandler {
                 ("text", text),
                 ("link", link),
                 ("hasRetry", has_retry),
+            ],
+            &[],
+        );
+    }
+
+    fn msgbox_with_failure(
+        &self,
+        msgtype: &str,
+        title: &str,
+        text: &str,
+        link: &str,
+        retry: bool,
+        failure_reason: &str,
+        round: u32,
+    ) {
+        let has_retry = if retry { "true" } else { "" };
+        let round = round.to_string();
+        self.push_event(
+            "msgbox",
+            &[
+                ("type", msgtype),
+                ("title", title),
+                ("text", text),
+                ("link", link),
+                ("hasRetry", has_retry),
+                ("failure_reason", failure_reason),
+                ("round", &round),
             ],
             &[],
         );
@@ -1708,55 +1773,50 @@ pub fn session_start_(
     // 1. "Move tab to new window"
     // 2. multi ui session within the same peer connection.
     let mut is_connected = false;
-    let mut is_found = false;
+    let mut found_session = None;
     for s in sessions::get_sessions() {
         if let Some(h) = s.session_handlers.write().unwrap().get_mut(session_id) {
             is_connected = h.event_stream.is_some();
             try_send_close_event(&h.event_stream);
             h.event_stream = Some(event_stream);
-            is_found = true;
+            found_session = Some(s.clone());
             break;
         }
     }
-    if !is_found {
-        bail!(
+    let session = found_session.ok_or_else(|| {
+        anyhow!(
             "No session with peer id {}, session id: {}",
             id,
             session_id.to_string()
-        );
-    }
+        )
+    })?;
 
-    if let Some(session) = sessions::get_session_by_session_id(session_id) {
-        let is_first_ui_session = session.session_handlers.read().unwrap().len() == 1;
-        if !is_connected && is_first_ui_session {
+    let is_first_ui_session = session.session_handlers.read().unwrap().len() == 1;
+    if !is_connected && is_first_ui_session {
+        log::info!(
+            "Session {} start, use texture render: {}",
+            id,
+            session.use_texture_render.load(Ordering::Relaxed)
+        );
+        let log_session_id = session_id.to_owned();
+        if let Some(round) = session.start_first_io_loop() {
             log::info!(
-                "Session {} start, use texture render: {}",
-                id,
-                session.use_texture_render.load(Ordering::Relaxed)
+                "Session {} start round {} (first={}, thread={})",
+                log_session_id,
+                round,
+                round <= 1,
+                session.thread.lock().unwrap().is_some()
             );
-            let session = (*session).clone();
-            let log_session_id = session_id.to_owned();
-            if let Some(round) = session.start_first_io_loop() {
-                log::info!(
-                    "Session {} start round {} (first={}, thread={})",
-                    log_session_id,
-                    round,
-                    round <= 1,
-                    session.thread.lock().unwrap().is_some()
-                );
-            } else {
-                log::info!("Session {} start ignored after close", log_session_id);
-            }
         } else {
-            let connection_round_state = session.connection_round_state.lock().unwrap();
-            if connection_round_state.is_connected() {
-                session.ui_handler.resend_connection_ready(session_id);
-            }
+            log::info!("Session {} start ignored after close", log_session_id);
         }
-        Ok(())
     } else {
-        bail!("No session with peer id {}", id)
+        let connection_round_state = session.connection_round_state.lock().unwrap();
+        if connection_round_state.is_connected() {
+            session.ui_handler.resend_connection_ready(session_id);
+        }
     }
+    Ok(())
 }
 
 #[inline]
@@ -2371,6 +2431,34 @@ pub mod sessions {
         static ref SESSIONS: RwLock<HashMap<(String, ConnType), FlutterSession>> = Default::default();
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static REMOVE_SESSION_BEFORE_ROUND_LOCK_HOOK:
+            std::cell::RefCell<Option<Box<dyn Fn()>>> =
+            std::cell::RefCell::new(None);
+        static REMOVE_SESSION_MIGRATION_HOOK:
+            std::cell::RefCell<Option<Box<dyn Fn()>>> =
+            std::cell::RefCell::new(None);
+    }
+
+    #[cfg(test)]
+    fn run_remove_session_before_round_lock_hook() {
+        REMOVE_SESSION_BEFORE_ROUND_LOCK_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn run_remove_session_migration_hook() {
+        REMOVE_SESSION_MIGRATION_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
+    }
+
     #[inline]
     pub fn get_session_count(peer_id: String, conn_type: ConnType) -> usize {
         SESSIONS
@@ -2443,33 +2531,202 @@ pub mod sessions {
 
     #[inline]
     pub fn remove_session_by_session_id(id: &SessionID) -> Option<FlutterSession> {
-        let mut remove_peer_key = None;
-        for (peer_key, s) in SESSIONS.write().unwrap().iter_mut() {
-            let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
-            let remove_ret = write_lock.remove(id);
-            match remove_ret {
-                Some(handler) => {
-                    if write_lock.is_empty() {
-                        if let Some(stream) = handler.event_stream {
-                            s.ui_handler
-                                .closing_event_streams
-                                .write()
-                                .unwrap()
-                                .insert(*id, stream);
-                        }
-                        remove_peer_key = Some(peer_key.clone());
-                    } else {
-                        check_remove_unused_displays(None, id, s, &write_lock);
-                    }
-                    break;
+        let session = {
+            let mut sessions = SESSIONS.write().unwrap();
+            let (peer_key, session, remove_peer) = sessions.iter().find_map(|(peer_key, s)| {
+                let handlers = s.ui_handler.session_handlers.read().unwrap();
+                if !handlers.contains_key(id) {
+                    return None;
                 }
-                None => {}
+                Some((peer_key.clone(), s.clone(), handlers.len() == 1))
+            })?;
+            #[cfg(test)]
+            run_remove_session_before_round_lock_hook();
+            let connection_round_state = if remove_peer {
+                let mut state = session.connection_round_state.lock().unwrap();
+                state.close();
+                session.ui_handler.close_io_rounds();
+                Some(state)
+            } else {
+                None
+            };
+            let mut handlers = session.ui_handler.session_handlers.write().unwrap();
+            let handler = handlers.remove(id)?;
+            if remove_peer {
+                #[cfg(test)]
+                run_remove_session_migration_hook();
+                // Keep the handler write lock through the move so an event
+                // cannot observe neither receiver during a reconnect.
+                if let Some(stream) = handler.event_stream {
+                    session
+                        .ui_handler
+                        .closing_event_streams
+                        .write()
+                        .unwrap()
+                        .insert(*id, stream);
+                }
+                let removed = sessions.remove(&peer_key)?;
+                drop(handlers);
+                drop(connection_round_state);
+                removed
+            } else {
+                check_remove_unused_displays(None, id, &session, &handlers);
+                return None;
             }
-        }
-        let s = SESSIONS.write().unwrap().remove(&remove_peer_key?);
+        };
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         update_session_count_to_server();
-        s
+        session.release_closing_event_streams();
+        Some(session)
+    }
+
+    #[cfg(test)]
+    mod removal_tests {
+        use super::*;
+        use flutter_rust_bridge::{rust2dart::Rust2Dart, StreamSink};
+        use std::sync::{Condvar, Mutex};
+
+        #[test]
+        fn closing_stream_migration_has_no_unwatched_window() {
+            let session_id = uuid::Uuid::new_v4();
+            let session: Session<FlutterHandler> = Session::default();
+            session.lc.write().unwrap().initialize(
+                format!("migration-peer-{}", session_id),
+                ConnType::DEFAULT_CONN,
+                None,
+                false,
+                None,
+                None,
+                None,
+            );
+            let session = Arc::new(session);
+            insert_session(session_id, ConnType::DEFAULT_CONN, session.clone());
+            session
+                .ui_handler
+                .set_test_event_stream(&session_id, StreamSink::new(Rust2Dart::new(0)));
+            session.ui_handler.register_io_round(1);
+
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let hook = {
+                let entered = entered.clone();
+                let release = release.clone();
+                move || {
+                    let (lock, signal) = &*entered;
+                    *lock.lock().unwrap() = true;
+                    signal.notify_all();
+                    let (lock, signal) = &*release;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = signal.wait(released).unwrap();
+                    }
+                }
+            };
+            let remover = std::thread::spawn(move || {
+                REMOVE_SESSION_MIGRATION_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(hook));
+                });
+                remove_session_by_session_id(&session_id)
+            });
+
+            let (lock, signal) = &*entered;
+            let mut was_entered = lock.lock().unwrap();
+            while !*was_entered {
+                was_entered = signal.wait(was_entered).unwrap();
+            }
+            assert!(
+                session.ui_handler.session_handlers.try_read().is_err(),
+                "the handler write lock must cover removal and stream migration"
+            );
+            let (lock, signal) = &*release;
+            *lock.lock().unwrap() = true;
+            signal.notify_all();
+
+            let removed = remover
+                .join()
+                .unwrap()
+                .expect("the last UI session removes the peer session");
+            assert!(removed.ui_handler.has_closing_event_stream(&session_id));
+            removed.ui_handler.push_event("job_done", &[("round", 1)], &[]);
+            let deliveries = removed.ui_handler.take_closing_event_deliveries();
+            assert!(
+                deliveries
+                    .iter()
+                    .any(|event| event.contains("\"name\":\"job_done\"")),
+                "{deliveries:?}"
+            );
+            removed.ui_handler.unregister_io_round(1);
+            assert!(!removed.ui_handler.has_closing_event_stream(&session_id));
+        }
+
+        #[test]
+        fn session_removal_acquires_round_lock_before_handler_lock() {
+            let session_id = uuid::Uuid::new_v4();
+            let session: Session<FlutterHandler> = Session::default();
+            session.lc.write().unwrap().initialize(
+                format!("lock-order-peer-{}", session_id),
+                ConnType::DEFAULT_CONN,
+                None,
+                false,
+                None,
+                None,
+                None,
+            );
+            let session = Arc::new(session);
+            insert_session(session_id, ConnType::DEFAULT_CONN, session.clone());
+
+            let round_was_locked = Arc::new(AtomicBool::new(false));
+            let registry_was_locked = Arc::new(AtomicBool::new(false));
+            let observed_round = round_was_locked.clone();
+            let observed_registry = registry_was_locked.clone();
+            let hook = {
+                let session = session.clone();
+                move || {
+                    let (acquired_tx, acquired_rx) =
+                        std::sync::mpsc::channel();
+                    let session = session.clone();
+                    let observed_round = observed_round.clone();
+                    let observed_registry = observed_registry.clone();
+                    std::thread::spawn(move || {
+                        let handlers =
+                            session.ui_handler.session_handlers.write().unwrap();
+                        acquired_tx.send(()).unwrap();
+                        let started = std::time::Instant::now();
+                        while started.elapsed() < std::time::Duration::from_secs(2) {
+                            if session.connection_round_state.try_lock().is_err() {
+                                observed_round.store(true, Ordering::SeqCst);
+                                observed_registry
+                                    .store(SESSIONS.try_write().is_err(), Ordering::SeqCst);
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                        drop(handlers);
+                    });
+                    acquired_rx.recv().unwrap();
+                }
+            };
+            let remover = std::thread::spawn(move || {
+                REMOVE_SESSION_BEFORE_ROUND_LOCK_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(hook));
+                });
+                remove_session_by_session_id(&session_id)
+            });
+            let removed = remover
+                .join()
+                .unwrap()
+                .expect("the last UI session removes the peer session");
+
+            assert!(
+                round_was_locked.load(Ordering::SeqCst),
+                "the handler lock must only be acquired while the round lock is held"
+            );
+            assert!(
+                registry_was_locked.load(Ordering::SeqCst),
+                "session removal must keep the registry lock across the lock handoff"
+            );
+            assert!(removed.connection_round_state.lock().unwrap().is_closed());
+        }
     }
 
     /// Close every client session, returning how many peer sessions were closed.
@@ -2789,6 +3046,33 @@ mod tests {
     }
 
     #[test]
+    fn connection_round_event_is_emitted_once_per_advanced_round() {
+        let handler = FlutterHandler::default();
+        handler.set_connection_round(1);
+        let events = handler.take_recorded_events();
+        let round_events: Vec<serde_json::Value> = events
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(|event| event["name"] == "connection_round")
+            .collect();
+        assert_eq!(round_events.len(), 1, "{events:?}");
+        assert_eq!(round_events[0]["round"], "1");
+
+        handler.set_connection_round(1);
+        assert!(handler.take_recorded_events().is_empty());
+
+        handler.set_connection_round(2);
+        let events = handler.take_recorded_events();
+        let round_events: Vec<serde_json::Value> = events
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(|event| event["name"] == "connection_round")
+            .collect();
+        assert_eq!(round_events.len(), 1, "{events:?}");
+        assert_eq!(round_events[0]["round"], "2");
+    }
+
+    #[test]
     fn quality_status_event_fields_include_producer_round() {
         let status = QualityStatus {
             round: Some(7),
@@ -2840,6 +3124,248 @@ mod tests {
         assert!(!removed_while_locked);
         remove.join().expect("join removal thread");
         assert!(sessions::get_session_by_session_id(&session_id).is_none());
+    }
+
+    #[test]
+    fn stale_failure_msgbox_is_dropped_with_explicit_round() {
+        let session = Session::<FlutterHandler>::default();
+        let round = {
+            let mut state = session.connection_round_state.lock().unwrap();
+            let round = state.new_round();
+            session.ui_handler.set_connection_round(round);
+            round
+        };
+        let _ = session.ui_handler.take_recorded_events();
+        session.msgbox_with_failure_for_round(
+            round,
+            "error",
+            "Connection Error",
+            "Connection refused",
+            "",
+            crate::client::failure::FAILURE_REFUSED,
+        );
+        let events = session.ui_handler.take_recorded_events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+        assert_eq!(event["name"], "msgbox");
+        assert_eq!(event["failure_reason"], "refused");
+        assert_eq!(event["round"], round.to_string());
+
+        // A reconnect advances the round; the old producer round must be dropped
+        // instead of being relabeled with the new round.
+        let next_round = {
+            let mut state = session.connection_round_state.lock().unwrap();
+            state.new_round()
+        };
+        session.ui_handler.set_connection_round(next_round);
+        let _ = session.ui_handler.take_recorded_events();
+        session.msgbox_with_failure_for_round(
+            round,
+            "error",
+            "Connection Error",
+            "Connection refused",
+            "",
+            crate::client::failure::FAILURE_REFUSED,
+        );
+        assert!(session.ui_handler.take_recorded_events().is_empty());
+    }
+
+    #[test]
+    fn peer_info_event_carries_source_round() {
+        use crate::flutter::sessions;
+        use flutter_rust_bridge::{rust2dart::Rust2Dart, StreamSink};
+        let session_id = uuid::Uuid::new_v4();
+        let session: FlutterSession = Arc::new(Session::default());
+        session
+            .ui_handler
+            .set_test_event_stream(&session_id, StreamSink::new(Rust2Dart::new(0)));
+        session.lc.write().unwrap().initialize(
+            format!("peer-info-round-{}", session_id),
+            ConnType::DEFAULT_CONN,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        sessions::insert_session(session_id, ConnType::DEFAULT_CONN, session.clone());
+        let mut pi = PeerInfo::default();
+        pi.hostname = "test-host".to_owned();
+        session.ui_handler.set_peer_info_for_round(9, &pi);
+        let events = session.ui_handler.take_recorded_events();
+        let event = events
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .find(|event| event["name"] == "peer_info")
+            .expect("peer_info event");
+        assert_eq!(event["round"], "9");
+        assert_eq!(event["hostname"], "test-host");
+        let _ = sessions::remove_session_by_session_id(&session_id);
+    }
+
+    #[test]
+    fn session_io_closed_is_sent_after_last_active_round_exits() {
+        use crate::flutter::sessions;
+        use flutter_rust_bridge::{rust2dart::Rust2Dart, StreamSink};
+        let session_id = uuid::Uuid::new_v4();
+        let session: Session<FlutterHandler> = Session::default();
+        session.lc.write().unwrap().initialize(
+            format!("io-closed-peer-{}", session_id),
+            ConnType::DEFAULT_CONN,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        {
+            let mut state = session.connection_round_state.lock().unwrap();
+            assert_eq!(state.new_round(), 1);
+            assert_eq!(state.new_round(), 2);
+        }
+        let session = Arc::new(session);
+        sessions::insert_session(session_id, ConnType::DEFAULT_CONN, session.clone());
+        session
+            .ui_handler
+            .set_test_event_stream(&session_id, StreamSink::new(Rust2Dart::new(0)));
+        session.ui_handler.register_io_round(1);
+        session.ui_handler.register_io_round(2);
+
+        crate::flutter_ffi::session_close(session_id);
+        assert!(session.ui_handler.has_closing_event_stream(&session_id));
+        let deliveries = session.ui_handler.take_closing_event_deliveries();
+        assert!(!deliveries
+            .iter()
+            .any(|event| event.contains("session_io_closed")));
+
+        session.ui_handler.unregister_io_round(1);
+        assert!(
+            session.ui_handler.has_closing_event_stream(&session_id),
+            "an active round still keeps the stream open"
+        );
+        let deliveries = session.ui_handler.take_closing_event_deliveries();
+        assert!(!deliveries
+            .iter()
+            .any(|event| event.contains("session_io_closed")));
+
+        session.ui_handler.unregister_io_round(2);
+        assert!(!session.ui_handler.has_closing_event_stream(&session_id));
+        let deliveries = session.ui_handler.take_closing_event_deliveries();
+        let closed = deliveries
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .find(|event| event["name"] == "session_io_closed")
+            .expect("session_io_closed delivered after all rounds exit");
+        assert_eq!(closed["session_id"], session_id.to_string());
+    }
+
+    #[test]
+    fn removed_session_rejects_new_rounds_before_session_io_closed() {
+        use crate::flutter::sessions;
+        use flutter_rust_bridge::{rust2dart::Rust2Dart, StreamSink};
+        let session_id = uuid::Uuid::new_v4();
+        let session: Session<FlutterHandler> = Session::default();
+        session.lc.write().unwrap().initialize(
+            format!("removed-round-gate-peer-{}", session_id),
+            ConnType::DEFAULT_CONN,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        let round = {
+            let mut state = session.connection_round_state.lock().unwrap();
+            state.new_round()
+        };
+        let session = Arc::new(session);
+        sessions::insert_session(session_id, ConnType::DEFAULT_CONN, session.clone());
+        session
+            .ui_handler
+            .set_test_event_stream(&session_id, StreamSink::new(Rust2Dart::new(0)));
+        session.ui_handler.register_io_round(round);
+
+        let removed = sessions::remove_session_by_session_id(&session_id)
+            .expect("the last ui session removes the peer session");
+        assert!(removed.connection_round_state.lock().unwrap().is_closed());
+        assert!(removed.ui_handler.has_closing_event_stream(&session_id));
+
+        // A reconnect holding the old session Arc cannot register a new round.
+        removed.reconnect(false);
+        assert!(removed.start_first_io_loop().is_none());
+        assert_eq!(
+            removed
+                .connection_round_state
+                .lock()
+                .unwrap()
+                .current_round(),
+            round,
+            "rejected reconnects must not advance the round"
+        );
+        // A late io_loop startup cannot add a round to the closing set either.
+        removed.ui_handler.register_io_round(round + 1);
+        removed.ui_handler.unregister_io_round(round);
+        assert!(
+            !removed.ui_handler.has_closing_event_stream(&session_id),
+            "the rejected round must not keep the closing stream alive"
+        );
+        let deliveries = removed.ui_handler.take_closing_event_deliveries();
+        assert!(
+            deliveries
+                .iter()
+                .any(|event| event.contains("session_io_closed")),
+            "{deliveries:?}"
+        );
+
+        // After session_io_closed no new round can be started either.
+        removed.reconnect(false);
+        assert!(removed.start_first_io_loop().is_none());
+        removed.ui_handler.register_io_round(round + 2);
+        assert_eq!(
+            removed
+                .connection_round_state
+                .lock()
+                .unwrap()
+                .current_round(),
+            round
+        );
+    }
+
+    #[test]
+    fn security_failure_msgbox_never_retries_or_hints_relay() {
+        let session = Session::<FlutterHandler>::default();
+        session.lc.write().unwrap().direct = Some(true);
+        let round = {
+            let mut state = session.connection_round_state.lock().unwrap();
+            let round = state.new_round();
+            session.ui_handler.set_connection_round(round);
+            round
+        };
+        let _ = session.ui_handler.take_recorded_events();
+        session.msgbox_with_failure_for_round(
+            round,
+            "error",
+            "Connection Error",
+            "WebRTC peer identity could not be verified (refusing unbound channel)",
+            "",
+            crate::client::failure::FAILURE_KEY_MISMATCH,
+        );
+        let events = session.ui_handler.take_recorded_events();
+        let event: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["hasRetry"], "");
+        assert_eq!(event["failure_reason"], "key_mismatch");
+
+        session.on_establish_connection_error_for_round_classified(
+            round,
+            "WebRTC DTLS fingerprint unavailable; deadline".to_owned(),
+            crate::client::failure::FAILURE_KEY_MISMATCH,
+        );
+        let events = session.ui_handler.take_recorded_events();
+        let event: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["hasRetry"], "");
+        assert_eq!(event["failure_reason"], "key_mismatch");
     }
 
     #[test]

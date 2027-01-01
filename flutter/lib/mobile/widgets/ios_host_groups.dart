@@ -47,6 +47,8 @@ class HostChannel {
     required bool isDirectAddress,
     this.lastRealDelayMs,
     this.lastRealDelayAtMs,
+    this.lastSuccessAtMs,
+    this.lastIpv6WinAtMs,
   }) : isDirectAddress = _parseDirectHostAddress(peerId) != null;
 
   final String peerId;
@@ -54,6 +56,8 @@ class HostChannel {
   final bool isDirectAddress;
   final int? lastRealDelayMs;
   final int? lastRealDelayAtMs;
+  final int? lastSuccessAtMs;
+  final int? lastIpv6WinAtMs;
 
   int? get freshRealDelayMs {
     final ms = lastRealDelayMs;
@@ -77,6 +81,14 @@ class HostChannel {
     final realDelayAt = rawRealDelayAt is int
         ? rawRealDelayAt
         : int.tryParse((rawRealDelayAt ?? '').toString());
+    final rawLastSuccess = json['lastSuccessAtMs'];
+    final lastSuccess = rawLastSuccess is int
+        ? rawLastSuccess
+        : int.tryParse((rawLastSuccess ?? '').toString());
+    final rawIpv6Win = json['lastIpv6WinAtMs'];
+    final ipv6Win = rawIpv6Win is int
+        ? rawIpv6Win
+        : int.tryParse((rawIpv6Win ?? '').toString());
     return HostChannel(
       peerId: peerId,
       label: rawLabel.isEmpty ? inferHostChannelLabel(peerId) : rawLabel,
@@ -85,6 +97,9 @@ class HostChannel {
           realDelay != null && realDelay > 0 ? realDelay : null,
       lastRealDelayAtMs:
           realDelayAt != null && realDelayAt > 0 ? realDelayAt : null,
+      lastSuccessAtMs:
+          lastSuccess != null && lastSuccess > 0 ? lastSuccess : null,
+      lastIpv6WinAtMs: ipv6Win != null && ipv6Win > 0 ? ipv6Win : null,
     );
   }
 
@@ -94,12 +109,16 @@ class HostChannel {
         'isDirectAddress': isDirectAddress,
         if (lastRealDelayMs != null) 'lastRealDelayMs': lastRealDelayMs,
         if (lastRealDelayAtMs != null) 'lastRealDelayAtMs': lastRealDelayAtMs,
+        if (lastSuccessAtMs != null) 'lastSuccessAtMs': lastSuccessAtMs,
+        if (lastIpv6WinAtMs != null) 'lastIpv6WinAtMs': lastIpv6WinAtMs,
       };
 
   HostChannel copyWith({
     String? label,
     int? lastRealDelayMs,
     int? lastRealDelayAtMs,
+    int? lastSuccessAtMs,
+    int? lastIpv6WinAtMs,
   }) =>
       HostChannel(
         peerId: peerId,
@@ -107,6 +126,8 @@ class HostChannel {
         isDirectAddress: isDirectAddress,
         lastRealDelayMs: lastRealDelayMs ?? this.lastRealDelayMs,
         lastRealDelayAtMs: lastRealDelayAtMs ?? this.lastRealDelayAtMs,
+        lastSuccessAtMs: lastSuccessAtMs ?? this.lastSuccessAtMs,
+        lastIpv6WinAtMs: lastIpv6WinAtMs ?? this.lastIpv6WinAtMs,
       );
 }
 
@@ -117,6 +138,8 @@ class HostGroup {
     required this.channels,
     this.lastSuccessfulPeerId,
     this.channelBindingConfirmed = false,
+    this.autoPublicPeerIds = const <String>{},
+    this.autoFallback = true,
   });
 
   final String id;
@@ -124,6 +147,12 @@ class HostGroup {
   final List<HostChannel> channels;
   final String? lastSuccessfulPeerId;
   final bool channelBindingConfirmed;
+  /// Raw ids of public (non-LAN, non-Tailnet) endpoints the user explicitly
+  /// authorized for automatic use. Authorization is keyed by the endpoint
+  /// itself, never by its editable display label.
+  final Set<String> autoPublicPeerIds;
+  /// Automatic sequential fallback for confirmed multi-channel groups.
+  final bool autoFallback;
 
   factory HostGroup.fromJson(Map<String, dynamic> json) {
     final rawChannels = json['channels'];
@@ -138,12 +167,29 @@ class HostGroup {
       }
     }
     final last = (json['lastSuccessfulPeerId'] ?? '').toString().trim();
+    final autoPublic = <String>{};
+    final rawAutoPublic = json['autoPublicPeerIds'];
+    if (rawAutoPublic is List) {
+      for (final rawId in rawAutoPublic) {
+        final id = rawId.toString().trim();
+        if (id.isNotEmpty) autoPublic.add(id);
+      }
+    }
+    if (json['autoFrpAllowed'] == true) {
+      for (final channel in channels) {
+        if (hostChannelKind(channel) == HostChannelKind.frp) {
+          autoPublic.add(channel.peerId);
+        }
+      }
+    }
     return HostGroup(
       id: (json['id'] ?? '').toString(),
       displayName: (json['displayName'] ?? '').toString(),
       channels: channels,
       lastSuccessfulPeerId: last.isEmpty ? null : last,
       channelBindingConfirmed: json['channelBindingConfirmed'] == true,
+      autoPublicPeerIds: Set<String>.unmodifiable(autoPublic),
+      autoFallback: json['autoFallback'] != false,
     );
   }
 
@@ -153,13 +199,28 @@ class HostGroup {
         'channels': channels.map((channel) => channel.toJson()).toList(),
         'lastSuccessfulPeerId': lastSuccessfulPeerId,
         'channelBindingConfirmed': channelBindingConfirmed,
+        'autoPublicPeerIds': autoPublicPeerIds.toList(),
+        'autoFallback': autoFallback,
       };
+
+  bool publicEndpointAutoAllowed(String peerId) =>
+      autoPublicPeerIds.contains(peerId);
+
+  bool get allPublicEndpointsAutoAllowed {
+    final publicIds = channels
+        .where((channel) => hostChannelKind(channel) == HostChannelKind.frp)
+        .map((channel) => channel.peerId);
+    if (publicIds.isEmpty) return false;
+    return publicIds.every(autoPublicPeerIds.contains);
+  }
 
   HostGroup copyWith({
     String? displayName,
     List<HostChannel>? channels,
     String? lastSuccessfulPeerId,
     bool? channelBindingConfirmed,
+    Set<String>? autoPublicPeerIds,
+    bool? autoFallback,
   }) =>
       HostGroup(
         id: id,
@@ -168,7 +229,22 @@ class HostGroup {
         lastSuccessfulPeerId: lastSuccessfulPeerId ?? this.lastSuccessfulPeerId,
         channelBindingConfirmed:
             channelBindingConfirmed ?? this.channelBindingConfirmed,
+        autoPublicPeerIds: autoPublicPeerIds ?? this.autoPublicPeerIds,
+        autoFallback: autoFallback ?? this.autoFallback,
       );
+}
+
+bool hostGroupAllowsAutomaticUse(HostGroup? group) {
+  if (group == null || group.channels.isEmpty) return false;
+  return group.channels.length == 1 || group.channelBindingConfirmed;
+}
+
+bool hostChannelAllowsAutomaticUse(HostGroup group, HostChannel channel) {
+  if (!group.channels.any((member) => member.peerId == channel.peerId)) {
+    return false;
+  }
+  return hostChannelKind(channel) != HostChannelKind.frp ||
+      group.publicEndpointAutoAllowed(channel.peerId);
 }
 
 enum HostProbeState { reachable, unreachable, fallback }
@@ -207,6 +283,189 @@ class HostChannelChoice {
         : (channel.isDirectAddress ? '直连' : 'ID 协商');
     return '${channel.label} · $suffix';
   }
+}
+
+enum HostChannelKind { lan, id, tailnet, frp, direct }
+
+HostChannelKind hostChannelKind(HostChannel channel) {
+  if (!hostChannelUsesTcpProbe(channel)) return HostChannelKind.id;
+  final address = _parseDirectHostAddress(channel.peerId);
+  if (address == null) return HostChannelKind.id;
+  if (_isPrivateIpv4(address.host)) return HostChannelKind.lan;
+  if (_isTailscaleHost(address.host)) return HostChannelKind.tailnet;
+  // Anything else is a public endpoint (FRP, public host:port, public name).
+  // Its editable label never affects whether it may be used automatically.
+  return HostChannelKind.frp;
+}
+
+bool hostChannelIsNumericId(HostChannel channel) =>
+    hostChannelKind(channel) == HostChannelKind.id &&
+    RegExp(r'^\d+$').hasMatch(channel.peerId.trim());
+
+bool hasIosConnectablePlan(HostConnectionPlan? plan) =>
+    plan != null && plan.candidates.isNotEmpty;
+
+class HostConnectionCandidate {
+  const HostConnectionCandidate({
+    required this.channel,
+    required this.kind,
+    required this.connectId,
+    required this.priority,
+    required this.ipv6Preferred,
+    this.rttMs,
+  });
+
+  final HostChannel channel;
+  final HostChannelKind kind;
+  final String connectId;
+  final int priority;
+  final bool ipv6Preferred;
+  final int? rttMs;
+
+  bool get isIpv6Id => kind == HostChannelKind.id && ipv6Preferred;
+
+  String get toastText {
+    final suffix = rttMs != null
+        ? '${rttMs}ms'
+        : (kind == HostChannelKind.id ? 'ID 协商' : '直连');
+    return '${channel.label} · $suffix';
+  }
+}
+
+class HostConnectionPlan {
+  const HostConnectionPlan({
+    required this.groupId,
+    required this.candidates,
+    required this.bindingConfirmed,
+    this.autoPublicPeerIds = const <String>{},
+    required this.autoFallback,
+  });
+
+  final String groupId;
+  final List<HostConnectionCandidate> candidates;
+  final bool bindingConfirmed;
+  final Set<String> autoPublicPeerIds;
+  final bool autoFallback;
+
+  HostConnectionCandidate get first => candidates.first;
+
+  bool get isMultiChannel => candidates.length > 1;
+
+  /// Only confirmed bindings may switch channels automatically; a single
+  /// unconfirmed address never becomes a multi-channel fallback plan.
+  bool get allowsAutomaticFallback =>
+      bindingConfirmed && autoFallback && candidates.length > 1;
+}
+
+/// Builds the ordered, de-duplicated candidate list for a host group.
+///
+/// Order: reachable LAN -> IPv6-capable numeric ID (only when the device
+/// supports IPv6 and the local switch is on) -> reachable Tailnet ->
+/// reachable direct/FRP. Bare public-TCP FRP is excluded unless the user
+/// explicitly allowed automatic use. Without IPv6 the numeric ID keeps the
+/// existing IPv4 last attempt.
+List<HostConnectionCandidate> orderHostConnectionCandidates(
+  HostGroup group, {
+  required bool ipv6IdPreferred,
+  Map<String, HostChannelProbe> probes = const {},
+  bool preferLastSuccessful = false,
+}) {
+  final entries = <_CandidateEntry>[];
+  for (var i = 0; i < group.channels.length; i++) {
+    final channel = group.channels[i];
+    final kind = hostChannelKind(channel);
+    if (kind == HostChannelKind.id) {
+      final ipv6Pref = ipv6IdPreferred && hostChannelIsNumericId(channel);
+      entries.add(_CandidateEntry(
+        HostConnectionCandidate(
+          channel: channel,
+          kind: kind,
+          connectId: hostChannelConnectId(channel.peerId),
+          priority: ipv6Pref ? 1 : 4,
+          ipv6Preferred: ipv6Pref,
+        ),
+        i,
+      ));
+      continue;
+    }
+    final probe = probes[channel.peerId];
+    if (probe == null || probe.state != HostProbeState.reachable) continue;
+    if (!hostChannelAllowsAutomaticUse(group, channel)) continue;
+    final priority = switch (kind) {
+      HostChannelKind.lan => 0,
+      HostChannelKind.tailnet => 2,
+      HostChannelKind.frp => 3,
+      HostChannelKind.direct => 3,
+      HostChannelKind.id => 4,
+    };
+    entries.add(_CandidateEntry(
+      HostConnectionCandidate(
+        channel: channel,
+        kind: kind,
+        connectId: hostChannelConnectId(channel.peerId),
+        priority: priority,
+        ipv6Preferred: false,
+        rttMs: probe.rttMs,
+      ),
+      i,
+    ));
+  }
+  entries.sort((left, right) {
+    final priorityCompare =
+        left.candidate.priority.compareTo(right.candidate.priority);
+    if (priorityCompare != 0) return priorityCompare;
+    if (preferLastSuccessful) {
+      final leftLast =
+          left.candidate.channel.peerId == group.lastSuccessfulPeerId;
+      final rightLast =
+          right.candidate.channel.peerId == group.lastSuccessfulPeerId;
+      if (leftLast != rightLast) return leftLast ? -1 : 1;
+    }
+    final rttCompare =
+        (left.candidate.rttMs ?? 0).compareTo(right.candidate.rttMs ?? 0);
+    if (rttCompare != 0) return rttCompare;
+    return left.order.compareTo(right.order);
+  });
+  final seen = <String>{};
+  final deduped = <HostConnectionCandidate>[];
+  for (final entry in entries) {
+    final key = entry.candidate.connectId.trim().toLowerCase();
+    if (!seen.add(key)) continue;
+    deduped.add(entry.candidate);
+  }
+  return deduped;
+}
+
+/// Pure plan resolver. Returns null when the group has no usable candidate or
+/// when a multi-channel binding has not been confirmed by the user.
+HostConnectionPlan? resolveConnectionPlan(
+  HostGroup group, {
+  required bool ipv6IdPreferred,
+  Map<String, HostChannelProbe> probes = const {},
+  bool preferLastSuccessful = false,
+}) {
+  if (!hostGroupAllowsAutomaticUse(group)) return null;
+  final candidates = orderHostConnectionCandidates(
+    group,
+    ipv6IdPreferred: ipv6IdPreferred,
+    probes: probes,
+    preferLastSuccessful: preferLastSuccessful,
+  );
+  if (candidates.isEmpty) return null;
+  return HostConnectionPlan(
+    groupId: group.id,
+    candidates: List<HostConnectionCandidate>.unmodifiable(candidates),
+    bindingConfirmed: group.channelBindingConfirmed,
+    autoPublicPeerIds: group.autoPublicPeerIds,
+    autoFallback: group.autoFallback,
+  );
+}
+
+class _CandidateEntry {
+  const _CandidateEntry(this.candidate, this.order);
+
+  final HostConnectionCandidate candidate;
+  final int order;
 }
 
 class _HostAddress {
@@ -535,6 +794,10 @@ class IosHostGroups extends ChangeNotifier {
               ? null
               : group.lastSuccessfulPeerId,
           channelBindingConfirmed: group.channelBindingConfirmed,
+          autoPublicPeerIds: Set<String>.unmodifiable(
+            group.autoPublicPeerIds.where((id) => id != peerId),
+          ),
+          autoFallback: group.autoFallback,
         );
       }
     }
@@ -676,6 +939,10 @@ class IosHostGroups extends ChangeNotifier {
             ? null
             : group.lastSuccessfulPeerId,
         channelBindingConfirmed: group.channelBindingConfirmed,
+        autoPublicPeerIds: Set<String>.unmodifiable(
+          group.autoPublicPeerIds.where((id) => id != peerId),
+        ),
+        autoFallback: group.autoFallback,
       ));
     }
     notifyListeners();
@@ -729,6 +996,104 @@ class IosHostGroups extends ChangeNotifier {
     }
   }
 
+  /// Records a channel result only after the current round's `peer_info`
+  /// succeeded. IPv6 only wins when the winning stream is direct and reports
+  /// `IPv6`; relays, WebRTC and IPv4 never mark an IPv6 win.
+  Future<void> recordChannelSuccess(
+    String peerId, {
+    required bool direct,
+    required String streamType,
+    int? sampledAtMs,
+  }) async {
+    _ensureLoaded();
+    final group = groupForPeer(peerId);
+    if (group == null) return;
+    final index = group.channels.indexWhere((c) => c.peerId == peerId);
+    if (index < 0) return;
+    final at = sampledAtMs ?? DateTime.now().millisecondsSinceEpoch;
+    if (at <= 0) return;
+    final current = group.channels[index];
+    final ipv6Win = direct && streamType == 'IPv6';
+    final updatedChannels = [...group.channels];
+    updatedChannels[index] = HostChannel(
+      peerId: current.peerId,
+      label: current.label,
+      isDirectAddress: current.isDirectAddress,
+      lastRealDelayMs: current.lastRealDelayMs,
+      lastRealDelayAtMs: current.lastRealDelayAtMs,
+      lastSuccessAtMs: at,
+      lastIpv6WinAtMs: ipv6Win ? at : current.lastIpv6WinAtMs,
+    );
+    _replaceGroup(group.copyWith(
+      channels: updatedChannels,
+      lastSuccessfulPeerId: peerId,
+    ));
+    notifyListeners();
+    await _persist();
+  }
+
+  Future<void> setAutoPublicEndpointAllowed(
+    String groupId,
+    String peerId,
+    bool allowed,
+  ) async {
+    _ensureLoaded();
+    final group = groupById(groupId);
+    if (group == null) return;
+    final next = {...group.autoPublicPeerIds};
+    if (allowed) {
+      next.add(peerId);
+    } else {
+      next.remove(peerId);
+    }
+    if (next.length == group.autoPublicPeerIds.length &&
+        next.containsAll(group.autoPublicPeerIds)) {
+      return;
+    }
+    _replaceGroup(
+      group.copyWith(autoPublicPeerIds: Set<String>.unmodifiable(next)),
+    );
+    notifyListeners();
+    await _persist();
+  }
+
+  /// Group-level convenience switch that authorizes every current public
+  /// endpoint of this group; authorization itself stays stored per endpoint.
+  Future<void> setAutoPublicAllowed(String groupId, bool allowed) async {
+    _ensureLoaded();
+    final group = groupById(groupId);
+    if (group == null) return;
+    final publicIds = group.channels
+        .where((channel) => hostChannelKind(channel) == HostChannelKind.frp)
+        .map((channel) => channel.peerId)
+        .toSet();
+    if (publicIds.isEmpty) return;
+    final next = {...group.autoPublicPeerIds};
+    if (allowed) {
+      next.addAll(publicIds);
+    } else {
+      next.removeAll(publicIds);
+    }
+    if (next.length == group.autoPublicPeerIds.length &&
+        next.containsAll(group.autoPublicPeerIds)) {
+      return;
+    }
+    _replaceGroup(
+      group.copyWith(autoPublicPeerIds: Set<String>.unmodifiable(next)),
+    );
+    notifyListeners();
+    await _persist();
+  }
+
+  Future<void> setAutoFallback(String groupId, bool enabled) async {
+    _ensureLoaded();
+    final group = groupById(groupId);
+    if (group == null || group.autoFallback == enabled) return;
+    _replaceGroup(group.copyWith(autoFallback: enabled));
+    notifyListeners();
+    await _persist();
+  }
+
   final Map<String, DateTime> _lastRealDelayPersistAt = <String, DateTime>{};
 
   Future<void> recordRealDelay(String peerId, int delayMs,
@@ -773,11 +1138,49 @@ class IosHostGroups extends ChangeNotifier {
     bool quick = false,
   }) async {
     final group = groupForPeer(peerId);
-    if (group == null || group.channels.isEmpty) return null;
-    if (group.channels.length > 1 && !group.channelBindingConfirmed) {
+    if (group == null || !hostGroupAllowsAutomaticUse(group)) return null;
+    return quick ? _resolveQuick(group) : _resolveDefault(group);
+  }
+
+  Future<HostConnectionPlan?> resolvePlanForPeer(
+    String peerId, {
+    bool quick = false,
+  }) async {
+    final group = groupForPeer(peerId);
+    if (group == null || !hostGroupAllowsAutomaticUse(group)) return null;
+    final direct =
+        group.channels.where(hostChannelUsesTcpProbe).toList(growable: false);
+    final hasNumericId = group.channels.any(hostChannelIsNumericId);
+    final ipv6Future =
+        hasNumericId ? _preferIpv6Id() : Future<bool>.value(false);
+    final probes = await Future.wait(
+      direct.map((channel) async {
+        try {
+          return await _probeChannel(channel, _defaultProbeTimeout);
+        } catch (_) {
+          return HostChannelProbe(
+            channel: channel,
+            state: HostProbeState.unreachable,
+          );
+        }
+      }),
+    );
+    final ipv6IdPreferred = await ipv6Future;
+    final probeByPeer = <String, HostChannelProbe>{
+      for (final probe in probes) probe.channel.peerId: probe,
+    };
+    // Probes are async: members and public-endpoint authorization may have
+    // changed while they ran, so filter the current group state.
+    final currentGroup = groupById(group.id);
+    if (currentGroup == null || !hostGroupAllowsAutomaticUse(currentGroup)) {
       return null;
     }
-    return quick ? _resolveQuick(group) : _resolveDefault(group);
+    return resolveConnectionPlan(
+      currentGroup,
+      ipv6IdPreferred: ipv6IdPreferred,
+      probes: probeByPeer,
+      preferLastSuccessful: quick,
+    );
   }
 
   Future<List<HostChannelProbe>> _probeDirectChannels(
@@ -814,13 +1217,13 @@ class IosHostGroups extends ChangeNotifier {
     return completer.future;
   }
 
-  Future<HostChannelChoice> _resolveDefault(HostGroup group) =>
+  Future<HostChannelChoice?> _resolveDefault(HostGroup group) =>
       _resolveChannels(group, preferLastSuccessful: false);
 
-  Future<HostChannelChoice> _resolveQuick(HostGroup group) =>
+  Future<HostChannelChoice?> _resolveQuick(HostGroup group) =>
       _resolveChannels(group, preferLastSuccessful: true);
 
-  Future<HostChannelChoice> _resolveChannels(
+  Future<HostChannelChoice?> _resolveChannels(
     HostGroup group, {
     required bool preferLastSuccessful,
   }) async {
@@ -832,92 +1235,66 @@ class IosHostGroups extends ChangeNotifier {
     final ipv6Future =
         hasIdCandidate ? _preferIpv6Id() : Future<bool>.value(false);
     final probes = await _probeDirectChannels(direct);
-    final lan = probes
-        .where(
-          (probe) =>
-              probe.state == HostProbeState.reachable &&
-              hostChannelPriorityRank(probe.channel) == 0,
-        )
-        .toList(growable: false);
-    if (lan.isNotEmpty) {
-      final probe = lan.first;
-      return HostChannelChoice(
-        channel: probe.channel,
-        rttMs: probe.rttMs,
-        fallback: false,
-      );
-    }
     final ipv6IdPreferred = await ipv6Future;
-    final candidates = <HostChannelProbe>[
-      ...probes.where(
-        (probe) => probe.state == HostProbeState.reachable,
-      ),
-      ...group.channels
-          .where((channel) => !hostChannelUsesTcpProbe(channel))
-          .map(
-            (channel) => HostChannelProbe(
-              channel: channel,
-              state: HostProbeState.fallback,
-            ),
-          ),
-    ]
-      ..sort((left, right) {
-        final rankCompare = hostChannelPriorityRank(
-          left.channel,
-          ipv6IdPreferred: ipv6IdPreferred,
-        ).compareTo(
-          hostChannelPriorityRank(
-            right.channel,
-            ipv6IdPreferred: ipv6IdPreferred,
-          ),
-        );
-        if (rankCompare != 0) return rankCompare;
-        if (preferLastSuccessful) {
-          final leftLast = left.channel.peerId == group.lastSuccessfulPeerId;
-          final rightLast =
-              right.channel.peerId == group.lastSuccessfulPeerId;
-          if (leftLast != rightLast) return leftLast ? -1 : 1;
-        }
-        return (left.rttMs ?? 0).compareTo(right.rttMs ?? 0);
-      });
-    if (candidates.isNotEmpty) {
-      final probe = candidates.first;
+    final probeByPeer = <String, HostChannelProbe>{
+      for (final probe in probes) probe.channel.peerId: probe,
+    };
+    final currentGroup = groupById(group.id);
+    if (currentGroup == null || !hostGroupAllowsAutomaticUse(currentGroup)) {
+      return null;
+    }
+    final plan = resolveConnectionPlan(
+      currentGroup,
+      ipv6IdPreferred: ipv6IdPreferred,
+      probes: probeByPeer,
+      preferLastSuccessful: preferLastSuccessful,
+    );
+    if (plan != null) {
+      final candidate = plan.first;
       final anyDirectReachable = probes
           .any((probe) => probe.state == HostProbeState.reachable);
       final anyDirectFailed = probes
           .any((probe) => probe.state != HostProbeState.reachable);
       return HostChannelChoice(
-        channel: probe.channel,
-        rttMs: probe.rttMs,
-        fallback: probe.state != HostProbeState.reachable &&
-            !probe.channel.isDirectAddress &&
+        channel: candidate.channel,
+        rttMs: candidate.rttMs,
+        fallback: candidate.kind == HostChannelKind.id &&
             !anyDirectReachable &&
             anyDirectFailed,
       );
     }
-    return _fallbackChoice(group);
+    return _fallbackChoice(currentGroup);
   }
 
-  HostChannelChoice _fallbackChoice(HostGroup group) {
+  HostChannelChoice? _fallbackChoice(HostGroup group) {
+    bool usable(HostChannel channel) =>
+        hostChannelAllowsAutomaticUse(group, channel);
     HostChannel? selected;
     for (final channel in group.channels) {
-      if (!hostChannelUsesTcpProbe(channel)) {
+      if (usable(channel) && !hostChannelUsesTcpProbe(channel)) {
         selected = channel;
         break;
       }
     }
     if (selected == null && group.lastSuccessfulPeerId != null) {
       for (final channel in group.channels) {
-        if (channel.peerId == group.lastSuccessfulPeerId) {
+        if (usable(channel) &&
+            channel.peerId == group.lastSuccessfulPeerId) {
           selected = channel;
           break;
         }
       }
     }
-    return HostChannelChoice(
-      channel: selected ?? group.channels.first,
-      fallback: true,
-    );
+    if (selected == null) {
+      for (final channel in group.channels) {
+        if (usable(channel)) {
+          selected = channel;
+          break;
+        }
+      }
+    }
+    if (selected == null) return null;
+    return HostChannelChoice(channel: selected, fallback: true);
   }
 
   Future<List<HostChannelProbe>> probeGroup(HostGroup group) async {
@@ -1019,7 +1396,8 @@ class IosHostGroupedPeerCard extends StatefulWidget {
   final String platform;
   final bool Function() isMultiSelectionMode;
   final VoidCallback onSelect;
-  final Future<void> Function(String peerId, BaseAb? sourceAb) onConnect;
+  final Future<void> Function(
+      String peerId, BaseAb? sourceAb, HostConnectionPlan? plan) onConnect;
 
   @override
   State<IosHostGroupedPeerCard> createState() => _IosHostGroupedPeerCardState();
@@ -1040,17 +1418,30 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
           hostname: widget.hostname,
         );
       }
-      final choice = await store.resolvePeer(widget.peerId, quick: quick);
+      final plan = await store.resolvePlanForPeer(widget.peerId, quick: quick);
       if (!mounted) return;
-      if (choice == null) {
-        await widget.onConnect(widget.peerId, sourceAb);
+      if (plan == null || !hasIosConnectablePlan(plan)) {
+        showToast('暂无可自动使用的渠道，请先开启公网端点自动授权，或从主机渠道菜单手动选择渠道');
         return;
       }
+      final candidate = plan.first;
+      final anyDirectCandidate =
+          plan.candidates.any((c) => c.kind != HostChannelKind.id);
+      final choice = HostChannelChoice(
+        channel: candidate.channel,
+        rttMs: candidate.rttMs,
+        fallback:
+            candidate.kind == HostChannelKind.id && !anyDirectCandidate,
+      );
       showToast(
         choice.toastText,
         timeout: const Duration(seconds: 2),
       );
-      await widget.onConnect(choice.channel.peerId, sourceAb);
+      await widget.onConnect(
+        candidate.channel.peerId,
+        sourceAb,
+        plan.isMultiChannel && plan.bindingConfirmed ? plan : null,
+      );
     } finally {
       _resolving = false;
     }
@@ -1088,7 +1479,7 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
       hostname: widget.hostname,
     );
     if (!mounted) return;
-    final choice = await showModalBottomSheet<HostChannelChoice>(
+    final plan = await showModalBottomSheet<HostConnectionPlan>(
       context: context,
       isScrollControlled: true,
       backgroundColor: const Color(0xFF17171D),
@@ -1098,9 +1489,21 @@ class _IosHostGroupedPeerCardState extends State<IosHostGroupedPeerCard> {
         hostname: widget.hostname,
       ),
     );
-    if (!mounted || choice == null) return;
+    if (!mounted || plan == null || plan.candidates.isEmpty) return;
+    final candidate = plan.first;
+    final anyDirectCandidate =
+        plan.candidates.any((c) => c.kind != HostChannelKind.id);
+    final choice = HostChannelChoice(
+      channel: candidate.channel,
+      rttMs: candidate.rttMs,
+      fallback: candidate.kind == HostChannelKind.id && !anyDirectCandidate,
+    );
     showToast(choice.toastText, timeout: const Duration(seconds: 2));
-    await widget.onConnect(choice.channel.peerId, sourceAb);
+    await widget.onConnect(
+      candidate.channel.peerId,
+      sourceAb,
+      plan.isMultiChannel && plan.bindingConfirmed ? plan : null,
+    );
   }
 
   Future<void> _requestWallpaperRefresh(HostGroup? group) async {
@@ -1984,12 +2387,16 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
     final group = IosHostGroups.instance.groupById(widget.groupId);
     if (group == null || group.channels.isEmpty) return;
     if (group.channels.length > 1 && !group.channelBindingConfirmed) return;
-    final choice = await IosHostGroups.instance.resolvePeer(
+    final plan = await IosHostGroups.instance.resolvePlanForPeer(
       group.channels.first.peerId,
       quick: true,
     );
-    if (!mounted || choice == null) return;
-    Navigator.pop(context, choice);
+    if (!mounted) return;
+    if (!hasIosConnectablePlan(plan)) {
+      showToast('暂无可自动使用的渠道，请先开启公网端点自动授权，或点选具体渠道连接');
+      return;
+    }
+    Navigator.pop(context, plan);
   }
 
   Future<void> _confirmGroupBinding() async {
@@ -2395,6 +2802,38 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
                     ),
                   ),
                 ),
+              if (group.channels.length > 1 && group.channelBindingConfirmed)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Column(
+                    children: [
+                      _IosGroupToggleRow(
+                        label: '失败后自动试下一渠道',
+                        subtitle: '仅在明确网络/离线失败时，先关闭当前会话再拨下一条',
+                        value: group.autoFallback,
+                        onChanged: (value) async {
+                          await IosHostGroups.instance
+                              .setAutoFallback(group.id, value);
+                          if (!mounted) return;
+                          setState(_reload);
+                        },
+                      ),
+                      if (group.channels.any(
+                          (c) => hostChannelKind(c) == HostChannelKind.frp))
+                        _IosGroupToggleRow(
+                          label: '允许自动使用公网端点',
+                          subtitle: '按端点保存授权；留空标签的公网地址默认不自动切换',
+                          value: group.allPublicEndpointsAutoAllowed,
+                          onChanged: (value) async {
+                            await IosHostGroups.instance
+                                .setAutoPublicAllowed(group.id, value);
+                            if (!mounted) return;
+                            setState(_reload);
+                          },
+                        ),
+                    ],
+                  ),
+                ),
               const Divider(height: 1, color: Colors.white12),
               Flexible(
                 child: SingleChildScrollView(
@@ -2495,6 +2934,47 @@ class _IosHostGroupSheetState extends State<IosHostGroupSheet> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _IosGroupToggleRow extends StatelessWidget {
+  const _IosGroupToggleRow({
+    required this.label,
+    required this.subtitle,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String label;
+  final String subtitle;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Material(
+        color: const Color(0xFF26262E),
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: SwitchListTile(
+          dense: true,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          activeColor: const Color(0xFF60A5FA),
+          title: Text(
+            label,
+            style: const TextStyle(color: Colors.white, fontSize: 13),
+          ),
+          subtitle: Text(
+            subtitle,
+            style: const TextStyle(color: Colors.white54, fontSize: 11),
+          ),
+          value: value,
+          onChanged: onChanged,
         ),
       ),
     );

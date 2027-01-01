@@ -15,7 +15,7 @@ use magnum_opus::{Channels::*, Decoder as AudioDecoder};
 use ringbuf::{ring_buffer::RbBase, Rb};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::c_void,
     net::SocketAddr,
     ops::Deref,
@@ -102,6 +102,7 @@ mod audio_playback_recovery;
 #[path = "client/tests/audio_state_tests.rs"]
 mod audio_state_tests;
 pub mod file_trait;
+pub mod failure;
 pub mod helper;
 pub mod io_loop;
 pub mod screenshot;
@@ -218,15 +219,76 @@ impl Drop for OffererGuard {
 /// wins outright; a relayed one — from either side, since `webrtc_fut` is a whole punch attempt
 /// that can also end in a relay — is held for `window_ms` to give the other side a chance.
 ///
-/// `others` must be non-empty (`select_ok` requires it).
+/// `others` must be non-empty.
+enum TransportRaceEvent<T> {
+    WebRtc(ResultType<T>),
+    Other(ResultType<T>),
+    WindowExpired,
+}
+
+fn drain_ready_transport_events<'a, T: 'a>(
+    webrtc_fut: &mut Option<BoxFuture<'a, ResultType<T>>>,
+    others: &mut Vec<BoxFuture<'a, ResultType<T>>>,
+    ready: &mut VecDeque<TransportRaceEvent<T>>,
+) -> Option<hbb_common::anyhow::Error> {
+    let mut terminal_error = None;
+    if let Some(result) = webrtc_fut
+        .as_mut()
+        .and_then(|fut| (&mut *fut).now_or_never())
+    {
+        *webrtc_fut = None;
+        match result {
+            Err(err) if failure::is_terminal_security_error(&err.to_string()) => {
+                terminal_error = Some(err);
+            }
+            result => ready.push_back(TransportRaceEvent::WebRtc(result)),
+        }
+    }
+    let mut index = 0;
+    while index < others.len() {
+        if let Some(result) = others[index].as_mut().now_or_never() {
+            drop(others.remove(index));
+            match result {
+                Err(err) if failure::is_terminal_security_error(&err.to_string()) => {
+                    terminal_error.get_or_insert(err);
+                }
+                result => ready.push_back(TransportRaceEvent::Other(result)),
+            }
+        } else {
+            index += 1;
+        }
+    }
+    terminal_error
+}
+
+async fn next_other_transport<'a, T: 'a>(
+    others: &mut Vec<BoxFuture<'a, ResultType<T>>>,
+) -> ResultType<T> {
+    std::future::poll_fn(|cx| {
+        let mut index = 0;
+        while index < others.len() {
+            if let std::task::Poll::Ready(result) =
+                std::future::Future::poll(others[index].as_mut(), cx)
+            {
+                drop(others.remove(index));
+                return std::task::Poll::Ready(result);
+            }
+            index += 1;
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
 async fn race_transports_prefer_webrtc<'a, T: 'a>(
     webrtc_fut: BoxFuture<'a, ResultType<T>>,
-    others: Vec<BoxFuture<'a, ResultType<T>>>,
+    other_futs: Vec<BoxFuture<'a, ResultType<T>>>,
     window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
 ) -> ResultType<T> {
     let mut webrtc_fut = Some(webrtc_fut);
-    let mut others_fut = Some(select_ok(others));
+    let mut others = other_futs;
+    let mut ready = VecDeque::new();
     let mut held: Option<T> = None;
     let mut webrtc_err: Option<hbb_common::anyhow::Error> = None;
     let mut others_err: Option<hbb_common::anyhow::Error> = None;
@@ -234,18 +296,46 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
     tokio::pin!(window);
     let mut window_started = false;
     loop {
-        tokio::select! {
-            res = async {
-                match webrtc_fut.as_mut() {
-                    Some(fut) => fut.await,
-                    None => std::future::pending().await,
+        if let Some(err) = drain_ready_transport_events(&mut webrtc_fut, &mut others, &mut ready)
+        {
+            return Err(err);
+        }
+        let event = if let Some(event) = ready.pop_front() {
+            event
+        } else {
+            tokio::select! {
+                // Poll WebRTC first to preserve its preference when several
+                // transports become ready in the same tick.
+                biased;
+                res = async {
+                    match webrtc_fut.as_mut() {
+                        Some(fut) => fut.await,
+                        None => std::future::pending().await,
+                    }
+                }, if webrtc_fut.is_some() => {
+                    webrtc_fut = None;
+                    TransportRaceEvent::WebRtc(res)
                 }
-            }, if webrtc_fut.is_some() => {
-                webrtc_fut = None;
+                res = next_other_transport(&mut others), if !others.is_empty() => {
+                    TransportRaceEvent::Other(res)
+                }
+                _ = &mut window, if window_started => TransportRaceEvent::WindowExpired,
+            }
+        };
+        if let Some(err) = drain_ready_transport_events(&mut webrtc_fut, &mut others, &mut ready)
+        {
+            return Err(err);
+        }
+        match event {
+            TransportRaceEvent::WebRtc(res) => {
+                let others_pending = !others.is_empty()
+                    || ready
+                        .iter()
+                        .any(|event| matches!(event, TransportRaceEvent::Other(_)));
                 match res {
                     // A direct connection is the outcome this race exists to protect: commit it
                     // outright, and a held relay conn just drops.
-                    Ok(conn) if is_p2p(&conn) || others_fut.is_none() => return Ok(conn),
+                    Ok(conn) if is_p2p(&conn) || !others_pending => return Ok(conn),
                     // `webrtc_fut` is a whole punch attempt, not just the WebRTC connect, so it
                     // can end in a relay of its own. Committing that immediately would preempt a
                     // direct punch still in flight on the other branch — the exact inversion this
@@ -260,37 +350,37 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                         }
                     }
                     Err(e) => {
-                        // Commit a held relay only when nothing direct is still racing; otherwise
-                        // keep it and let the survivor (or the window) decide.
-                        if others_fut.is_none() {
+                        if failure::is_terminal_security_error(&e.to_string()) {
+                            return Err(e);
+                        }
+                        if !others_pending {
                             if let Some(conn) = held.take() {
                                 return Ok(conn);
                             }
+                            match others_err.take() {
+                                Some(oe) => {
+                                    bail!("WebRTC failed: {}; fallback failed: {}", e, oe)
+                                }
+                                None => return Err(e),
+                            }
                         }
-                        match others_err.take() {
-                            Some(oe) => bail!("WebRTC failed: {}; fallback failed: {}", e, oe),
-                            None if others_fut.is_none() => bail!("WebRTC failed: {}", e),
-                            None => webrtc_err = Some(e),
-                        }
+                        webrtc_err = Some(e);
                     }
                 }
             }
-            res = async {
-                match others_fut.as_mut() {
-                    Some(fut) => fut.await,
-                    None => std::future::pending().await,
-                }
-            }, if others_fut.is_some() => {
-                others_fut = None;
+            TransportRaceEvent::Other(res) => {
+                let webrtc_pending = webrtc_fut.is_some()
+                    || ready
+                        .iter()
+                        .any(|event| matches!(event, TransportRaceEvent::WebRtc(_)));
+                let others_pending = !others.is_empty()
+                    || ready
+                        .iter()
+                        .any(|event| matches!(event, TransportRaceEvent::Other(_)));
                 match res {
-                    Ok((conn, unfinished)) => {
-                        if is_p2p(&conn) {
-                            return Ok(conn);
-                        }
-                        // Relayed: commit now only if nothing direct can still arrive. If a
-                        // direct attempt is still in flight (here or in `unfinished`), hold it
-                        // and keep racing for the preference window instead of discarding them.
-                        if webrtc_fut.is_none() && unfinished.is_empty() {
+                    Ok(conn) if is_p2p(&conn) => return Ok(conn),
+                    Ok(conn) => {
+                        if !webrtc_pending && !others_pending {
                             return Ok(conn);
                         }
                         if held.is_none() {
@@ -300,26 +390,28 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                             );
                             window_started = true;
                         }
-                        if !unfinished.is_empty() {
-                            others_fut = Some(select_ok(unfinished));
+                    }
+                    Err(e) => {
+                        if failure::is_terminal_security_error(&e.to_string()) {
+                            return Err(e);
+                        }
+                        if webrtc_pending || others_pending {
+                            others_err = Some(e);
+                            continue;
+                        }
+                        if let Some(conn) = held.take() {
+                            return Ok(conn);
+                        }
+                        match webrtc_err.take() {
+                            Some(we) => {
+                                bail!("WebRTC failed: {}; fallback failed: {}", we, e)
+                            }
+                            None => return Err(e),
                         }
                     }
-                    Err(e) => match webrtc_err.take() {
-                        // Nothing more can win, but a parked relay is still a valid outcome — take
-                        // it before failing the connection.
-                        Some(we) => match held.take() {
-                            Some(conn) => return Ok(conn),
-                            None => bail!("WebRTC failed: {}; fallback failed: {}", we, e),
-                        },
-                        None if webrtc_fut.is_none() => match held.take() {
-                            Some(conn) => return Ok(conn),
-                            None => return Err(e),
-                        },
-                        None => others_err = Some(e),
-                    },
                 }
             }
-            _ = &mut window, if window_started => {
+            TransportRaceEvent::WindowExpired => {
                 if let Some(conn) = held.take() {
                     return Ok(conn);
                 }
@@ -327,6 +419,70 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
             }
         }
     }
+}
+
+/// Splits off a terminal security failure from a direct-transport result:
+/// `connect()` must return it instead of letting it fall into the relay
+/// fallback branch.
+fn terminal_direct_failure<T>(
+    result: ResultType<T>,
+) -> Result<ResultType<T>, hbb_common::anyhow::Error> {
+    match result {
+        Err(e) if failure::is_terminal_security_error(&e.to_string()) => Err(e),
+        other => Ok(other),
+    }
+}
+
+/// Takes the first successful candidate, but scans every candidate that is
+/// ready in the same poll round first and returns a terminal security failure
+/// instead of letting a success hide it.
+async fn race_first_ok_preferring_terminal_security<'a, T: 'a>(
+    mut futs: Vec<BoxFuture<'a, ResultType<T>>>,
+) -> ResultType<T> {
+    if futs.is_empty() {
+        return Err(anyhow!("No transport candidates to race"));
+    }
+    std::future::poll_fn(|cx| {
+        let mut first_ok = None;
+        let mut last_err = None;
+        let mut terminal_err = None;
+        let mut index = 0;
+        while index < futs.len() {
+            match std::future::Future::poll(futs[index].as_mut(), cx) {
+                std::task::Poll::Pending => index += 1,
+                std::task::Poll::Ready(result) => {
+                    drop(futs.remove(index));
+                    match result {
+                        Ok(value) => {
+                            if first_ok.is_none() {
+                                first_ok = Some(value);
+                            }
+                        }
+                        Err(err) => {
+                            if failure::is_terminal_security_error(&err.to_string()) {
+                                terminal_err.get_or_insert(err);
+                            } else {
+                                last_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = terminal_err {
+            return std::task::Poll::Ready(Err(err));
+        }
+        if let Some(value) = first_ok {
+            return std::task::Poll::Ready(Ok(value));
+        }
+        if futs.is_empty() {
+            return std::task::Poll::Ready(
+                Err(last_err.unwrap_or_else(|| anyhow!("No transport candidates to race"))),
+            );
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 // A peer decides how many ICE candidates it sends, and the rendezvous route that carries them is
@@ -384,7 +540,10 @@ impl Client {
             Err(err) => {
                 let err_str = err.to_string();
                 if err_str.starts_with("Failed") {
-                    bail!(err_str + ": Please try later");
+                    return Err(failure::rewrap(
+                        &err,
+                        format!("{}{}", err_str, ": Please try later"),
+                    ));
                 } else {
                     return Err(err);
                 }
@@ -431,7 +590,10 @@ impl Client {
             return Ok((
                 (
                     connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
-                        .await?,
+                        .await
+                        .map_err(|e| {
+                            failure::tag_stage(failure::ConnectionFailureStage::Dial, e)
+                        })?,
                     true,
                     None,
                     None,
@@ -445,7 +607,11 @@ impl Client {
         if hbb_common::is_domain_port_str(peer) {
             return Ok((
                 (
-                    connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
+                    connect_tcp_local(peer, None, CONNECT_TIMEOUT)
+                        .await
+                        .map_err(|e| {
+                            failure::tag_stage(failure::ConnectionFailureStage::Dial, e)
+                        })?,
                     true,
                     None,
                     None,
@@ -578,10 +744,8 @@ impl Client {
             .await;
         }
         let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
-            Err(e) => Err(e),
-        }
+        let conn = race_first_ok_preferring_terminal_security(connect_futures).await?;
+        Ok(conn)
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -827,7 +991,8 @@ impl Client {
             crate::refresh_rendezvous_server();
         }
         log::info!("rendezvous server: {}", rendezvous_server);
-        let mut socket = socket?;
+        let mut socket = socket
+            .map_err(|e| failure::tag_stage(failure::ConnectionFailureStage::Dial, e))?;
         let mut my_addr = socket.local_addr();
         let mut signed_id_pk = Vec::new();
         let mut relay_server = "".to_owned();
@@ -860,6 +1025,14 @@ impl Client {
             match secure_tcp_required(&mut socket, &key).await {
                 Ok(()) => exchanged = true,
                 Err(err) => {
+                    if failure::is_security_verification_error(&err.to_string()) {
+                        log::error!(
+                            "WebRTC signalling to {} failed security verification: {}",
+                            rendezvous_server,
+                            err
+                        );
+                        return Err(err);
+                    }
                     log::warn!(
                         "WebRTC signalling to {} cannot be encrypted, punching without WebRTC: {}",
                         rendezvous_server,
@@ -1195,7 +1368,7 @@ impl Client {
                             }
                         } else {
                             // Run all connection attempts concurrently, take the first success.
-                            select_ok(connect_futures).await.map(|r| r.0)
+                            race_first_ok_preferring_terminal_security(connect_futures).await
                         };
                         if let Some(stop) = webrtc_bridge_stop {
                             let _ = stop.send(());
@@ -1215,6 +1388,13 @@ impl Client {
                         {
                             Ok(pk) => pk,
                             Err(e) if typ == "WebRTC" => {
+                                if failure::is_security_verification_error(&e.to_string()) {
+                                    log::error!(
+                                        "WebRTC secure handshake failed security verification, aborting: {}",
+                                        e
+                                    );
+                                    return Err(e);
+                                }
                                 // WebRTC won the race but identity/DTLS binding failed. Fall back
                                 // to a freshly-coordinated relay (request_relay negotiates a new
                                 // uuid, immune to the raced create_relay having consumed the
@@ -1406,7 +1586,10 @@ impl Client {
                 allow_tcp_punch,
                 &punch_type,
             )
-            .await?,
+            .await
+            .map_err(|e| {
+                failure::tag_stage(failure::ConnectionFailureStage::Transport, e)
+            })?,
             (feedback, rendezvous_server),
             true,
         ))
@@ -1550,8 +1733,23 @@ impl Client {
                 .await
             }
             (Some(webrtc_fut), true) => webrtc_fut.await,
-            (None, false) => select_ok(direct_futures).await.map(|c| c.0),
+            (None, false) => {
+                race_first_ok_preferring_terminal_security(direct_futures).await
+            }
             (None, true) => Err(anyhow!("No direct transport available")),
+        };
+        let direct_result = match terminal_direct_failure(direct_result) {
+            Ok(result) => result,
+            Err(e) => {
+                log::error!(
+                    "Direct transport failed security verification, aborting: {}",
+                    e
+                );
+                if let Some(stop) = webrtc_bridge_stop {
+                    let _ = stop.send(());
+                }
+                return Err(e);
+            }
         };
         let (mut conn, kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
@@ -1602,6 +1800,13 @@ impl Client {
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
             Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
+                if failure::is_security_verification_error(&e.to_string()) {
+                    log::error!(
+                        "WebRTC secure handshake failed security verification, aborting: {}",
+                        e
+                    );
+                    return Err(e);
+                }
                 // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
                 // coordinated relay instead of failing the whole attempt. The guard is dropped
                 // first so the bad pc is closed promptly.
@@ -4882,6 +5087,28 @@ lazy_static::lazy_static! {
     };
 }
 
+fn login_failure_msgbox(
+    interface: &impl Interface,
+    round: Option<u32>,
+    msgtype: &str,
+    title: &str,
+    text: &str,
+    link: &str,
+    failure_reason: &str,
+) {
+    match round {
+        Some(round) => interface.msgbox_with_failure_for_round(
+            round,
+            msgtype,
+            title,
+            text,
+            link,
+            failure_reason,
+        ),
+        None => interface.msgbox_with_failure(msgtype, title, text, link, failure_reason),
+    }
+}
+
 /// Handle login error.
 /// Return true if the password is wrong, return false if there's an actual error.
 pub fn handle_login_error(
@@ -4889,13 +5116,45 @@ pub fn handle_login_error(
     err: &str,
     interface: &impl Interface,
 ) -> bool {
+    handle_login_error_inner(lc, err, interface, None)
+}
+
+/// Like [`handle_login_error`], but ties the published failure event to the
+/// connection round that produced the error. Stale rounds are dropped.
+pub fn handle_login_error_for_round(
+    lc: Arc<RwLock<LoginConfigHandler>>,
+    err: &str,
+    interface: &impl Interface,
+    round: u32,
+) -> bool {
+    handle_login_error_inner(lc, err, interface, Some(round))
+}
+
+fn handle_login_error_inner(
+    lc: Arc<RwLock<LoginConfigHandler>>,
+    err: &str,
+    interface: &impl Interface,
+    round: Option<u32>,
+) -> bool {
     if err == LOGIN_MSG_PASSWORD_EMPTY {
         lc.write().unwrap().password = Default::default();
-        interface.msgbox("input-password", "Password Required", "", "");
+        login_failure_msgbox(interface, round,
+            "input-password",
+            "Password Required",
+            "",
+            "",
+            failure::FAILURE_AUTH_REQUIRED,
+        );
         true
     } else if err == LOGIN_MSG_PASSWORD_WRONG {
         lc.write().unwrap().password = Default::default();
-        interface.msgbox("re-input-password", err, "Do you want to enter again?", "");
+        login_failure_msgbox(interface, round,
+            "re-input-password",
+            err,
+            "Do you want to enter again?",
+            "",
+            failure::FAILURE_PASSWORD_WRONG,
+        );
         true
     } else if err == LOGIN_MSG_2FA_WRONG || err == REQUIRE_2FA {
         let enabled = lc.read().unwrap().get_option("trust-this-device") == "Y";
@@ -4904,15 +5163,22 @@ pub fn handle_login_error(
                 .unwrap()
                 .set_option("trust-this-device".to_string(), "".to_string());
         }
-        interface.msgbox("input-2fa", err, "", "");
+        login_failure_msgbox(interface, round,
+            "input-2fa",
+            err,
+            "",
+            "",
+            failure::FAILURE_TWO_FACTOR_REQUIRED,
+        );
         true
     } else if LOGIN_ERROR_MAP.contains_key(err) {
         if let Some(msgbox_info) = LOGIN_ERROR_MAP.get(err) {
-            interface.msgbox(
+            login_failure_msgbox(interface, round,
                 msgbox_info.msgtype,
                 msgbox_info.title,
                 msgbox_info.text,
                 msgbox_info.link,
+                failure::FAILURE_PERMISSION_DENIED,
             );
             msgbox_info.try_again
         } else {
@@ -4920,10 +5186,17 @@ pub fn handle_login_error(
             false
         }
     } else {
+        let reason = failure::classify_connection_failure(failure::ConnectionFailureStage::Auth, err);
         if err.contains(SCRAP_X11_REQUIRED) {
-            interface.msgbox("error", "Login Error", err, SCRAP_X11_REF_URL);
+            login_failure_msgbox(interface, round,
+                "error",
+                "Login Error",
+                err,
+                SCRAP_X11_REF_URL,
+                reason,
+            );
         } else {
-            interface.msgbox("error", "Login Error", err, "");
+            login_failure_msgbox(interface, round, "error", "Login Error", err, "", reason);
         }
         false
     }
@@ -5263,8 +5536,45 @@ pub trait Interface: Send + Clone + 'static + Sized {
     /// Send message data to remote peer.
     fn send(&self, data: Data);
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str);
+    /// Same as `msgbox`, but attaches the structured connection failure code
+    /// so hosts that support it (Flutter) can forward it on the existing event
+    /// stream. Hosts without support keep the plain message box.
+    fn msgbox_with_failure(
+        &self,
+        msgtype: &str,
+        title: &str,
+        text: &str,
+        link: &str,
+        failure_reason: &str,
+    ) {
+        let _ = failure_reason;
+        self.msgbox(msgtype, title, text, link);
+    }
+    /// Publishes a structured failure event for the explicitly producing round.
+    /// Hosts that can validate rounds drop stale events instead of relabeling
+    /// them with the newer round.
+    fn msgbox_with_failure_for_round(
+        &self,
+        round: u32,
+        msgtype: &str,
+        title: &str,
+        text: &str,
+        link: &str,
+        failure_reason: &str,
+    ) {
+        let _ = round;
+        self.msgbox_with_failure(msgtype, title, text, link, failure_reason);
+    }
     fn handle_login_error(&self, err: &str) -> bool;
+    fn handle_login_error_for_round(&self, err: &str, round: u32) -> bool {
+        let _ = round;
+        self.handle_login_error(err)
+    }
     fn handle_peer_info(&self, pi: PeerInfo);
+    fn handle_peer_info_for_round(&self, round: u32, pi: PeerInfo) {
+        let _ = round;
+        self.handle_peer_info(pi);
+    }
     fn set_multiple_windows_session(&self, sessions: Vec<WindowsSession>);
     fn on_error(&self, err: &str) {
         self.msgbox("error", "Error", err, "");
@@ -5315,6 +5625,38 @@ pub trait Interface: Send + Clone + 'static + Sized {
     }
 
     fn on_establish_connection_error(&self, err: String) {
+        let reason = failure::classify_connection_error(&err);
+        self.on_establish_connection_error_classified(err, reason);
+    }
+
+    fn on_establish_connection_error_for_round(&self, round: u32, err: String) {
+        let reason = failure::classify_connection_error(&err);
+        self.on_establish_connection_error_for_round_classified(round, err, reason);
+    }
+
+    fn on_establish_connection_error_for_round_classified(
+        &self,
+        round: u32,
+        err: String,
+        failure_reason: &str,
+    ) {
+        self.emit_establish_connection_error(err, failure_reason, Some(round));
+    }
+
+    fn on_establish_connection_error_classified(
+        &self,
+        err: String,
+        failure_reason: &str,
+    ) {
+        self.emit_establish_connection_error(err, failure_reason, None);
+    }
+
+    fn emit_establish_connection_error(
+        &self,
+        err: String,
+        failure_reason: &str,
+        round: Option<u32>,
+    ) {
         let title = "Connection Error";
         let text = err.to_string();
         let lch = self.get_lch();
@@ -5322,11 +5664,28 @@ pub trait Interface: Send + Clone + 'static + Sized {
             let lc = lch.read().unwrap();
             (lc.is_restarting_remote_device(), lc.direct, lc.received)
         };
-        if is_restarting {
+        let security_failure = failure::is_terminal_security_failure(&err, failure_reason);
+        if is_restarting && !security_failure {
             log::info!("Restart remote device, suppress connection error: {err}");
             // Flutter treats this as a reconnect control event. The text is kept
             // for legacy UI and existing translation reuse.
-            self.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
+            match round {
+                Some(round) => self.msgbox_with_failure_for_round(
+                    round,
+                    "restarting",
+                    "Restarting remote device",
+                    "Connection in progress. Please wait.",
+                    "",
+                    failure::FAILURE_UNKNOWN,
+                ),
+                None => self.msgbox_with_failure(
+                    "restarting",
+                    "Restarting remote device",
+                    "Connection in progress. Please wait.",
+                    "",
+                    failure::FAILURE_UNKNOWN,
+                ),
+            }
             return;
         }
 
@@ -5335,7 +5694,8 @@ pub trait Interface: Send + Clone + 'static + Sized {
         // force relay
         let errno = errno::errno().0;
         log::error!("Connection closed: {err}({errno})");
-        if direct == Some(true)
+        if !security_failure
+            && direct == Some(true)
             && ((cfg!(windows) && (errno == 10054 || err.contains("10054")))
                 || (!cfg!(windows) && (errno == 104 || err.contains("104")))
                 || (!err.contains("Failed") && err.contains("deadline")))
@@ -5348,10 +5708,21 @@ pub trait Interface: Send + Clone + 'static + Sized {
         }
 
         // relay-hint
-        if cfg!(feature = "flutter") && relay_hint {
-            self.msgbox(relay_hint_type, title, &text, "");
+        let msgtype = if cfg!(feature = "flutter") && relay_hint {
+            relay_hint_type
         } else {
-            self.msgbox("error", title, &text, "");
+            "error"
+        };
+        match round {
+            Some(round) => self.msgbox_with_failure_for_round(
+                round,
+                msgtype,
+                title,
+                &text,
+                "",
+                failure_reason,
+            ),
+            None => self.msgbox_with_failure(msgtype, title, &text, "", failure_reason),
         }
     }
 }
@@ -5578,6 +5949,19 @@ lazy_static::lazy_static! {
 /// * `text` - The text of the message.
 #[inline]
 pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: bool) -> bool {
+    check_if_retry_with_ws(msgtype, title, text, retry_for_relay, use_ws())
+}
+
+fn check_if_retry_with_ws(
+    msgtype: &str,
+    title: &str,
+    text: &str,
+    retry_for_relay: bool,
+    use_ws: bool,
+) -> bool {
+    if failure::is_terminal_security_error(text) {
+        return false;
+    }
     msgtype == "error"
         && title == "Connection Error"
         && ((text.contains("10054") || text.contains("104")) && retry_for_relay
@@ -5587,7 +5971,7 @@ pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: b
                     // https://github.com/snapview/tungstenite-rs/blob/e7e060a89a72cb08e31c25a6c7284dc1bd982e23/src/error.rs#L248
                     || text
                         .to_lowercase()
-                        .contains("connection reset without closing handshake") && use_ws())
+                        .contains("connection reset without closing handshake") && use_ws)
                 && !text.to_lowercase().contains("failed")
                 && !text.to_lowercase().contains("resolve")
                 && !text.to_lowercase().contains("mismatch")
@@ -5599,7 +5983,7 @@ pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: b
 
 #[cfg(test)]
 mod retry_tests {
-    use super::check_if_retry;
+    use super::{check_if_retry, check_if_retry_with_ws, failure};
 
     #[test]
     fn incoming_only_error_is_not_retryable() {
@@ -5608,6 +5992,77 @@ mod retry_tests {
             "Connection Error",
             "Incoming only mode",
             false,
+        ));
+    }
+
+    #[test]
+    fn security_verification_failures_never_retry_or_hint_relay() {
+        for text in [
+            "WebRTC peer identity could not be verified (refusing unbound channel)",
+            "WebRTC DTLS fingerprint unavailable",
+            "WebRTC DTLS fingerprint not bound to peer identity (possible MITM)",
+            "WebRTC handshake id mismatch (possible MITM)",
+            "Failed to secure tcp: Signature mismatch in key exchange",
+        ] {
+            assert!(failure::is_terminal_security_error(text), "{text}");
+            for retry_for_relay in [false, true] {
+                assert!(
+                    !check_if_retry("error", "Connection Error", text, retry_for_relay),
+                    "{text}"
+                );
+            }
+        }
+        assert!(!failure::is_terminal_security_error(
+            "the rendezvous server did not complete the key exchange"
+        ));
+        assert!(check_if_retry(
+            "error",
+            "Connection Error",
+            "the rendezvous server did not complete the key exchange",
+            false,
+        ));
+    }
+
+    #[test]
+    fn websocket_closing_handshake_keeps_the_websocket_retry() {
+        let text =
+            "WebSocket protocol error: connection reset without closing handshake";
+        assert!(check_if_retry_with_ws(
+            "error",
+            "Connection Error",
+            text,
+            false,
+            true,
+        ));
+        assert!(!check_if_retry_with_ws(
+            "error",
+            "Connection Error",
+            text,
+            false,
+            false,
+        ));
+
+        let mixed = "WebSocket protocol error: connection reset without closing handshake; \
+                     WebRTC DTLS fingerprint unavailable";
+        assert!(failure::is_terminal_security_error(mixed));
+        assert!(!check_if_retry_with_ws(
+            "error",
+            "Connection Error",
+            mixed,
+            false,
+            true,
+        ));
+
+        let legacy_mixed = "WebSocket protocol error: connection reset without closing handshake; \
+                            did not complete the key exchange; \
+                            WebRTC DTLS fingerprint unavailable";
+        assert!(failure::is_terminal_security_error(legacy_mixed));
+        assert!(!check_if_retry_with_ws(
+            "error",
+            "Connection Error",
+            legacy_mixed,
+            false,
+            true,
         ));
     }
 }
@@ -5969,13 +6424,25 @@ async fn udp_nat_connect(
 
 #[cfg(test)]
 mod webrtc_race_tests {
-    use super::{race_transports_prefer_webrtc, request_allows_tcp_punch};
+    use super::{
+        race_first_ok_preferring_terminal_security, race_transports_prefer_webrtc,
+        request_allows_tcp_punch, terminal_direct_failure,
+    };
     use hbb_common::{
         anyhow::anyhow,
         futures::future::{BoxFuture, FutureExt},
         tokio,
         tokio::time::{sleep, Duration, Instant},
         ResultType,
+    };
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        task::{Context, Poll},
     };
 
     fn ok_after(ms: u64, tag: &'static str) -> BoxFuture<'static, ResultType<&'static str>> {
@@ -5996,10 +6463,92 @@ mod webrtc_race_tests {
 
     const NOT_P2P: fn(&&'static str) -> bool = |_| false;
 
+    struct FlaggedError {
+        ready: Arc<AtomicBool>,
+        message: &'static str,
+    }
+
+    impl Future for FlaggedError {
+        type Output = ResultType<&'static str>;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.ready.load(Ordering::SeqCst) {
+                Poll::Ready(Err(anyhow!(self.message)))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    struct SetFlagThenOk {
+        ready: Arc<AtomicBool>,
+        tag: &'static str,
+    }
+
+    impl Future for SetFlagThenOk {
+        type Output = ResultType<&'static str>;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.ready.store(true, Ordering::SeqCst);
+            Poll::Ready(Ok(self.tag))
+        }
+    }
+
+    struct SelfWakeThenPending;
+
+    impl Future for SelfWakeThenPending {
+        type Output = ResultType<&'static str>;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
     #[test]
     fn webrtc_request_never_reuses_its_signaling_socket_for_tcp_punch() {
         assert!(request_allows_tcp_punch(""));
         assert!(!request_allows_tcp_punch("webrtc://offer"));
+    }
+
+    #[tokio::test]
+    async fn no_webrtc_race_returns_key_overuse_instead_of_a_same_round_success() {
+        for _ in 0..64 {
+            let err = race_first_ok_preferring_terminal_security(vec![
+                async { Ok::<_, hbb_common::anyhow::Error>("udp") }.boxed(),
+                async { Err::<&'static str, _>(anyhow!("Key overuse")) }.boxed(),
+            ])
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("Key overuse"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_webrtc_race_returns_key_overuse_when_error_is_polled_first() {
+        for _ in 0..64 {
+            let err = race_first_ok_preferring_terminal_security(vec![
+                async { Err::<&'static str, _>(anyhow!("Key overuse")) }.boxed(),
+                async { Ok::<_, hbb_common::anyhow::Error>("tcp") }.boxed(),
+            ])
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("Key overuse"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_webrtc_race_keeps_first_success_without_terminal_error() {
+        let got = race_first_ok_preferring_terminal_security(vec![
+            async {
+                Err::<&'static str, _>(anyhow!("Connection reset without closing handshake"))
+            }
+            .boxed(),
+            async { Ok::<_, hbb_common::anyhow::Error>("tcp") }.boxed(),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(got, "tcp");
     }
 
     // A direct result must win even when it lands first — the LAN ordering, where ICE beats the
@@ -6139,6 +6688,200 @@ mod webrtc_race_tests {
             vec![ok_after(10, "relay"), err_after(100, "ipv6 dead")],
             60_000,
             |t| *t == "ipv6",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "relay");
+    }
+
+    #[tokio::test]
+    async fn webrtc_security_failure_aborts_before_a_transport_wins() {
+        let err = race_transports_prefer_webrtc(
+            err_after(5, "WebRTC handshake id mismatch (possible MITM)"),
+            vec![ok_after(10, "relay")],
+            60_000,
+            NOT_P2P,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("id mismatch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn same_poll_webrtc_security_failure_beats_a_direct_success() {
+        for _ in 0..64 {
+            let err = race_transports_prefer_webrtc(
+                async {
+                    Err::<&'static str, _>(anyhow!(
+                        "WebRTC peer identity could not be verified (refusing unbound channel)"
+                    ))
+                }
+                .boxed(),
+                vec![async { Ok::<_, hbb_common::anyhow::Error>("direct") }.boxed()],
+                60_000,
+                |_| true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("could not be verified"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn same_poll_tcp_security_failure_beats_webrtc_direct_success() {
+        for _ in 0..64 {
+            let err = race_transports_prefer_webrtc(
+                async { Ok::<_, hbb_common::anyhow::Error>("direct") }.boxed(),
+                vec![
+                    async {
+                        Err::<&'static str, _>(anyhow!(
+                            "Failed to secure tcp: Signature mismatch in key exchange"
+                        ))
+                    }
+                    .boxed(),
+                ],
+                60_000,
+                |_| true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("Signature mismatch"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn others_security_failure_is_not_swallowed_by_a_success() {
+        for _ in 0..64 {
+            let ready = Arc::new(AtomicBool::new(false));
+            let success = SetFlagThenOk {
+                ready: ready.clone(),
+                tag: "direct",
+            }
+            .boxed();
+            let failure = FlaggedError {
+                ready,
+                message: "Failed to secure tcp: Signature mismatch in key exchange",
+            }
+            .boxed();
+            let err = race_transports_prefer_webrtc(
+                std::future::pending::<ResultType<&'static str>>().boxed(),
+                vec![success, failure],
+                60_000,
+                NOT_P2P,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("Signature mismatch"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn self_waking_pending_candidates_do_not_hide_a_ready_terminal_error() {
+        let err = race_transports_prefer_webrtc(
+            std::future::pending::<ResultType<&'static str>>().boxed(),
+            vec![
+                SelfWakeThenPending.boxed(),
+                SelfWakeThenPending.boxed(),
+                async {
+                    Err::<&'static str, _>(anyhow!(
+                        "WebRTC DTLS fingerprint unavailable"
+                    ))
+                }
+                .boxed(),
+                async { Ok::<_, hbb_common::anyhow::Error>("direct") }.boxed(),
+            ],
+            60_000,
+            NOT_P2P,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("fingerprint unavailable"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn key_overuse_beats_a_same_round_direct_success() {
+        let err = race_transports_prefer_webrtc(
+            async { Ok::<_, hbb_common::anyhow::Error>("direct") }.boxed(),
+            vec![async { Err::<&'static str, _>(anyhow!("Key overuse")) }.boxed()],
+            60_000,
+            |_| true,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Key overuse"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn same_poll_webrtc_security_failure_beats_window_expiry() {
+        for _ in 0..64 {
+            let ready = Arc::new(AtomicBool::new(false));
+            let webrtc = FlaggedError {
+                ready: ready.clone(),
+                message: "WebRTC DTLS fingerprint unavailable",
+            }
+            .boxed();
+            let relay = SetFlagThenOk {
+                ready: ready.clone(),
+                tag: "relay",
+            }
+            .boxed();
+            let err = race_transports_prefer_webrtc(webrtc, vec![relay], 0, NOT_P2P)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("fingerprint unavailable"), "{err}");
+        }
+    }
+
+    #[test]
+    fn direct_security_failure_is_terminal_before_relay_fallback() {
+        let terminal = terminal_direct_failure::<&str>(Err(anyhow!(
+            "WebRTC peer identity could not be verified (refusing unbound channel)"
+        )));
+        assert!(terminal.is_err());
+        let legacy = terminal_direct_failure::<&str>(Err(anyhow!(
+            "the rendezvous server did not complete the key exchange"
+        )));
+        assert!(matches!(legacy, Ok(Err(_))));
+        let timeout = terminal_direct_failure::<&str>(Err(anyhow!("Connection timed out")));
+        assert!(matches!(timeout, Ok(Err(_))));
+        let overuse =
+            terminal_direct_failure::<&str>(Err(anyhow!("Key overuse")));
+        assert!(overuse.is_err());
+        let ok = terminal_direct_failure(Ok("direct"));
+        assert_eq!(ok.unwrap().unwrap(), "direct");
+    }
+
+    #[tokio::test]
+    async fn transport_security_failure_cannot_be_swallowed_by_a_held_relay() {
+        let err = race_transports_prefer_webrtc(
+            ok_after(5, "held relay"),
+            vec![err_after(
+                10,
+                "Failed to secure tcp: Signature mismatch in key exchange",
+            )],
+            60_000,
+            NOT_P2P,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Signature mismatch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn legacy_incomplete_key_exchange_is_not_a_security_abort() {
+        let got = race_transports_prefer_webrtc(
+            err_after(5, "the rendezvous server did not complete the key exchange"),
+            vec![ok_after(10, "relay")],
+            60_000,
+            NOT_P2P,
         )
         .await
         .unwrap();

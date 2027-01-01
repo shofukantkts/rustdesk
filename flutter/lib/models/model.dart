@@ -6,12 +6,13 @@ import 'dart:ui' as ui;
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
+import 'package:flutter_hbb/mobile/widgets/ios_host_groups.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -26,6 +27,7 @@ import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
+import 'package:flutter_hbb/models/ios_channel_fallback.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/ios_cursor_size.dart';
@@ -108,6 +110,122 @@ class CachedPeerData {
   }
 }
 
+/// Validates a non-cache iOS `peer_info` event against the current Rust round
+/// and ends the channel fallback plan as soon as it is accepted. This runs
+/// before any await in [FfiModel.handlePeerInfo] so option loading can never
+/// leave the plan's budget timer armed on an already-logged-in page.
+bool acceptIosPeerInfoForFallback({
+  required SessionID sessionId,
+  required int sessionGeneration,
+  required int? eventRound,
+  required int rustConnectionRound,
+  required bool awaitingRustReady,
+  bool direct = false,
+  String streamType = '',
+}) {
+  if (eventRound == null) return false;
+  if (awaitingRustReady && eventRound <= rustConnectionRound) return false;
+  if (eventRound != rustConnectionRound) return false;
+  IosChannelFallbackCoordinator.instance.onPeerInfoSuccess(
+    sessionId: sessionId,
+    round: eventRound,
+    direct: direct,
+    streamType: streamType,
+    sessionGeneration: sessionGeneration,
+  );
+  return true;
+}
+
+bool isIosSecurityFailureRoundCurrent({
+  required int? eventRound,
+  required int rustActiveRound,
+}) {
+  return eventRound != null &&
+      rustActiveRound > 0 &&
+      eventRound == rustActiveRound;
+}
+
+bool isIosStaleMsgBoxRound({
+  required bool ios,
+  required int? eventRound,
+  required int rustActiveRound,
+}) {
+  if (!ios || eventRound == null || rustActiveRound <= 0) return false;
+  return eventRound != rustActiveRound;
+}
+
+/// iOS msgbox events that can cancel or replace the reconnect timers, trigger
+/// an automatic reconnect, or terminate the current attempt.
+bool isIosReconnectControlMsgBox({
+  required String type,
+  required String title,
+  required String text,
+  required Object? failureReason,
+  required bool reportedHasRetry,
+}) {
+  return isIosConnectionFailureOrReconnectControlMsgBox(
+        type: type,
+        title: title,
+        reportedHasRetry: reportedHasRetry,
+      ) ||
+      isIosMsgBoxSecurityFailure(
+        failureReason: failureReason,
+        type: type,
+        title: title,
+        text: text,
+        reportedHasRetry: reportedHasRetry,
+      );
+}
+
+/// Non-security reconnect-control events that a terminal security round must
+/// consume instead of showing, so a trailing reset cannot replace the security
+/// error dialog it follows.
+bool isIosTerminatedSecurityRoundConsumedMsgBox({
+  required String type,
+  required String title,
+}) {
+  return type == 'restarting' ||
+      type == 'restarting-show' ||
+      type == 'relay-hint' ||
+      type == 'relay-hint2' ||
+      (type == 'error' && title == 'Connection Error');
+}
+
+/// Reconnect control events must carry the exact round that is currently
+/// dialing. A missing round is never trusted, so legacy round-less events
+/// cannot overwrite the state of a newer round.
+bool isIosReconnectControlRoundCurrent({
+  required int? eventRound,
+  required int rustActiveRound,
+}) {
+  return eventRound != null &&
+      rustActiveRound > 0 &&
+      eventRound == rustActiveRound;
+}
+
+bool resolveMsgBoxHasRetryForPlatform({
+  required bool ios,
+  required Object? failureReason,
+  required String type,
+  required String title,
+  required String text,
+  required bool reportedHasRetry,
+  required bool Function(String type, String title, String text)
+      shouldAutoRetryOnOffline,
+}) {
+  if (!ios) {
+    return reportedHasRetry || shouldAutoRetryOnOffline(type, title, text);
+  }
+  return resolveIosMsgBoxHasRetry(
+    failureReason: failureReason,
+    type: type,
+    title: title,
+    text: text,
+    reportedHasRetry: reportedHasRetry,
+    shouldAutoRetryOnOffline: shouldAutoRetryOnOffline,
+  );
+}
+
 class FfiModel with ChangeNotifier {
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
@@ -135,6 +253,9 @@ class FfiModel with ChangeNotifier {
   int _iosReconnectEpoch = 0;
   int _connectionRound = 0;
   int _rustConnectionRound = 0;
+  int _rustActiveRound = 0;
+  int? _iosTerminatedSecurityRoundGeneration;
+  int? _iosTerminatedSecurityRound;
   int _connectionRoundAtRustReady = 0;
   bool _iosAwaitingRustReady = false;
   int _peerInfoRustRound = 0;
@@ -164,6 +285,7 @@ class FfiModel with ChangeNotifier {
   int get iosReconnectEpoch => _iosReconnectEpoch;
   int get connectionRound => _connectionRound;
   int get rustConnectionRound => _rustConnectionRound;
+  int get rustActiveRound => _rustActiveRound;
   bool get isIosAwaitingRustReady => _iosAwaitingRustReady;
 
   bool get isPeerInfoReadyForCurrentRound =>
@@ -182,6 +304,8 @@ class FfiModel with ChangeNotifier {
 
   void resetConnectionRoundsForNewSession() {
     _rustConnectionRound = 0;
+    _rustActiveRound = 0;
+    _resetIosTerminatedSecurityRound();
     _connectionRoundAtRustReady = 0;
     _iosAwaitingRustReady = false;
   }
@@ -201,6 +325,31 @@ class FfiModel with ChangeNotifier {
   }
 
   int get _sessionGeneration => parent.target?.sessionGeneration ?? 0;
+
+  void _resetIosTerminatedSecurityRound() {
+    _iosTerminatedSecurityRoundGeneration = null;
+    _iosTerminatedSecurityRound = null;
+  }
+
+  /// Remembers the (session generation, Rust round) whose attempt already
+  /// ended in a terminal security failure. Later events from that same attempt
+  /// (for example a trailing EOF reset) must never restart automatic reconnect.
+  void _markIosTerminatedSecurityRound(int generation) {
+    _iosTerminatedSecurityRoundGeneration = generation;
+    _iosTerminatedSecurityRound = _rustActiveRound;
+  }
+
+  bool _isIosTerminatedSecurityRoundCurrent(int generation, {int? round}) {
+    final terminatedGeneration = _iosTerminatedSecurityRoundGeneration;
+    final terminatedRound = _iosTerminatedSecurityRound;
+    if (terminatedGeneration == null || terminatedRound == null) return false;
+    if (terminatedGeneration != generation ||
+        terminatedRound != _rustActiveRound) {
+      _resetIosTerminatedSecurityRound();
+      return false;
+    }
+    return round == null || round == terminatedRound;
+  }
 
   bool _isSessionCurrent(int generation) {
     final target = parent.target;
@@ -357,6 +506,7 @@ class FfiModel with ChangeNotifier {
     isIosPipActive = false;
     _iosBackgroundInterruptedConnection = false;
     _iosAwaitingRustReady = false;
+    _resetIosTerminatedSecurityRound();
     _bumpIosReconnectEpoch();
     _iosReconnectLoadingTimer?.cancel();
     _iosReconnectLoadingTimer = null;
@@ -399,6 +549,10 @@ class FfiModel with ChangeNotifier {
         (round == null || round <= _rustConnectionRound)) {
       return;
     }
+    if (isIOS && round != null && round > _rustActiveRound) {
+      _rustActiveRound = round;
+      _resetIosTerminatedSecurityRound();
+    }
     var resetQualitySamples = round == null;
     if (round != null && round >= _rustConnectionRound) {
       resetQualitySamples = round != _rustConnectionRound ||
@@ -415,6 +569,16 @@ class FfiModel with ChangeNotifier {
     resetRestartReconnectState();
     if (resetQualitySamples) {
       parent.target?.qualityMonitorModel.resetRound();
+    }
+  }
+
+  void handleConnectionRoundEvent(Map<String, dynamic> evt, {bool? ios}) {
+    if (!(ios ?? isIOS)) return;
+    final round = int.tryParse(evt['round']?.toString() ?? '');
+    if (round == null || round <= 0) return;
+    if (round > _rustActiveRound) {
+      _rustActiveRound = round;
+      _resetIosTerminatedSecurityRound();
     }
   }
 
@@ -476,6 +640,13 @@ class FfiModel with ChangeNotifier {
         return;
       }
       final name = evt['name'];
+      if (name == 'session_io_closed') {
+        if (isIOS && generation != null) {
+          final sid = parseIosMobileSessionId(evt['session_id']) ?? sessionId;
+          notifyIosMobileSessionIoClosed(sid, sessionGeneration: generation);
+        }
+        return;
+      }
       final isStaleGeneration =
           generation != null && generation != target.sessionGeneration;
       if (isStaleGeneration || target.closed) {
@@ -510,6 +681,8 @@ class FfiModel with ChangeNotifier {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
         handleConnectionReadyEvent(evt, peerId);
+      } else if (name == 'connection_round') {
+        handleConnectionRoundEvent(evt);
       } else if (name == 'switch_display') {
         // switch display is kept for backward compatibility
         handleSwitchDisplay(evt, sessionId, peerId);
@@ -1055,10 +1228,26 @@ class FfiModel with ChangeNotifier {
   }
 
   /// Handle the message box event based on [evt] and [id].
-  handleMsgBox(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
+  handleMsgBox(Map<String, dynamic> evt, SessionID sessionId, String peerId,
+      {bool? ios}) {
     _logIosMsgBox('received', sessionId, evt);
     if (parent.target == null) {
       _logIosMsgBox('not_shown', sessionId, evt, reason: 'no_target');
+      return;
+    }
+    final iosPlatform = ios ?? isIOS;
+    final generation = _sessionGeneration;
+    if (iosPlatform && !_isSessionCurrent(generation)) {
+      _logIosMsgBox('not_shown', sessionId, evt, reason: 'stale_session');
+      return;
+    }
+    final eventRound = int.tryParse(evt['round']?.toString() ?? '');
+    if (isIosStaleMsgBoxRound(
+      ios: iosPlatform,
+      eventRound: eventRound,
+      rustActiveRound: _rustActiveRound,
+    )) {
+      _logIosMsgBox('not_shown', sessionId, evt, reason: 'stale_round');
       return;
     }
     final dialogManager = parent.target!.dialogManager;
@@ -1066,6 +1255,77 @@ class FfiModel with ChangeNotifier {
     final title = evt['title'];
     final text = evt['text'];
     final link = evt['link'];
+    final typeStr = type?.toString() ?? '';
+    final titleStr = title?.toString() ?? '';
+    final textStr = text?.toString() ?? '';
+    final hasRetry = evt['hasRetry'] == 'true';
+    final securityFailure = iosPlatform &&
+        isIosMsgBoxSecurityFailure(
+          failureReason: evt['failure_reason'],
+          type: typeStr,
+          title: titleStr,
+          text: textStr,
+          reportedHasRetry: hasRetry,
+        );
+    if (iosPlatform &&
+        isIosReconnectControlMsgBox(
+          type: typeStr,
+          title: titleStr,
+          text: textStr,
+          failureReason: evt['failure_reason'],
+          reportedHasRetry: hasRetry,
+        ) &&
+        !isIosReconnectControlRoundCurrent(
+          eventRound: eventRound,
+          rustActiveRound: _rustActiveRound,
+        )) {
+      _logIosMsgBox('not_shown', sessionId, evt,
+          reason: 'reconnect_round_mismatch');
+      return;
+    }
+    final terminatedSecurityRound = iosPlatform &&
+        _isIosTerminatedSecurityRoundCurrent(generation, round: eventRound);
+    if (securityFailure) {
+      cancelPendingReconnectForSecurityFailure(
+        true,
+        eventRound: evt['round'],
+        ios: iosPlatform,
+      );
+    } else if (terminatedSecurityRound) {
+      _cancelIosPendingReconnect();
+    }
+    if (terminatedSecurityRound &&
+        !securityFailure &&
+        isIosTerminatedSecurityRoundConsumedMsgBox(
+          type: typeStr,
+          title: titleStr,
+        )) {
+      _logIosMsgBox('not_shown', sessionId, evt,
+          reason: 'terminated_security_round');
+      return;
+    }
+    final suppressReconnect = securityFailure || terminatedSecurityRound;
+
+    if (iosPlatform) {
+      final action = IosChannelFallbackCoordinator.instance.onMsgBoxEvent(
+        sessionId: sessionId,
+        generation: generation,
+        round: evt['round'],
+        failureReason: evt['failure_reason'],
+        type: type?.toString() ?? '',
+        title: title?.toString() ?? '',
+      );
+      if (action == IosChannelFallbackEventAction.consume) return;
+      if (action == IosChannelFallbackEventAction.showManualChoice) {
+        final candidate =
+            IosChannelFallbackCoordinator.instance.pendingNextCandidate;
+        if (candidate != null) {
+          _showIosChannelFallbackDialog(
+              dialogManager, sessionId, candidate);
+          return;
+        }
+      }
+    }
 
     // The peer-gone detector reconnects under `restarting-show` rather than an error title, so
     // it needs naming here too. By its own title, not the type: an explicitly restarted remote
@@ -1104,7 +1364,9 @@ class FfiModel with ChangeNotifier {
       // Treat restart messages as reconnect control events. Rust still sends
       // title/text for legacy UI and translation reuse; Flutter keeps the last
       // frame briefly, then shows the Connecting overlay.
-      if (_restartReconnectDelayTimer == null) {
+      if (suppressReconnect) {
+        showMsgBox(sessionId, 'error', title, text, link, false, dialogManager);
+      } else if (_restartReconnectDelayTimer == null) {
         _resetRelayHintRetry();
         parent.target?.inputModel.setRelativeMouseMode(false);
         _cancelPendingMonitorRestore();
@@ -1125,10 +1387,14 @@ class FfiModel with ChangeNotifier {
         });
       }
     } else if (type == 'restarting-show') {
-      _restartReconnectDelayTimer?.cancel();
-      _restartReconnectDelayTimer = null;
-      _resetRelayHintRetry();
-      reconnect(dialogManager, sessionId, false);
+      if (suppressReconnect) {
+        showMsgBox(sessionId, 'error', title, text, link, false, dialogManager);
+      } else {
+        _restartReconnectDelayTimer?.cancel();
+        _restartReconnectDelayTimer = null;
+        _resetRelayHintRetry();
+        reconnect(dialogManager, sessionId, false);
+      }
     } else if (type == 'wait-remote-accept-nook') {
       showWaitAcceptDialog(sessionId, type, title, text, dialogManager);
     } else if (type == 'on-uac' || type == 'on-foreground-elevated') {
@@ -1138,7 +1404,9 @@ class FfiModel with ChangeNotifier {
     } else if (type == 'elevation-error') {
       showElevationError(sessionId, type, title, text, dialogManager);
     } else if (type == 'relay-hint' || type == 'relay-hint2') {
-      if (isIOS) {
+      if (suppressReconnect) {
+        showMsgBox(sessionId, 'error', title, text, link, false, dialogManager);
+      } else if (iosPlatform) {
         _handleIosRelayHint(dialogManager, sessionId);
       } else {
         showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
@@ -1146,15 +1414,22 @@ class FfiModel with ChangeNotifier {
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
     } else if (title == 'Privacy mode') {
-      final hasRetry = evt['hasRetry'] == 'true';
       showPrivacyFailedDialog(
           sessionId, type, title, text, link, hasRetry, dialogManager);
     } else {
-      var hasRetry = evt['hasRetry'] == 'true';
-      if (!hasRetry) {
-        hasRetry = shouldAutoRetryOnOffline(type, title, text);
-      }
-      showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
+      final resolvedHasRetry = suppressReconnect
+          ? false
+          : resolveMsgBoxHasRetryForPlatform(
+              ios: iosPlatform,
+              failureReason: evt['failure_reason'],
+              type: typeStr,
+              title: titleStr,
+              text: textStr,
+              reportedHasRetry: hasRetry,
+              shouldAutoRetryOnOffline: shouldAutoRetryOnOffline,
+            );
+      showMsgBox(sessionId, securityFailure ? 'error' : type, title, text, link,
+          resolvedHasRetry, dialogManager);
     }
   }
 
@@ -1162,6 +1437,74 @@ class FfiModel with ChangeNotifier {
     _restartReconnectDelayTimer?.cancel();
     _restartReconnectDelayTimer = null;
   }
+
+  void cancelPendingReconnectForSecurityFailure(bool securityFailure,
+      {Object? eventRound, bool? ios}) {
+    if (!securityFailure || !(ios ?? isIOS)) return;
+    final round = int.tryParse(eventRound?.toString() ?? '');
+    if (!isIosSecurityFailureRoundCurrent(
+      eventRound: round,
+      rustActiveRound: _rustActiveRound,
+    )) {
+      return;
+    }
+    _markIosTerminatedSecurityRound(_sessionGeneration);
+    _cancelIosPendingReconnect();
+  }
+
+  void _cancelIosPendingReconnect() {
+    _restartReconnectDelayTimer?.cancel();
+    _restartReconnectDelayTimer = null;
+    _timer?.cancel();
+    _timer = null;
+    cancelIosReconnectLoading(clearSuppress: true);
+    _iosBackgroundInterruptedConnection = false;
+  }
+
+  @visibleForTesting
+  void debugArmPendingReconnect(Timer timer) {
+    _restartReconnectDelayTimer = timer;
+    _iosBackgroundInterruptedConnection = true;
+  }
+
+  @visibleForTesting
+  void debugArmBackoffReconnect(Timer timer) {
+    _timer = timer;
+  }
+
+  @visibleForTesting
+  void debugArmIosReconnectLoading(Timer timer) {
+    _iosReconnectPending = true;
+    _iosReconnectLoadingTimer = timer;
+  }
+
+  @visibleForTesting
+  bool get debugHasPendingIosReconnectLoading =>
+      _iosReconnectLoadingTimer?.isActive ?? false;
+
+  @visibleForTesting
+  bool get debugHasPendingRelayHintRetry =>
+      _relayHintRetryTimer?.isActive ?? false;
+
+  @visibleForTesting
+  void debugSetRustRoundState({
+    int? rustActiveRound,
+    required int rustConnectionRound,
+    required bool awaitingRustReady,
+    required bool connectionRoundMatchesReady,
+  }) {
+    _rustActiveRound = rustActiveRound ?? rustConnectionRound;
+    _rustConnectionRound = rustConnectionRound;
+    _iosAwaitingRustReady = awaitingRustReady;
+    _connectionRoundAtRustReady =
+        connectionRoundMatchesReady ? _connectionRound : _connectionRound - 1;
+  }
+
+  @visibleForTesting
+  bool get debugHasPendingAutomaticReconnect =>
+      _restartReconnectDelayTimer != null ||
+      _timer != null ||
+      _iosBackgroundInterruptedConnection;
 
   void _resetRelayHintRetry() {
     _relayHintRetryTimer?.cancel();
@@ -1189,6 +1532,55 @@ class FfiModel with ChangeNotifier {
         return;
       }
       reconnect(dialogManager, sessionId, false);
+    });
+  }
+
+  void _showIosChannelFallbackDialog(
+    OverlayDialogManager dialogManager,
+    SessionID sessionId,
+    HostConnectionCandidate candidate,
+  ) {
+    final generation = _sessionGeneration;
+    final coordinator = IosChannelFallbackCoordinator.instance;
+    final planId = coordinator.currentPlanId;
+    final planGeneration = coordinator.currentSessionGeneration;
+    final planRound = coordinator.currentRound;
+    if (planId == null || planGeneration == null || planRound == null) return;
+    dialogManager.show(tag: '$sessionId-ios-channel-fallback',
+        (setState, close, context) {
+      void onClose() {
+        if (!_isSessionCurrent(generation)) return;
+        if (!coordinator.manualChoiceIsCurrent(
+          planId: planId,
+          sessionGeneration: planGeneration,
+          round: planRound,
+        )) {
+          return;
+        }
+        coordinator.onSessionReconnect(sessionId: sessionId);
+        _closeOwnerSession(generation);
+        close();
+      }
+
+      return CustomAlertDialog(
+        title: null,
+        content: Text(
+          '当前渠道连接失败，可继续尝试下一个渠道：'
+          '${candidate.channel.label} · ${candidate.connectId}',
+        ),
+        actions: [
+          dialogButton('关闭', onPressed: onClose, isOutline: true),
+          dialogButton('试下一渠道', onPressed: () async {
+            final accepted = await coordinator.tryNextChannelNow(
+              planId: planId,
+              sessionGeneration: planGeneration,
+              round: planRound,
+            );
+            if (accepted) close();
+          }),
+        ],
+        onCancel: onClose,
+      );
     });
   }
 
@@ -1405,6 +1797,27 @@ class FfiModel with ChangeNotifier {
     );
   }
 
+  /// True when an iOS message box must drop its retry flag: either its text
+  /// is a terminal security failure or the current `(sessionGeneration,
+  /// rustRound)` already ended in one.
+  bool shouldSuppressIosMsgBoxRetry({
+    required bool ios,
+    required int generation,
+    required String type,
+    required String title,
+    required String text,
+  }) {
+    if (!ios) return false;
+    if (_isIosTerminatedSecurityRoundCurrent(generation)) return true;
+    return isIosMsgBoxSecurityFailure(
+      failureReason: null,
+      type: type,
+      title: title,
+      text: text,
+      reportedHasRetry: true,
+    );
+  }
+
   void cancelIosReconnectLoading({bool clearSuppress = false}) {
     _iosReconnectPending = false;
     _iosReconnectLoadingTimer?.cancel();
@@ -1421,6 +1834,16 @@ class FfiModel with ChangeNotifier {
       String link, bool hasRetry, OverlayDialogManager dialogManager,
       {bool? hasCancel}) async {
     final generation = _sessionGeneration;
+    if (hasRetry &&
+        shouldSuppressIosMsgBoxRetry(
+          ios: isIOS,
+          generation: generation,
+          type: type,
+          title: title,
+          text: text,
+        )) {
+      hasRetry = false;
+    }
     final logEvt = <String, dynamic>{'type': type, 'title': title};
     if (!_isSessionCurrent(generation)) {
       _logIosMsgBox('not_shown', sessionId, logEvt, reason: 'stale_session');
@@ -1530,6 +1953,12 @@ class FfiModel with ChangeNotifier {
     _iosConnectHapticSent = false;
     _cancelPendingMonitorRestore();
     final generation = _sessionGeneration;
+    if (isIOS) {
+      IosChannelFallbackCoordinator.instance.onSessionReconnect(
+        sessionId: sessionId,
+        generation: generation,
+      );
+    }
     parent.target?.fileModel.beginRemoteSession();
     onSessionReconnectRequested();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
@@ -1791,6 +2220,20 @@ class FfiModel with ChangeNotifier {
   handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache) async {
     final generation = _sessionGeneration;
     if (!_isSessionCurrent(generation)) return;
+    final eventRound = int.tryParse(evt['round']?.toString() ?? '');
+    if (!isCache && isIOS) {
+      if (!acceptIosPeerInfoForFallback(
+        sessionId: sessionId,
+        sessionGeneration: generation,
+        eventRound: eventRound,
+        rustConnectionRound: _rustConnectionRound,
+        awaitingRustReady: _iosAwaitingRustReady,
+        direct: direct == true,
+        streamType: cachedPeerData.streamType,
+      )) {
+        return;
+      }
+    }
     final rustRound = _rustConnectionRound;
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
 
@@ -1860,6 +2303,11 @@ class FfiModel with ChangeNotifier {
           final optSession = await bind.sessionGetOption(
               sessionId: sessionId, arg: kOptionTouchMode);
           if (!_isSessionCurrent(generation)) return;
+          if (!isCache &&
+              isIOS &&
+              (eventRound == null || eventRound != _rustConnectionRound)) {
+            return;
+          }
           _touchMode = optSession != '';
         } finally {
           if (_peerInfoOptionAwaits > 0) _peerInfoOptionAwaits--;
@@ -1951,7 +2399,14 @@ class FfiModel with ChangeNotifier {
     }
 
     _pi.isSet.value = true;
-    if (rustRound == _rustConnectionRound) {
+    if (!isCache && isIOS) {
+      if (eventRound == null ||
+          eventRound != _rustConnectionRound ||
+          _connectionRound != _connectionRoundAtRustReady) {
+        return;
+      }
+      _peerInfoRustRound = eventRound;
+    } else if (rustRound == _rustConnectionRound) {
       _peerInfoRustRound = rustRound;
     }
     if (!_permissions.containsKey('file')) {
@@ -5201,6 +5656,24 @@ class FFI {
     final SimpleWrapper<bool> isToNewWindowNotified = SimpleWrapper(false);
     // Preserved for the rgba data.
     stream.listen((message) {
+      if (isIOS && message is EventToUI_Event) {
+        if (message.field0 == "close") {
+          notifyIosMobileSessionIoClosed(sessionId,
+              sessionGeneration: generation);
+        } else if (message.field0.contains('session_io_closed')) {
+          try {
+            final evt = json.decode(message.field0);
+            if (evt is Map && evt['name'] == 'session_io_closed') {
+              final sid =
+                  parseIosMobileSessionId(evt['session_id']) ?? sessionId;
+              notifyIosMobileSessionIoClosed(sid,
+                  sessionGeneration: generation);
+            }
+          } catch (_) {
+            //
+          }
+        }
+      }
       if (generation != _sessionGeneration || closed) {
         _handleClosingJobSettlementMessage(message, cb);
         return;
@@ -5270,6 +5743,11 @@ class FFI {
           onEvent2UIRgba(round: ffiModel.connectionRound);
         }
       }();
+    }, onDone: () {
+      if (isIOS) {
+        notifyIosMobileSessionIoClosed(sessionId,
+            sessionGeneration: generation);
+      }
     });
     // every instance will bind a stream
     this.id = id;

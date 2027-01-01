@@ -27,6 +27,16 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
 // Do not let a stalled peer stream hold up local transfer cleanup or the cancel ack.
 const CANCEL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+// How often a dial in flight re-checks that its connection round is still current.
+const DIAL_CANCEL_POLL: Duration = Duration::from_millis(100);
+
+fn is_reconnect_control_msgbox(msgtype: &str, title: &str) -> bool {
+    matches!(
+        msgtype,
+        "restarting" | "restarting-show" | "relay-hint" | "relay-hint2"
+    ) || (msgtype == "error" && title == "Connection Error")
+}
+
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -63,7 +73,7 @@ use hbb_common::{
 use hbb_common::{tokio::sync::Mutex as TokioMutex, ResultType};
 use scrap::CodecFormat;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     num::NonZeroI64,
     path::PathBuf,
@@ -78,6 +88,7 @@ pub struct Remote<T: InvokeUiSession> {
     round: u32,
     audio_sender: MediaSender,
     receiver: mpsc::UnboundedReceiver<Data>,
+    pending_ui_data: VecDeque<Data>,
     sender: mpsc::UnboundedSender<Data>,
     // Stop sending local audio to remote client.
     stop_voice_call_sender: Option<std::sync::mpsc::Sender<()>>,
@@ -103,6 +114,46 @@ pub struct Remote<T: InvokeUiSession> {
     stream_aborted: bool,
     terminated_jobs: HashSet<i32>,
     exit_acked_jobs: HashSet<i32>,
+}
+
+enum DialWait<T> {
+    Completed(T),
+    Cancelled,
+}
+
+/// Waits for a dial future while also watching the UI channel for `Data::Close`
+/// and the connection round for invalidation, so closing or timing out a
+/// session interrupts the dial instead of waiting for it to finish. UI
+/// messages other than `Close` are preserved for the caller to replay.
+async fn wait_for_dial_cancellation<T, F>(
+    dial: F,
+    receiver: &mut mpsc::UnboundedReceiver<Data>,
+    pending_ui: &mut VecDeque<Data>,
+    is_round_current: impl Fn() -> bool,
+) -> DialWait<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(dial);
+    loop {
+        if !is_round_current() {
+            return DialWait::Cancelled;
+        }
+        tokio::select! {
+            biased;
+            data = receiver.recv() => match data {
+                Some(Data::Close) | None => return DialWait::Cancelled,
+                Some(other) => pending_ui.push_back(other),
+            },
+            _ = tokio::time::sleep(DIAL_CANCEL_POLL) => {}
+            res = &mut dial => {
+                if is_round_current() {
+                    return DialWait::Completed(res);
+                }
+                return DialWait::Cancelled;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -138,6 +189,7 @@ impl<T: InvokeUiSession> Remote<T> {
             round,
             audio_sender: crate::client::start_audio_thread(),
             receiver,
+            pending_ui_data: VecDeque::new(),
             sender,
             read_jobs: Vec::new(),
             write_jobs: Vec::new(),
@@ -167,6 +219,29 @@ impl<T: InvokeUiSession> Remote<T> {
 
     pub(crate) fn is_round_current(&self) -> bool {
         self.handler.is_round_current(self.round)
+    }
+
+    fn forward_msgbox(&self, msgbox: MessageBox) {
+        let mut link = msgbox.link;
+        if let Some(v) = config::HELPER_URL.get(&link as &str) {
+            link = v.to_string();
+        } else {
+            log::warn!("Message box ignore link {} for security", &link);
+            link = "".to_string();
+        }
+        if is_reconnect_control_msgbox(&msgbox.msgtype, &msgbox.title) {
+            self.handler.msgbox_with_failure_for_round(
+                self.round,
+                &msgbox.msgtype,
+                &msgbox.title,
+                &msgbox.text,
+                &link,
+                "",
+            );
+        } else {
+            self.handler
+                .msgbox(&msgbox.msgtype, &msgbox.title, &msgbox.text, &link);
+        }
     }
 
     fn is_terminated_job(&self, id: i32) -> bool {
@@ -228,15 +303,34 @@ impl<T: InvokeUiSession> Remote<T> {
             self.finish_local_jobs_on_exit().await;
             return;
         }
-        match Client::start(
-            &self.handler.get_id(),
-            key,
-            token,
-            conn_type,
-            self.handler.clone(),
+        let handler = self.handler.clone();
+        let dial_wait = wait_for_dial_cancellation(
+            Client::start(
+                &handler.get_id(),
+                key,
+                token,
+                conn_type,
+                handler.clone(),
+            ),
+            &mut self.receiver,
+            &mut self.pending_ui_data,
+            || handler.is_round_current(round),
         )
-        .await
-        {
+        .await;
+        let start_result = match dial_wait {
+            DialWait::Completed(result) => result,
+            DialWait::Cancelled => {
+                log::info!(
+                    "Session {} cancelled round {} while dialing",
+                    self.handler.get_id(),
+                    round
+                );
+                self.finish_local_jobs_on_exit().await;
+                self.handle_disconnected(round);
+                return;
+            }
+        };
+        match start_result {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
                 let is_secured = peer.is_secured();
                 // Only WebRTC needs refining: its label names the transport that won the race,
@@ -353,6 +447,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     if !self.is_round_current() {
                         break;
                     }
+                    if let Some(d) = self.pending_ui_data.pop_front() {
+                        if !self.handle_msg_from_ui(d, &mut peer, round).await {
+                            break;
+                        }
+                        continue;
+                    }
                     tokio::select! {
                         res = peer.next() => {
                             if !self.is_round_current() {
@@ -361,7 +461,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
-                                        self.handler.on_establish_connection_error(err.to_string());
+                                        self.handler.on_establish_connection_error_for_round(
+                                            self.round,
+                                            err.to_string(),
+                                        );
                                         break;
                                     }
                                     Ok(ref bytes) => {
@@ -379,10 +482,24 @@ impl<T: InvokeUiSession> Remote<T> {
                             } else {
                                 if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
-                                    self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
+                                    self.handler.msgbox_with_failure_for_round(
+                                        self.round,
+                                        "restarting",
+                                        "Restarting remote device",
+                                        "Connection in progress. Please wait.",
+                                        "",
+                                        "",
+                                    );
                                 } else {
                                     log::info!("Reset by the peer");
-                                    self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
+                                    self.handler.msgbox_with_failure_for_round(
+                                        self.round,
+                                        "error",
+                                        "Connection Error",
+                                        "Reset by the peer",
+                                        "",
+                                        "",
+                                    );
                                 }
                                 break;
                             }
@@ -406,12 +523,26 @@ impl<T: InvokeUiSession> Remote<T> {
                                 break;
                             }
                             if last_recv_time.elapsed() >= SEC30 {
-                                self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                self.handler.msgbox_with_failure_for_round(
+                                    self.round,
+                                    "error",
+                                    "Connection Error",
+                                    "Timeout",
+                                    "",
+                                    client::failure::FAILURE_CONNECT_TIMEOUT,
+                                );
                                 break;
                             }
                             if !self.read_jobs.is_empty() {
                                 if let Err(err) = fs::handle_read_jobs(&mut self.read_jobs, &mut peer).await {
-                                    self.handler.msgbox("error", "Connection Error", &err.to_string(), "");
+                                    self.handler.msgbox_with_failure_for_round(
+                                        self.round,
+                                        "error",
+                                        "Connection Error",
+                                        &err.to_string(),
+                                        "",
+                                        "",
+                                    );
                                     break;
                                 }
                                 self.update_jobs_status();
@@ -426,7 +557,14 @@ impl<T: InvokeUiSession> Remote<T> {
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
-                                self.handler.msgbox("restarting-show", "Restarting remote device", "Connection in progress. Please wait.", "");
+                                self.handler.msgbox_with_failure_for_round(
+                                    self.round,
+                                    "restarting-show",
+                                    "Restarting remote device",
+                                    "Connection in progress. Please wait.",
+                                    "",
+                                    "",
+                                );
                                 break;
                             }
                             let rx_progress = peer.rx_progress();
@@ -451,13 +589,34 @@ impl<T: InvokeUiSession> Remote<T> {
                                     .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT);
                             if peer_gone {
                                 log::info!("Peer stopped answering, reconnecting");
-                                #[cfg(feature = "flutter")]
-                                self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
-                                // Sciter knows no `restarting-show` and would show a dialog that
-                                // waits for a click, where the timeout this arrives ahead of is
-                                // retryable and reconnects on its own. Keep that message for it.
-                                #[cfg(not(feature = "flutter"))]
-                                self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                if self.is_connected {
+                                    #[cfg(feature = "flutter")]
+                                    self.handler.msgbox_with_failure_for_round(
+                                        self.round,
+                                        "restarting-show",
+                                        "Connecting...",
+                                        "Connection in progress. Please wait.",
+                                        "",
+                                        "",
+                                    );
+                                    // Sciter knows no `restarting-show` and would show a dialog that
+                                    // waits for a click, where the timeout this arrives ahead of is
+                                    // retryable and reconnects on its own. Keep that message for it.
+                                    #[cfg(not(feature = "flutter"))]
+                                    self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                } else {
+                                    // Silence before login is a connection timeout, not a
+                                    // post-login reconnect: the round-scoped failure lets the
+                                    // caller abandon this candidate instead of redialing it.
+                                    self.handler.msgbox_with_failure_for_round(
+                                        self.round,
+                                        "error",
+                                        "Connection Error",
+                                        "Timeout",
+                                        "",
+                                        client::failure::FAILURE_CONNECT_TIMEOUT,
+                                    );
+                                }
                                 break;
                             }
                             let elapsed = fps_instant.elapsed().as_millis();
@@ -543,7 +702,12 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             Err(err) => {
                 if self.is_round_current() {
-                    self.handler.on_establish_connection_error(err.to_string());
+                    let reason = client::failure::classify_anyhow(&err);
+                    self.handler.on_establish_connection_error_for_round_classified(
+                        self.round,
+                        err.to_string(),
+                        reason,
+                    );
                 }
             }
         }
@@ -556,6 +720,12 @@ impl<T: InvokeUiSession> Remote<T> {
     /// every local job tracked by this round has stopped.
     async fn finish_local_jobs_on_exit(&mut self) {
         self.receiver.close();
+        let pending_ui_data = std::mem::take(&mut self.pending_ui_data);
+        for data in pending_ui_data {
+            if let Data::SendFiles((id, ..)) = data {
+                self.ack_exiting_job_ids(std::iter::once(id));
+            }
+        }
         for job in self.write_jobs.iter_mut() {
             if let Err(err) = job.close_write_stream().await {
                 log::warn!(
@@ -1773,7 +1943,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.lc.write().unwrap().enable_trusted_devices =
                                 lr.enable_trusted_devices;
                         }
-                        if !self.handler.handle_login_error(&err) {
+                        if !self
+                            .handler
+                            .handle_login_error_for_round(&err, self.round)
+                        {
                             return false;
                         }
                     }
@@ -1793,7 +1966,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 return false;
                             }
                         }
-                        self.handler.handle_peer_info(pi);
+                        self.handler.handle_peer_info_for_round(self.round, pi);
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
@@ -2378,7 +2551,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::CloseReason(c)) => {
                         self.sent_close_reason = true; // The controlled end will close, no need to send close reason
-                        self.handler.msgbox("error", "Connection Error", &c, "");
+                        self.handler.msgbox_with_failure_for_round(
+                            self.round,
+                            "error",
+                            "Connection Error",
+                            &c,
+                            "",
+                            "",
+                        );
                         return false;
                     }
                     Some(misc::Union::BackNotification(notification)) => {
@@ -2551,17 +2731,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     _ => {}
                 },
-                Some(message::Union::MessageBox(msgbox)) => {
-                    let mut link = msgbox.link;
-                    if let Some(v) = config::HELPER_URL.get(&link as &str) {
-                        link = v.to_string();
-                    } else {
-                        log::warn!("Message box ignore link {} for security", &link);
-                        link = "".to_string();
-                    }
-                    self.handler
-                        .msgbox(&msgbox.msgtype, &msgbox.title, &msgbox.text, &link);
-                }
+                Some(message::Union::MessageBox(msgbox)) => self.forward_msgbox(msgbox),
                 Some(message::Union::VoiceCallRequest(request)) => {
                     if request.is_connect {
                         // TODO: maybe we will do a voice call from the peer in the future.
@@ -3093,6 +3263,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forwarded_reconnect_control_msgbox_carries_round() {
+        let remote = new_terminated_test_remote();
+        {
+            let mut state = remote.handler.connection_round_state.lock().unwrap();
+            assert_eq!(state.new_round(), remote.round);
+        }
+        let _ = remote.handler.ui_handler.take_recorded_events();
+
+        for msgbox in [
+            MessageBox {
+                msgtype: "error".to_owned(),
+                title: "Connection Error".to_owned(),
+                text: "Reset by the peer".to_owned(),
+                link: String::new(),
+                ..Default::default()
+            },
+            MessageBox {
+                msgtype: "relay-hint".to_owned(),
+                title: "Relay hint".to_owned(),
+                text: "hint".to_owned(),
+                link: String::new(),
+                ..Default::default()
+            },
+            MessageBox {
+                msgtype: "custom-error".to_owned(),
+                title: "Privacy mode".to_owned(),
+                text: "signature verification failed".to_owned(),
+                link: String::new(),
+                ..Default::default()
+            },
+        ] {
+            remote.forward_msgbox(msgbox);
+        }
+
+        let events: Vec<serde_json::Value> = remote
+            .handler
+            .ui_handler
+            .take_recorded_events()
+            .iter()
+            .filter_map(|event| serde_json::from_str::<serde_json::Value>(event).ok())
+            .filter(|event| event["name"] == "msgbox")
+            .collect();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(events[0]["type"], "error");
+        assert_eq!(events[0]["round"], remote.round.to_string());
+        assert_eq!(events[1]["type"], "relay-hint");
+        assert_eq!(events[1]["round"], remote.round.to_string());
+        assert_eq!(events[2]["type"], "custom-error");
+        assert!(events[2].get("round").is_none(), "{events:?}");
+    }
+
+    #[tokio::test]
     async fn terminated_jobs_block_repeated_and_late_terminal_events() {
         let mut remote = new_terminated_test_remote();
         const JOB_ID: i32 = 4242;
@@ -3487,5 +3709,100 @@ mod tests {
 
         session.ui_handler.unregister_io_round(2);
         assert!(!session.ui_handler.has_closing_event_stream(&session_id));
+    }
+
+    #[tokio::test]
+    async fn dial_wait_is_cancelled_by_ui_close() {
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
+        sender.send(Data::Close).expect("queue close");
+        let mut pending = VecDeque::new();
+        let outcome = wait_for_dial_cancellation(
+            std::future::pending::<()>(),
+            &mut receiver,
+            &mut pending,
+            || true,
+        )
+        .await;
+        assert!(matches!(outcome, DialWait::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn dial_wait_is_cancelled_when_round_is_invalidated() {
+        let (_sender, mut receiver) = mpsc::unbounded_channel::<Data>();
+        let mut pending = VecDeque::new();
+        let outcome = wait_for_dial_cancellation(
+            std::future::pending::<()>(),
+            &mut receiver,
+            &mut pending,
+            || false,
+        )
+        .await;
+        assert!(matches!(outcome, DialWait::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn dial_wait_returns_start_result_and_keeps_other_ui_messages() {
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
+        sender.send(Data::ResetAudio).expect("queue ui message");
+        let mut pending = VecDeque::new();
+        let dial = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok::<(), std::io::Error>(())
+        };
+        let outcome =
+            wait_for_dial_cancellation(dial, &mut receiver, &mut pending, || true).await;
+        assert!(matches!(outcome, DialWait::Completed(Ok(()))));
+        assert!(matches!(pending.pop_front(), Some(Data::ResetAudio)));
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_wait_close_wins_over_a_simultaneously_ready_dial() {
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
+        sender.send(Data::Close).expect("queue close");
+        let mut pending = VecDeque::new();
+        let outcome = wait_for_dial_cancellation(
+            std::future::ready(Ok::<(), std::io::Error>(())),
+            &mut receiver,
+            &mut pending,
+            || true,
+        )
+        .await;
+        assert!(matches!(outcome, DialWait::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn buffered_ui_messages_stay_ahead_of_new_live_messages() {
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
+        sender.send(Data::ResetAudio).expect("queue old audio reset");
+        sender
+            .send(Data::ResetDecoder(Some(1)))
+            .expect("queue old decoder reset");
+        let mut pending = VecDeque::new();
+        let outcome = wait_for_dial_cancellation(
+            async {
+                tokio::task::yield_now().await;
+                Ok::<(), std::io::Error>(())
+            },
+            &mut receiver,
+            &mut pending,
+            || true,
+        )
+        .await;
+        assert!(matches!(outcome, DialWait::Completed(Ok(()))));
+        sender
+            .send(Data::ResetDecoder(Some(2)))
+            .expect("queue new decoder reset");
+
+        assert!(matches!(pending.pop_front(), Some(Data::ResetAudio)));
+        assert!(matches!(
+            pending.pop_front(),
+            Some(Data::ResetDecoder(Some(1)))
+        ));
+        assert!(pending.is_empty());
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Data::ResetDecoder(Some(2)))
+        ));
     }
 }

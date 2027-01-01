@@ -12,6 +12,7 @@ import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/main.dart';
+import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -34,6 +35,8 @@ import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
 import 'mobile/pages/view_camera_page.dart';
 import 'mobile/pages/terminal_page.dart';
+import 'mobile/widgets/ios_host_groups.dart';
+import 'models/ios_channel_fallback.dart';
 import 'desktop/pages/remote_page.dart' as desktop_remote;
 import 'desktop/pages/file_manager_page.dart' as desktop_file_manager;
 import 'desktop/pages/view_camera_page.dart' as desktop_view_camera;
@@ -2685,22 +2688,176 @@ connectMainDesktop(String id,
   }
 }
 
+/// Credentials resolved for one specific raw channel endpoint.
+class IosConnectionCredentials {
+  const IosConnectionCredentials({
+    this.password,
+    this.isSharedPassword = false,
+  });
+
+  final String? password;
+  final bool isSharedPassword;
+}
+
+typedef IosCredentialsResolver = IosConnectionCredentials Function(
+    String rawPeerId);
+
+/// Resolves each candidate's own address-book entry (and shared password
+/// fallback) by the candidate's raw channel peer id.
+IosCredentialsResolver iosAddressBookCredentialResolver(
+    BaseAb book, HostConnectionPlan plan) {
+  return (String rawPeerId) {
+    if (book.isPersonal()) return const IosConnectionCredentials();
+    Peer? entry;
+    for (final peer in book.peers) {
+      if (peer.id == rawPeerId) {
+        entry = peer;
+        break;
+      }
+    }
+    if (entry == null) return const IosConnectionCredentials();
+    if (entry.password.isNotEmpty) {
+      return IosConnectionCredentials(
+          password: entry.password, isSharedPassword: true);
+    }
+    final abPassword = gFFI.abModel.getDefaultSharedPasswordFor(book);
+    if (abPassword != null) {
+      return IosConnectionCredentials(
+          password: abPassword, isSharedPassword: true);
+    }
+    return const IosConnectionCredentials();
+  };
+}
+
+SessionID? parseIosMobileSessionId(Object? raw) {
+  final text = raw?.toString().trim() ?? '';
+  if (text.isEmpty) return null;
+  try {
+    return UuidValue(text);
+  } catch (_) {
+    return null;
+  }
+}
+
 /// Ownership handle for a session page pushed by the iOS mobile connect gate.
 ///
-/// The gate waits for [done] before starting the next session. The page settles
-/// it after its serial Rust close and shared-model cleanup, or immediately when
-/// it never registered a session. Routes that never build a page (failed push)
-/// settle it from the route side.
+/// The gate waits for [done] before starting the next session. For a page that
+/// registered a Rust session, [done] only settles after Rust confirms every
+/// active I/O round of that session has exited (`session_io_closed`), or after
+/// the stream closed normally. A failed serial close keeps that gate closed
+/// until the original session confirms exit or a retry closes it and the exit
+/// is confirmed.
 class IosMobileSessionToken {
   final Completer<void> _settled = Completer<void>();
+  Completer<void> _closeFailedSignal = Completer<void>();
+  Future<void>? _retryCloseFuture;
   bool _pageAttached = false;
   bool _pageSettled = false;
+  bool _requiresIoClosed = false;
+  bool _ioClosed = false;
+  bool _closeFailed = false;
+  SessionID? _sessionId;
+  int? _sessionGeneration;
 
   Future<void> get done => _settled.future;
   bool get isSettled => _settled.isCompleted;
+  bool get closeFailed => _closeFailed;
 
   void attachPage() {
     _pageAttached = true;
+  }
+
+  void requireIoClosed(SessionID sessionId, {required int sessionGeneration}) {
+    _requiresIoClosed = true;
+    _sessionId = sessionId;
+    _sessionGeneration = sessionGeneration;
+  }
+
+  /// A reused iOS [SessionID] is shared by every candidate, so a late stream
+  /// event may only settle the token of the generation that owned that stream.
+  bool matchesSession(SessionID sessionId, int sessionGeneration) =>
+      _requiresIoClosed &&
+      _sessionId == sessionId &&
+      _sessionGeneration == sessionGeneration;
+
+  /// Rust confirmed all active I/O rounds exited (or the stream closed).
+  void markIoClosed() {
+    _ioClosed = true;
+    _settle();
+  }
+
+  /// The serial Rust close threw. Keep the gate closed until the original
+  /// session confirms that its I/O exited and a later close attempt succeeds.
+  void markCloseFailed() {
+    if (_settled.isCompleted) return;
+    _closeFailed = true;
+    if (_closeFailedSignal.isCompleted) {
+      _closeFailedSignal = Completer<void>();
+    }
+    _closeFailedSignal.complete();
+  }
+
+  Future<bool> waitForCloseOutcome() async {
+    if (_settled.isCompleted) return !_closeFailed;
+    if (_closeFailed) return false;
+    await Future.any([_settled.future, _closeFailedSignal.future]);
+    return _settled.isCompleted && !_closeFailed;
+  }
+
+  /// Waits for the real I/O exit confirmation. When the original close threw,
+  /// this retries it through [closeSession] without making the close future
+  /// part of the settlement condition it is waiting on.
+  Future<void> awaitClosed({
+    Future<void> Function(SessionID sessionId)? closeSession,
+  }) async {
+    final close =
+        closeSession ?? (SessionID id) => bind.sessionClose(sessionId: id);
+    while (!_settled.isCompleted) {
+      if (!_closeFailed) {
+        await Future.any([_settled.future, _closeFailedSignal.future]);
+        continue;
+      }
+      final pending = _retryCloseFuture;
+      if (pending != null) {
+        try {
+          await pending;
+        } finally {
+          if (identical(_retryCloseFuture, pending)) {
+            _retryCloseFuture = null;
+            _settle();
+          }
+        }
+        continue;
+      }
+      final retry = _retryClose(close);
+      _retryCloseFuture = retry;
+      try {
+        await retry;
+      } finally {
+        if (identical(_retryCloseFuture, retry)) {
+          _retryCloseFuture = null;
+          _settle();
+        }
+      }
+    }
+  }
+
+  Future<void> _retryClose(
+    Future<void> Function(SessionID sessionId) closeSession,
+  ) async {
+    final sessionId = _sessionId;
+    if (sessionId == null) {
+      await _settled.future;
+      return;
+    }
+    try {
+      await closeSession(sessionId);
+      _closeFailed = false;
+      _closeFailedSignal = Completer<void>();
+    } catch (_) {
+      markCloseFailed();
+      rethrow;
+    }
   }
 
   /// Called once the page's critical teardown (Rust close and shared model
@@ -2719,10 +2876,57 @@ class IosMobileSessionToken {
 
   void _settle() {
     if (_settled.isCompleted) return;
-    if (_pageSettled || !_pageAttached) {
+    if (!_pageAttached) {
+      _settled.complete();
+      return;
+    }
+    if (_pageSettled &&
+        (!_requiresIoClosed || _ioClosed) &&
+        !_closeFailed &&
+        _retryCloseFuture == null) {
       _settled.complete();
     }
   }
+}
+
+final Set<IosMobileSessionToken> _iosMobileLiveTokens = {};
+
+void registerIosMobileSessionToken(
+    IosMobileSessionToken? token, SessionID sessionId,
+    {required int sessionGeneration}) {
+  if (token == null) return;
+  token.requireIoClosed(sessionId, sessionGeneration: sessionGeneration);
+  _iosMobilePendingToken = token;
+  _iosMobileLiveTokens.add(token);
+  unawaited(token.done.then((_) {
+    _onIosMobileTokenSettled(token);
+    _iosMobileLiveTokens.remove(token);
+  }));
+}
+
+void notifyIosMobileSessionIoClosed(SessionID sessionId,
+    {required int sessionGeneration}) {
+  for (final token in [..._iosMobileLiveTokens]) {
+    if (token.matchesSession(sessionId, sessionGeneration)) {
+      token.markIoClosed();
+    }
+  }
+}
+
+void notifyIosMobileSessionCloseFailed(SessionID sessionId,
+    {required int sessionGeneration}) {
+  for (final token in [..._iosMobileLiveTokens]) {
+    if (token.matchesSession(sessionId, sessionGeneration)) {
+      token.markCloseFailed();
+    }
+  }
+}
+
+Future<void> _waitForIosMobileSessionToClose(
+    Future<void> Function(SessionID sessionId)? closeSession) async {
+  final token = _iosMobilePendingToken;
+  if (token == null) return;
+  await token.awaitClosed(closeSession: closeSession);
 }
 
 class _IosMobileSessionRoute<T> extends MaterialPageRoute<T> {
@@ -2759,7 +2963,13 @@ Future<void> _pushIosMobileRoute(
   try {
     final previous = _iosMobilePendingToken;
     if (previous != null) {
-      await previous.done;
+      try {
+        await _waitForIosMobileSessionToClose(null);
+      } catch (error, stack) {
+        debugPrint('Retrying the previous iOS session close failed: $error\n$stack');
+        showToast('上一次会话关闭失败，请重试');
+        return;
+      }
     }
     if (!context.mounted) return;
     final token = sessionPage ? IosMobileSessionToken() : null;
@@ -2785,6 +2995,553 @@ Future<void> _pushIosMobileRoute(
   }
 }
 
+class IosMobileSessionHandle {
+  const IosMobileSessionHandle({
+    required this.token,
+    required this.route,
+  });
+
+  final IosMobileSessionToken token;
+  final Route<void> route;
+}
+
+/// Pushes one iOS session route through the same single-session gate as
+/// [_pushIosMobileRoute], returning the token and route so the channel
+/// fallback coordinator can close the old route and await its teardown.
+Future<IosMobileSessionHandle?> pushIosMobileSessionRoute({
+  required NavigatorState navigator,
+  required Widget Function(IosMobileSessionToken token) builder,
+}) async {
+  if (_iosMobileConnectPending) return null;
+  _iosMobileConnectPending = true;
+  try {
+    final previous = _iosMobilePendingToken;
+    if (previous != null) {
+      try {
+        await _waitForIosMobileSessionToClose(null);
+      } catch (error, stack) {
+        debugPrint('Retrying the previous iOS session close failed: $error\n$stack');
+        showToast('上一次会话关闭失败，请重试');
+        return null;
+      }
+    }
+    if (!navigator.mounted) return null;
+    final token = IosMobileSessionToken();
+    _iosMobilePendingToken = token;
+    unawaited(token.done.then((_) => _onIosMobileTokenSettled(token)));
+    final route = _IosMobileSessionRoute<void>(
+      builder: (ctx) => builder(token),
+      sessionToken: token,
+    );
+    try {
+      final pushed = navigator.push<void>(route);
+      unawaited(pushed.whenComplete(() {
+        token.settleFromRoute();
+      }).catchError((_) {}));
+    } catch (error) {
+      token.settleFromRoute();
+      rethrow;
+    }
+    return IosMobileSessionHandle(token: token, route: route);
+  } finally {
+    _iosMobileConnectPending = false;
+  }
+}
+
+enum IosChannelFallbackEventAction { ignore, consume, showManualChoice }
+
+const String _iosAutoFallbackOptionKey = 'ios-host-group-auto-fallback';
+
+class _IosFallbackRun {
+  _IosFallbackRun({
+    required this.id,
+    required this.plan,
+    required this.navigator,
+    required this.resolveCredentials,
+    required this.forceRelay,
+  });
+
+  final int id;
+  final IosChannelFallbackPlan<HostConnectionCandidate> plan;
+  final NavigatorState navigator;
+  final IosCredentialsResolver resolveCredentials;
+  final bool forceRelay;
+  IosMobileSessionToken? token;
+  Route<void>? route;
+  SessionID? sessionId;
+  int? generation;
+  Timer? budgetTimer;
+
+  String? get dialogTag =>
+      sessionId == null ? null : '$sessionId-ios-channel-fallback';
+}
+
+/// Drives at most one real iOS session at a time through a confirmed host
+/// group's ordered candidate plan. Each transition removes the old route,
+/// awaits its [IosMobileSessionToken] (including the Rust `session_io_closed`
+/// confirmation), and only then dials the next candidate.
+class IosChannelFallbackCoordinator {
+  IosChannelFallbackCoordinator._();
+
+  static final IosChannelFallbackCoordinator instance =
+      IosChannelFallbackCoordinator._();
+
+  _IosFallbackRun? _run;
+  int _nextRunId = 0;
+  Future<void> _queue = Future<void>.value();
+
+  IosMobileSessionToken? _activeToken;
+  Route<void>? _activeRoute;
+  NavigatorState? _activeNavigator;
+  Future<bool>? _inFlightClose;
+  bool _closeAttemptInFlight = false;
+
+  @visibleForTesting
+  Future<IosMobileSessionHandle?> Function({
+    required NavigatorState navigator,
+    required Widget Function(IosMobileSessionToken token) builder,
+  })? debugPushSession;
+
+  @visibleForTesting
+  void Function(String tag)? debugDismissManualDialog;
+
+  @visibleForTesting
+  Future<void> Function(SessionID sessionId)? debugCloseSession;
+
+  bool get isActive =>
+      _run != null &&
+      !_run!.plan.isFinished &&
+      _run!.plan.phase != IosChannelFallbackPhase.idle;
+
+  HostConnectionCandidate? get pendingNextCandidate => _run?.plan.pendingCandidate;
+  int? get currentPlanId => _run?.id;
+  int? get currentSessionGeneration => _run?.generation;
+  int? get currentRound => _run?.plan.currentRound;
+
+  @visibleForTesting
+  void resetForTest() {
+    _run?.budgetTimer?.cancel();
+    _run = null;
+    _queue = Future<void>.value();
+    _nextRunId = 0;
+    _activeToken = null;
+    _activeRoute = null;
+    _activeNavigator = null;
+    _inFlightClose = null;
+    _closeAttemptInFlight = false;
+    debugPushSession = null;
+    debugDismissManualDialog = null;
+    debugCloseSession = null;
+    _iosMobileLiveTokens.clear();
+    _iosMobilePendingToken = null;
+    _iosMobileConnectPending = false;
+  }
+
+  bool _autoFallbackPolicyEnabled() {
+    try {
+      return bind.mainGetLocalOption(key: _iosAutoFallbackOptionKey).trim() !=
+          'N';
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<T> _enqueue<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _queue = _queue.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (error, stack) {
+        completer.completeError(error, stack);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<void> begin({
+    required NavigatorState navigator,
+    required HostConnectionPlan hostPlan,
+    String? password,
+    bool isSharedPassword = false,
+    bool forceRelay = false,
+    IosCredentialsResolver? resolveCredentials,
+  }) {
+    final previous = _run;
+    if (previous != null) {
+      previous.budgetTimer?.cancel();
+      previous.budgetTimer = null;
+      _finishRun(previous);
+    }
+    final credentials = resolveCredentials ??
+        ((_) => IosConnectionCredentials(
+              password: password,
+              isSharedPassword: isSharedPassword,
+            ));
+    final run = _IosFallbackRun(
+      id: ++_nextRunId,
+      plan: IosChannelFallbackPlan<HostConnectionCandidate>(
+        candidates: hostPlan.candidates,
+        totalBudget: const Duration(seconds: 30),
+        autoFallback:
+            hostPlan.allowsAutomaticFallback && _autoFallbackPolicyEnabled(),
+      ),
+      navigator: navigator,
+      resolveCredentials: credentials,
+      forceRelay: forceRelay,
+    );
+    // Claim ownership synchronously, before the first await, so two rapid
+    // connects can never share candidates, navigator or credentials.
+    _run = run;
+    return _enqueue(() => _beginRun(run));
+  }
+
+  Future<void> _beginRun(_IosFallbackRun run) async {
+    if (!identical(_run, run)) return;
+    if (run.plan.phase != IosChannelFallbackPhase.idle) return;
+    // Start the teardown of the route held by the coordinator before waiting
+    // on the session gate: an active old route only exits after it is removed.
+    final closed = await _teardownActive();
+    if (!identical(_run, run)) return;
+    if (!closed) {
+      showToast('上一次会话关闭失败，请重试');
+      _finishRun(run);
+      return;
+    }
+    try {
+      await _waitForIosMobileSessionToClose(debugCloseSession);
+    } catch (error, stack) {
+      if (!identical(_run, run)) return;
+      debugPrint('Retrying the previous iOS session close failed: $error\n$stack');
+      showToast('上一次会话关闭失败，请重试');
+      _finishRun(run);
+      return;
+    }
+    if (!identical(_run, run)) return;
+    if (run.plan.phase != IosChannelFallbackPhase.idle) return;
+    final first = run.plan.start();
+    if (first == null) {
+      if (identical(_run, run)) _run = null;
+      return;
+    }
+    run.budgetTimer = Timer(run.plan.totalBudget, () => _onBudgetExpired(run));
+    await _openCandidate(run, first);
+  }
+
+  Future<void> _openCandidate(
+      _IosFallbackRun run, HostConnectionCandidate candidate) async {
+    if (!identical(_run, run) || run.plan.isFinished) return;
+    final navigator = run.navigator;
+    if (!navigator.mounted) {
+      _finishRun(run);
+      return;
+    }
+    final credentials = run.resolveCredentials(candidate.channel.peerId);
+    final push = debugPushSession ?? pushIosMobileSessionRoute;
+    final handle = await push(
+      navigator: navigator,
+      builder: (token) => RemotePage(
+        key: ValueKey('ios-channel-${candidate.connectId}-${token.hashCode}'),
+        id: candidate.connectId,
+        iosChannelPeerId: candidate.channel.peerId,
+        password: credentials.password,
+        isSharedPassword: credentials.isSharedPassword,
+        forceRelay: run.forceRelay,
+        sessionToken: token,
+      ),
+    );
+    if (handle == null) {
+      if (identical(_run, run)) _finishRun(run);
+      return;
+    }
+    _activeToken = handle.token;
+    _activeRoute = handle.route;
+    _activeNavigator = navigator;
+    if (!identical(_run, run)) {
+      // Ownership was lost while the route was pushed. Tear this session down
+      // before the newer plan starts anything.
+      await _teardownActive();
+      return;
+    }
+    run.token = handle.token;
+    run.route = handle.route;
+    run.sessionId = null;
+    run.generation = null;
+    unawaited(handle.token.done.then((_) => _onTokenSettled(run, handle.token)));
+  }
+
+  void onPageStarted({
+    required IosMobileSessionToken? token,
+    required SessionID sessionId,
+    required int sessionGeneration,
+  }) {
+    final run = _run;
+    if (token == null || run == null) return;
+    if (!identical(run.token, token)) return;
+    run.sessionId = sessionId;
+    run.generation = sessionGeneration;
+  }
+
+  void _onTokenSettled(_IosFallbackRun run, IosMobileSessionToken token) {
+    final wasRunToken = identical(run.token, token);
+    if (identical(_activeToken, token)) {
+      _activeToken = null;
+      _activeRoute = null;
+      _activeNavigator = null;
+      _inFlightClose = null;
+      _closeAttemptInFlight = false;
+    }
+    if (wasRunToken) {
+      run.token = null;
+      run.route = null;
+    }
+    if (!identical(_run, run)) return;
+    // A superseded token must never cancel the candidate that replaced it.
+    if (!wasRunToken) return;
+    // While closing the previous candidate the token settling is the expected
+    // step that allows the plan to advance.
+    if (run.plan.isFinished || run.plan.isClosingPrevious) return;
+    _finishRun(run);
+  }
+
+  bool _dismissManualDialog(_IosFallbackRun run) {
+    final tag = run.dialogTag;
+    if (tag == null) return false;
+    final override = debugDismissManualDialog;
+    if (override != null) {
+      override(tag);
+      return true;
+    }
+    try {
+      gFFI.dialogManager.dismissByTag(tag);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _finishRun(_IosFallbackRun run, {bool exhausted = false}) {
+    run.budgetTimer?.cancel();
+    run.budgetTimer = null;
+    _dismissManualDialog(run);
+    if (!run.plan.isFinished) {
+      if (exhausted) {
+        run.plan.stop(exhausted: true);
+      } else {
+        run.plan.cancel();
+      }
+    }
+    if (identical(_run, run)) _run = null;
+  }
+
+  IosChannelFallbackEventAction onMsgBoxEvent({
+    required SessionID sessionId,
+    int? generation,
+    required Object? round,
+    required Object? failureReason,
+    required String type,
+    required String title,
+  }) {
+    final run = _run;
+    if (run == null || run.plan.isFinished) {
+      return IosChannelFallbackEventAction.ignore;
+    }
+    if (run.sessionId == null || run.sessionId != sessionId) {
+      return IosChannelFallbackEventAction.ignore;
+    }
+    if (generation != null &&
+        run.generation != null &&
+        generation != run.generation) {
+      return IosChannelFallbackEventAction.ignore;
+    }
+    final wasAwaitingManual = run.plan.isAwaitingManual;
+    final parsedRound =
+        round is int ? round : int.tryParse((round ?? '').toString());
+    final decision = run.plan.onFailure(
+      round: parsedRound,
+      reason: failureReason,
+    );
+    if (decision.stale || decision.stopped) {
+      _finishRun(run,
+          exhausted: decision.phase == IosChannelFallbackPhase.exhausted);
+      return decision.stale
+          ? IosChannelFallbackEventAction.consume
+          : IosChannelFallbackEventAction.ignore;
+    }
+    if (decision.shouldClosePrevious) {
+      _scheduleAdvance(run);
+      return IosChannelFallbackEventAction.consume;
+    }
+    if (decision.phase == IosChannelFallbackPhase.awaitingManual) {
+      return wasAwaitingManual
+          ? IosChannelFallbackEventAction.consume
+          : IosChannelFallbackEventAction.showManualChoice;
+    }
+    if (run.plan.isAwaitingManual || run.plan.isClosingPrevious) {
+      return IosChannelFallbackEventAction.consume;
+    }
+    return IosChannelFallbackEventAction.ignore;
+  }
+
+  void _scheduleAdvance(_IosFallbackRun run) {
+    unawaited(_enqueue(() async {
+      if (!identical(_run, run)) return;
+      if (run.plan.phase != IosChannelFallbackPhase.closingPrevious) return;
+      final closed = await _teardownActive();
+      if (!identical(_run, run)) return;
+      if (!closed) {
+        _finishRun(run);
+        return;
+      }
+      final next = run.plan.completeClose(now: DateTime.now());
+      if (next == null) {
+        _finishRun(run, exhausted: true);
+        return;
+      }
+      await _openCandidate(run, next);
+    }));
+  }
+
+  void _onBudgetExpired(_IosFallbackRun run) {
+    if (!identical(_run, run)) return;
+    _finishRun(run, exhausted: true);
+    final route = _activeRoute;
+    final navigator = _activeNavigator;
+    if (route != null &&
+        route.isActive &&
+        navigator != null &&
+        navigator.mounted) {
+      navigator.removeRoute(route);
+    }
+  }
+
+  /// Removes the active route and waits until its Rust session confirmed every
+  /// active I/O round exited. Returns false when the serial close failed.
+  Future<bool> _teardownActive() {
+    final pending = _inFlightClose;
+    if (pending != null && _closeAttemptInFlight) return pending;
+    late final Future<bool> tracked;
+    _closeAttemptInFlight = true;
+    tracked = _performTeardown().then((closed) {
+      _closeAttemptInFlight = false;
+      if (closed && identical(_inFlightClose, tracked)) {
+        _inFlightClose = null;
+      }
+      return closed;
+    });
+    _inFlightClose = tracked;
+    return tracked;
+  }
+
+  Future<bool> _performTeardown() async {
+    final oldToken = _activeToken;
+    final oldRoute = _activeRoute;
+    final navigator = _activeNavigator;
+    if (oldRoute != null &&
+        oldRoute.isActive &&
+        navigator != null &&
+        navigator.mounted) {
+      navigator.removeRoute(oldRoute);
+    }
+    if (oldToken != null) {
+      try {
+        await oldToken.awaitClosed(closeSession: debugCloseSession);
+      } catch (error, stack) {
+        debugPrint(
+            'Retrying the previous iOS session close failed: $error\n$stack');
+        return false;
+      }
+    }
+    if (identical(_activeToken, oldToken)) {
+      _activeToken = null;
+      _activeRoute = null;
+      _activeNavigator = null;
+    }
+    return true;
+  }
+
+  /// True only while the plan that created the manual choice dialog is still
+  /// waiting on the same generation and round. Both the "try next channel" and
+  /// the "close"/cancel callbacks go through this same triple check.
+  bool manualChoiceIsCurrent({
+    required int planId,
+    required int sessionGeneration,
+    required int round,
+  }) {
+    final run = _run;
+    if (run == null || run.plan.isFinished) return false;
+    if (run.id != planId || run.generation != sessionGeneration) return false;
+    if (run.plan.currentRound != round) return false;
+    return run.plan.phase == IosChannelFallbackPhase.awaitingManual;
+  }
+
+  /// Manual "try next channel" entry. The caller must pass the identity of the
+  /// dialog it was created from; stale taps are ignored.
+  Future<bool> tryNextChannelNow({
+    required int planId,
+    required int sessionGeneration,
+    required int round,
+  }) async {
+    final run = _run;
+    if (run == null ||
+        !manualChoiceIsCurrent(
+          planId: planId,
+          sessionGeneration: sessionGeneration,
+          round: round,
+        )) {
+      return false;
+    }
+    if (!run.plan.requestManualNext(now: DateTime.now())) {
+      _finishRun(run);
+      return false;
+    }
+    _scheduleAdvance(run);
+    return true;
+  }
+
+  bool onPeerInfoSuccess({
+    required SessionID sessionId,
+    required int round,
+    required bool direct,
+    required String streamType,
+    int? sessionGeneration,
+  }) {
+    final run = _run;
+    if (run == null || run.plan.isFinished) return false;
+    if (run.sessionId != sessionId) return false;
+    if (sessionGeneration != null &&
+        run.generation != null &&
+        sessionGeneration != run.generation) {
+      return false;
+    }
+    if (!run.plan.isCurrentRound(round)) return false;
+    run.plan.onConnected();
+    _finishRun(run);
+    return true;
+  }
+
+  /// Cancels the plan when the current page asks to reconnect or is cancelled,
+  /// dismissing any manual "try next channel" choice immediately.
+  void onSessionReconnect({required SessionID sessionId, int? generation}) {
+    final run = _run;
+    if (run == null) return;
+    if (run.sessionId != null && run.sessionId != sessionId) return;
+    if (generation != null &&
+        run.generation != null &&
+        generation != run.generation) {
+      return;
+    }
+    _finishRun(run);
+  }
+
+  /// User cancel: stops automatic progression without touching a connected
+  /// session. If the plan is between attempts, no further candidate is dialed.
+  void cancel() {
+    final run = _run;
+    if (run == null) return;
+    _finishRun(run);
+  }
+}
+
 /// Connect to a peer with [id].
 /// If [isFileTransfer], starts a session only for file transfer.
 /// If [isViewCamera], starts a session only for view camera.
@@ -2799,7 +3556,10 @@ connect(BuildContext context, String id,
     bool forceRelay = false,
     String? password,
     String? connToken,
-    bool? isSharedPassword}) async {
+    bool? isSharedPassword,
+    HostConnectionPlan? iosConnectionPlan,
+    String? iosChannelPeerId,
+    IosCredentialsResolver? iosCredentialResolver}) async {
   if (id == '') return;
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
@@ -2963,16 +3723,37 @@ connect(BuildContext context, String id,
           ),
         );
       } else if (isIOS) {
-        await _pushIosMobileRoute(
-          context,
-          (_, token) => RemotePage(
-              id: id,
-              password: password,
-              isSharedPassword: isSharedPassword,
-              forceRelay: forceRelay,
-              sessionToken: token),
-          sessionPage: true,
-        );
+        final hostPlan = iosConnectionPlan;
+        if (hostPlan != null &&
+            hostPlan.isMultiChannel &&
+            hostPlan.bindingConfirmed &&
+            !isFileTransfer &&
+            !isViewCamera &&
+            !isTerminal &&
+            !isTcpTunneling &&
+            !isRDP) {
+          await IosChannelFallbackCoordinator.instance.begin(
+            navigator: Navigator.of(context),
+            hostPlan: hostPlan,
+            password: password,
+            isSharedPassword: isSharedPassword ?? false,
+            forceRelay: forceRelay,
+            resolveCredentials: iosCredentialResolver,
+          );
+        } else {
+          await _pushIosMobileRoute(
+            context,
+            (_, token) => RemotePage(
+                id: id,
+                iosChannelPeerId: iosChannelPeerId ??
+                    hostPlan?.first.channel.peerId,
+                password: password,
+                isSharedPassword: isSharedPassword,
+                forceRelay: forceRelay,
+                sessionToken: token),
+            sessionPage: true,
+          );
+        }
       } else {
         Navigator.push(
           context,

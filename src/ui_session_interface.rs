@@ -42,9 +42,9 @@ use uuid::Uuid;
 
 use crate::client::io_loop::Remote;
 use crate::client::{
-    check_if_retry, handle_hash, handle_login_error, handle_login_from_ui, handle_test_delay,
-    input_os_password, send_mouse, send_pointer_device_event, FileManager, Key, LoginConfigHandler,
-    QualityStatus, KEY_MAP,
+    check_if_retry, failure, handle_hash, handle_login_error, handle_login_from_ui,
+    handle_test_delay, input_os_password, send_mouse, send_pointer_device_event, FileManager, Key,
+    LoginConfigHandler, QualityStatus, KEY_MAP,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::common::GrabState;
@@ -2107,6 +2107,9 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn set_display(&self, x: i32, y: i32, w: i32, h: i32, cursor_embedded: bool, scale: f64);
     fn switch_display(&self, display: &SwitchDisplay);
     fn set_peer_info(&self, peer_info: &PeerInfo); // flutter
+    fn set_peer_info_for_round(&self, _round: u32, peer_info: &PeerInfo) {
+        self.set_peer_info(peer_info);
+    }
     fn set_displays(&self, displays: &Vec<DisplayInfo>);
     fn set_platform_additions(&self, data: &str);
     fn on_connected(&self, conn_type: ConnType);
@@ -2180,6 +2183,19 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
         self.on_rgba(display, rgba);
     }
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
+    fn msgbox_with_failure(
+        &self,
+        msgtype: &str,
+        title: &str,
+        text: &str,
+        link: &str,
+        retry: bool,
+        failure_reason: &str,
+        round: u32,
+    ) {
+        let _ = (failure_reason, round);
+        self.msgbox(msgtype, title, text, link, retry);
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn clipboard(&self, content: String);
     fn cancel_msgbox(&self, tag: &str);
@@ -2241,15 +2257,91 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         self.ui_handler.msgbox(msgtype, title, text, link, retry);
     }
 
+    fn msgbox_with_failure(
+        &self,
+        msgtype: &str,
+        title: &str,
+        text: &str,
+        link: &str,
+        failure_reason: &str,
+    ) {
+        let direct = self.lc.read().unwrap().direct;
+        let received = self.lc.read().unwrap().received;
+        let retry_for_relay = direct == Some(true) && !received;
+        let retry = !failure::is_terminal_security_failure(text, failure_reason)
+            && check_if_retry(msgtype, title, text, retry_for_relay);
+        let round = self.connection_round_state.lock().unwrap().round;
+        self.ui_handler.msgbox_with_failure(
+            msgtype,
+            title,
+            text,
+            link,
+            retry,
+            failure_reason,
+            round,
+        );
+    }
+
+    fn msgbox_with_failure_for_round(
+        &self,
+        round: u32,
+        msgtype: &str,
+        title: &str,
+        text: &str,
+        link: &str,
+        failure_reason: &str,
+    ) {
+        let direct = self.lc.read().unwrap().direct;
+        let received = self.lc.read().unwrap().received;
+        let retry_for_relay = direct == Some(true) && !received;
+        let retry = !failure::is_terminal_security_failure(text, failure_reason)
+            && check_if_retry(msgtype, title, text, retry_for_relay);
+        // Keep the round lock while validating and publishing the event so a
+        // reconnect cannot advance the round in between.
+        let connection_round_state = self.connection_round_state.lock().unwrap();
+        if connection_round_state.is_round_gt(round)
+            || connection_round_state.current_round() != round
+        {
+            log::info!(
+                "Drop stale failure msgbox for round {} (current {})",
+                round,
+                connection_round_state.current_round()
+            );
+            return;
+        }
+        self.ui_handler.msgbox_with_failure(
+            msgtype,
+            title,
+            text,
+            link,
+            retry,
+            failure_reason,
+            round,
+        );
+    }
+
     fn handle_login_error(&self, err: &str) -> bool {
         handle_login_error(self.lc.clone(), err, self)
+    }
+
+    fn handle_login_error_for_round(&self, err: &str, round: u32) -> bool {
+        crate::client::handle_login_error_for_round(self.lc.clone(), err, self, round)
     }
 
     fn set_multiple_windows_session(&self, sessions: Vec<WindowsSession>) {
         self.ui_handler.set_multiple_windows_session(sessions);
     }
 
-    fn handle_peer_info(&self, mut pi: PeerInfo) {
+    fn handle_peer_info(&self, pi: PeerInfo) {
+        let round = self
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .current_round();
+        self.handle_peer_info_for_round(round, pi);
+    }
+
+    fn handle_peer_info_for_round(&self, round: u32, mut pi: PeerInfo) {
         log::debug!("handle_peer_info :{:?}", pi);
         self.lc.write().unwrap().peer_info = Some(pi.clone());
         if pi.current_display as usize >= pi.displays.len() {
@@ -2298,7 +2390,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         *self.last_audit_note.lock().unwrap() = String::new();
         // Save recent peers, then push event to flutter. So flutter can refresh peer page.
         self.lc.write().unwrap().handle_peer_info(&pi);
-        self.set_peer_info(&pi);
+        self.set_peer_info_for_round(round, &pi);
         // Preset: absolute bitrate target → adapt the custom percent to the
         // remote resolution now that the peer info (display size) is known.
         if let Some(msg) = self.lc.read().unwrap().get_bitrate_mode_update(&pi) {
