@@ -143,6 +143,118 @@ struct Screenshot {
     restore_vram: bool,
 }
 
+#[derive(Default)]
+struct RebuildDiag {
+    rebuild_started_at: Option<Instant>,
+    encoder_name: String,
+    is_hw: bool,
+    rebuild_gen: u64,
+    idle_epoch: u64,
+}
+
+fn encoder_cfg_name(cfg: &EncoderCfg) -> String {
+    match cfg {
+        EncoderCfg::VPX(cfg) => format!("vpx_{:?}", cfg.codec),
+        EncoderCfg::AOM(_) => "aom".to_owned(),
+        #[cfg(feature = "hwcodec")]
+        EncoderCfg::HWRAM(cfg) => cfg.name.clone(),
+        #[cfg(feature = "vram")]
+        EncoderCfg::VRAM(cfg) => {
+            format!(
+                "vram_{:?}_{:?}",
+                cfg.feature.driver, cfg.feature.data_format
+            )
+        }
+    }
+}
+
+fn note_encoder_rebuild(
+    rebuild_diag: &Mutex<RebuildDiag>,
+    reason: &str,
+    encoder_name: &str,
+    is_hw: bool,
+) {
+    if !crate::video_timing::enabled() {
+        return;
+    }
+    let mut diag = rebuild_diag.lock().unwrap();
+    diag.rebuild_gen = diag.rebuild_gen.saturating_add(1);
+    diag.rebuild_started_at = Some(Instant::now());
+    diag.encoder_name.clear();
+    diag.encoder_name.push_str(encoder_name);
+    diag.is_hw = is_hw;
+    log::info!(
+        "video_encoder_rebuild reason={reason} encoder_name={encoder_name} is_hw={is_hw} rebuild_gen={}",
+        diag.rebuild_gen,
+    );
+}
+
+fn clear_encoder_rebuild(rebuild_diag: &Mutex<RebuildDiag>) {
+    if !crate::video_timing::enabled() {
+        return;
+    }
+    let mut diag = rebuild_diag.lock().unwrap();
+    diag.rebuild_started_at = None;
+    diag.encoder_name.clear();
+    diag.is_hw = false;
+}
+
+fn video_frame_has_keyframe(vf: &base::message_proto::VideoFrame) -> bool {
+    use base::message_proto::video_frame;
+    match &vf.union {
+        Some(video_frame::Union::Vp8s(frames))
+        | Some(video_frame::Union::Vp9s(frames))
+        | Some(video_frame::Union::Av1s(frames))
+        | Some(video_frame::Union::H264s(frames))
+        | Some(video_frame::Union::H265s(frames)) => frames.frames.iter().any(|frame| frame.key),
+        _ => false,
+    }
+}
+
+fn note_encoded_frame(
+    display: usize,
+    vf: &base::message_proto::VideoFrame,
+    is_hw: bool,
+    rebuild_diag: &Mutex<RebuildDiag>,
+    encoder_rebuild_gen: Option<u64>,
+) {
+    if !crate::video_timing::enabled() {
+        return;
+    }
+    let Some(encoder_rebuild_gen) = encoder_rebuild_gen else {
+        return;
+    };
+    if !video_frame_has_keyframe(vf) {
+        return;
+    }
+    let pending_rebuild = {
+        let mut diag = rebuild_diag.lock().unwrap();
+        if diag.rebuild_gen != encoder_rebuild_gen {
+            return;
+        }
+        let Some(started) = diag.rebuild_started_at.take() else {
+            return;
+        };
+        diag.is_hw = is_hw;
+        let encoder_name = diag.encoder_name.clone();
+        let is_hw = diag.is_hw;
+        let rebuild_gen = diag.rebuild_gen;
+        diag.encoder_name.clear();
+        diag.is_hw = false;
+        Some((started, encoder_name, is_hw, rebuild_gen))
+    };
+    if let Some((started, encoder_name, is_hw, rebuild_gen)) = pending_rebuild {
+        log::info!(
+            "video_encoder_rebuild_to_key rebuild_to_key_ms={:.1} encoder_name={} is_hw={} display={} rebuild_gen={}",
+            started.elapsed().as_secs_f64() * 1000.0,
+            encoder_name,
+            is_hw,
+            display,
+            rebuild_gen,
+        );
+    }
+}
+
 #[inline]
 pub fn notify_video_frame_fetched(display_idx: usize, conn_id: i32, frame_tm: Option<Instant>) {
     if let Some(notifier) = FRAME_FETCHED_NOTIFIERS.lock().unwrap().get(&display_idx) {
@@ -277,6 +389,7 @@ pub struct VideoService {
     sp: GenericService,
     idx: usize,
     source: VideoSource,
+    rebuild_diag: Arc<Mutex<RebuildDiag>>,
     #[cfg(windows)]
     dxgi_recovery_state: Arc<Mutex<DxgiRecoveryState>>,
 }
@@ -312,6 +425,7 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         sp: GenericService::new(get_service_name(source, idx), true),
         idx,
         source,
+        rebuild_diag: Arc::new(Mutex::new(RebuildDiag::default())),
         #[cfg(windows)]
         dxgi_recovery_state: Arc::new(Mutex::new(DxgiRecoveryState::new())),
     };
@@ -595,7 +709,22 @@ fn get_capturer(
 }
 
 fn run(vs: VideoService) -> ResultType<()> {
-    let mut _raii = Raii::new(vs.idx, vs.sp.name());
+    let rebuild_diag = vs.rebuild_diag.clone();
+    if crate::video_timing::enabled() {
+        let idle_epoch = vs.sp.idle_epoch();
+        let mut diag = rebuild_diag.lock().unwrap();
+        if diag.rebuild_started_at.is_some() && diag.idle_epoch != idle_epoch {
+            diag.rebuild_started_at = None;
+            diag.encoder_name.clear();
+            diag.is_hw = false;
+        }
+    }
+    let mut _raii = Raii::new(
+        vs.idx,
+        vs.sp.name(),
+        vs.sp.clone(),
+        rebuild_diag.clone(),
+    );
     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
     //
     // ensure_inited() is needed because clear() may be called.
@@ -667,6 +796,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         last_portable_service_running,
         vs.source,
         display_idx,
+        &rebuild_diag,
     ) {
         Ok(result) => result,
         Err(err) => {
@@ -687,8 +817,15 @@ fn run(vs: VideoService) -> ResultType<()> {
                 last_portable_service_running,
                 vs.source,
                 display_idx,
+                &rebuild_diag,
             )?
         }
+    };
+    let encoder_rebuild_gen = if crate::video_timing::enabled() {
+        let diag = rebuild_diag.lock().unwrap();
+        diag.rebuild_started_at.map(|_| diag.rebuild_gen)
+    } else {
+        None
     };
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
@@ -744,6 +881,8 @@ fn run(vs: VideoService) -> ResultType<()> {
         display_idx,
         capture_width,
         capture_height,
+        rebuild_diag.clone(),
+        encoder_rebuild_gen,
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
 
@@ -758,6 +897,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut send_counter,
             &mut second_instant,
             &sp.name(),
+            &encoder_cfg,
+            &rebuild_diag,
         )?;
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
@@ -891,6 +1032,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                         &mut encoder_warmed_up,
                         capture_width,
                         capture_height,
+                        &rebuild_diag,
+                        encoder_rebuild_gen,
                     )?;
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
@@ -957,6 +1100,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
+                            &rebuild_diag,
+                            encoder_rebuild_gen,
                         )?
                         .send_conn_ids;
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
@@ -1040,6 +1185,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
     }
 
+    clear_encoder_rebuild(&rebuild_diag);
     Ok(())
 }
 
@@ -1047,16 +1193,32 @@ struct Raii {
     display_idx: usize,
     name: String,
     try_vram: bool,
+    sp: GenericService,
+    rebuild_diag: Arc<Mutex<RebuildDiag>>,
+    rebuild_gen_at_start: u64,
 }
 
 impl Raii {
-    fn new(display_idx: usize, name: String) -> Self {
+    fn new(
+        display_idx: usize,
+        name: String,
+        sp: GenericService,
+        rebuild_diag: Arc<Mutex<RebuildDiag>>,
+    ) -> Self {
         log::info!("new video service: {}", name);
         VIDEO_QOS.lock().unwrap().new_display(name.clone());
+        let rebuild_gen_at_start = if crate::video_timing::enabled() {
+            rebuild_diag.lock().unwrap().rebuild_gen
+        } else {
+            0
+        };
         Raii {
             display_idx,
             name,
             try_vram: true,
+            sp,
+            rebuild_diag,
+            rebuild_gen_at_start,
         }
     }
 }
@@ -1064,6 +1226,17 @@ impl Raii {
 impl Drop for Raii {
     fn drop(&mut self) {
         log::info!("stop video service: {}", self.name);
+        if crate::video_timing::enabled() {
+            let (has_subscribes, idle_epoch) = self.sp.subscribe_snapshot();
+            let mut diag = self.rebuild_diag.lock().unwrap();
+            if diag.rebuild_gen != self.rebuild_gen_at_start && has_subscribes {
+                diag.idle_epoch = idle_epoch;
+            } else if diag.rebuild_started_at.is_some() {
+                diag.rebuild_started_at = None;
+                diag.encoder_name.clear();
+                diag.is_hw = false;
+            }
+        }
         #[cfg(feature = "vram")]
         if self.try_vram {
             VRamEncoder::set_not_use(self.name.clone(), false);
@@ -1084,6 +1257,7 @@ fn setup_encoder(
     last_portable_service_running: bool,
     source: VideoSource,
     display_idx: usize,
+    rebuild_diag: &Mutex<RebuildDiag>,
 ) -> ResultType<(
     Encoder,
     EncoderCfg,
@@ -1104,6 +1278,14 @@ fn setup_encoder(
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
     let use_i444 = Encoder::use_i444(&encoder_cfg);
     let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
+    if crate::video_timing::enabled() {
+        let mut diag = rebuild_diag.lock().unwrap();
+        if diag.rebuild_started_at.is_some() {
+            diag.encoder_name.clear();
+            diag.encoder_name.push_str(&encoder_cfg_name(&encoder_cfg));
+            diag.is_hw = encoder.is_hardware();
+        }
+    }
     #[cfg(all(target_os = "linux", feature = "hwcodec"))]
     if crate::video_timing::enabled() {
         let probe = if !scrap::codec::enable_hwcodec_option() {
@@ -1315,6 +1497,8 @@ fn handle_one_frame(
     encoder_warmed_up: &mut bool,
     width: usize,
     height: usize,
+    rebuild_diag: &Mutex<RebuildDiag>,
+    encoder_rebuild_gen: Option<u64>,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
@@ -1343,6 +1527,13 @@ fn handle_one_frame(
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
+            note_encoded_frame(
+                display,
+                &vf,
+                encoder.is_hardware(),
+                rebuild_diag,
+                encoder_rebuild_gen,
+            );
             vf.display = display as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
@@ -1372,6 +1563,7 @@ fn handle_one_frame(
                 if encoder.is_hardware() {
                     encoder.disable();
                     log::error!("switch due to encoding fails, first frame: {first}, error: {e:?}");
+                    note_encoder_rebuild(rebuild_diag, "encode_failed", "", encoder.is_hardware());
                     bail!("SWITCH");
                 }
             }
@@ -1379,6 +1571,12 @@ fn handle_one_frame(
                 scrap::codec::ENCODE_NEED_SWITCH => {
                     encoder.disable();
                     log::error!("switch due to encoder need switch");
+                    note_encoder_rebuild(
+                        rebuild_diag,
+                        "encoder_need_switch",
+                        "",
+                        encoder.is_hardware(),
+                    );
                     bail!("SWITCH");
                 }
                 _ => {}
@@ -1509,36 +1707,110 @@ fn check_qos(
     send_counter: &mut usize,
     second_instant: &mut Instant,
     name: &str,
+    encoder_cfg: &EncoderCfg,
+    rebuild_diag: &Mutex<RebuildDiag>,
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
     let new_ratio = video_qos.ratio();
+    let old_ratio_before_update = *ratio;
+    let mut ratio_change = None;
+    let mut quality_rebuild = None;
     if *ratio != new_ratio {
-        let ratio_changed = (*ratio - new_ratio).abs() > 0.01;
+        let ratio_changed = (old_ratio_before_update - new_ratio).abs() > 0.01;
         *ratio = new_ratio;
+        let custom = video_qos.latest_quality().is_custom();
+        let vbr = video_qos.in_vbr_state();
         if encoder.support_changing_quality() {
-            allow_err!(encoder.set_quality(*ratio));
+            let set_quality_result = encoder.set_quality(*ratio);
+            allow_err!(&set_quality_result);
+            let wrapper_ok = set_quality_result.is_ok();
+            ratio_change = Some((old_ratio_before_update, new_ratio, custom, vbr, wrapper_ok));
             video_qos.store_bitrate(encoder.bitrate());
-        } else {
+        } else if !vbr && (!custom || ratio_changed) {
             // Now only vaapi doesn't support changing quality
-            if !video_qos.in_vbr_state()
-                && (!video_qos.latest_quality().is_custom() || ratio_changed)
-            {
-                log::info!("switch to change quality");
-                bail!("SWITCH");
-            }
+            quality_rebuild = Some((old_ratio_before_update, new_ratio, custom, vbr));
         }
     }
-    if client_record != video_qos.record() {
-        log::info!("switch due to record changed");
-        bail!("SWITCH");
-    }
-    if second_instant.elapsed() > Duration::from_secs(1) {
+    let record_rebuild = if quality_rebuild.is_none() && client_record != video_qos.record() {
+        Some((
+            old_ratio_before_update,
+            new_ratio,
+            video_qos.latest_quality().is_custom(),
+            video_qos.in_vbr_state(),
+        ))
+    } else {
+        None
+    };
+    if quality_rebuild.is_none()
+        && record_rebuild.is_none()
+        && second_instant.elapsed() > Duration::from_secs(1)
+    {
         *second_instant = Instant::now();
         video_qos.update_display_data(&name, *send_counter);
         *send_counter = 0;
     }
     drop(video_qos);
+    if let Some((old_ratio, new_ratio, custom, vbr, wrapper_ok)) = ratio_change {
+        if crate::video_timing::enabled() {
+            let encoder_name = encoder_cfg_name(encoder_cfg);
+            log::info!(
+                "qos ratio change: reason=ratio_changed action=request_set_quality wrapper_ok={} old_ratio={:.3} new_ratio={:.3} spf={:.4} custom={} vbr={} encoder_name={} is_hw={}",
+                wrapper_ok,
+                old_ratio,
+                new_ratio,
+                (*spf).as_secs_f64(),
+                custom,
+                vbr,
+                encoder_name,
+                encoder.is_hardware(),
+            );
+        }
+    }
+    if let Some((old_ratio, new_ratio, custom, vbr)) = quality_rebuild {
+        if crate::video_timing::enabled() {
+            let encoder_name = encoder_cfg_name(encoder_cfg);
+            log::info!(
+                "qos ratio change: reason=quality_change_requires_rebuild old_ratio={:.3} new_ratio={:.3} spf={:.4} custom={} vbr={} encoder_name={} is_hw={}",
+                old_ratio,
+                new_ratio,
+                (*spf).as_secs_f64(),
+                custom,
+                vbr,
+                encoder_name,
+                encoder.is_hardware(),
+            );
+            note_encoder_rebuild(
+                rebuild_diag,
+                "quality_change_unsupported",
+                &encoder_name,
+                encoder.is_hardware(),
+            );
+        }
+        bail!("SWITCH");
+    }
+    if let Some((ratio, new_ratio, custom, vbr)) = record_rebuild {
+        if crate::video_timing::enabled() {
+            let encoder_name = encoder_cfg_name(encoder_cfg);
+            log::info!(
+                "qos rebuild: reason=record_changed old_ratio={:.3} new_ratio={:.3} spf={:.4} custom={} vbr={} encoder_name={} is_hw={}",
+                ratio,
+                new_ratio,
+                (*spf).as_secs_f64(),
+                custom,
+                vbr,
+                encoder_name,
+                encoder.is_hardware(),
+            );
+            note_encoder_rebuild(
+                rebuild_diag,
+                "record_changed",
+                &encoder_name,
+                encoder.is_hardware(),
+            );
+        }
+        bail!("SWITCH");
+    }
     Ok(())
 }
 

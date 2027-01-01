@@ -30,6 +30,7 @@ pub struct ServiceInner<T: Subscriber + From<ConnInner>> {
     new_subscribes: HashMap<i32, T>,
     active: bool,
     need_snapshot: bool,
+    idle_epoch: u64,
     options: HashMap<String, String>,
 }
 
@@ -118,8 +119,12 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
 
     fn on_unsubscribe(&self, id: i32) {
         let mut lock = self.0.write().unwrap();
+        let had_subscribes = lock.has_subscribes();
         if let None = lock.subscribes.remove(&id) {
             lock.new_subscribes.remove(&id);
+        }
+        if had_subscribes && !lock.has_subscribes() {
+            lock.idle_epoch = lock.idle_epoch.wrapping_add(1);
         }
     }
 
@@ -186,6 +191,17 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
     #[inline]
     pub fn has_subscribes(&self) -> bool {
         self.0.read().unwrap().has_subscribes()
+    }
+
+    #[inline]
+    pub fn idle_epoch(&self) -> u64 {
+        self.0.read().unwrap().idle_epoch
+    }
+
+    #[inline]
+    pub fn subscribe_snapshot(&self) -> (bool, u64) {
+        let lock = self.0.read().unwrap();
+        (lock.has_subscribes(), lock.idle_epoch)
     }
 
     pub fn snapshot<F>(&self, callback: F) -> ResultType<()>

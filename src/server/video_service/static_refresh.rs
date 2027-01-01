@@ -1,4 +1,4 @@
-use super::{GenericService, VideoFrameController, VideoSource};
+use super::{GenericService, RebuildDiag, VideoFrameController, VideoSource};
 use base::message_proto::Message;
 use hbb_common::{bail, ResultType};
 use scrap::{
@@ -85,6 +85,10 @@ pub(super) struct StaticRefresh<'a> {
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
+    static_repeat_started: Option<Instant>,
+    static_repeat_count: u32,
+    rebuild_diag: Arc<Mutex<RebuildDiag>>,
+    encoder_rebuild_gen: Option<u64>,
     #[cfg(all(windows, feature = "vram"))]
     has_texture: bool,
 }
@@ -99,6 +103,8 @@ impl<'a> StaticRefresh<'a> {
         display_idx: usize,
         width: usize,
         height: usize,
+        rebuild_diag: Arc<Mutex<RebuildDiag>>,
+        encoder_rebuild_gen: Option<u64>,
     ) -> Self {
         let hardware_backend = match encoder_config {
             #[cfg(feature = "hwcodec")]
@@ -138,8 +144,29 @@ impl<'a> StaticRefresh<'a> {
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
+            static_repeat_started: None,
+            static_repeat_count: 0,
+            rebuild_diag,
+            encoder_rebuild_gen,
             #[cfg(all(windows, feature = "vram"))]
             has_texture: false,
+        }
+    }
+
+    fn note_static_repeat(&mut self, now: Instant) {
+        if !crate::video_timing::enabled() {
+            return;
+        }
+        let started = *self.static_repeat_started.get_or_insert(now);
+        self.static_repeat_count += 1;
+        if now.duration_since(started) >= Duration::from_secs(2) {
+            hbb_common::log::info!(
+                "video_timing stage=static_repeat id={} count={}",
+                self.display_idx,
+                self.static_repeat_count,
+            );
+            self.static_repeat_count = 0;
+            self.static_repeat_started = Some(now);
         }
     }
 
@@ -274,7 +301,15 @@ impl<'a> StaticRefresh<'a> {
                 }
             };
             self.repeat_output_counter += 1;
+            self.note_static_repeat(now);
             self.repeat_failures = 0;
+            super::note_encoded_frame(
+                self.display_idx,
+                &vf,
+                encoder.is_hardware(),
+                &self.rebuild_diag,
+                self.encoder_rebuild_gen,
+            );
             vf.display = self.display_idx as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
@@ -330,6 +365,8 @@ mod tests {
             display_idx,
             width,
             height,
+            Arc::new(Mutex::new(RebuildDiag::default())),
+            None,
         )
     }
 
@@ -765,6 +802,8 @@ mod tests {
                 0,
                 1920,
                 1080,
+                Arc::new(Mutex::new(RebuildDiag::default())),
+                None,
             );
             for quality in [0.1, BR_SPEED, BR_BALANCED, BR_BEST] {
                 let limit = max_repeat_frames(codec_format, quality, expected);
@@ -807,6 +846,8 @@ mod tests {
                 0,
                 1920,
                 1080,
+                Arc::new(Mutex::new(RebuildDiag::default())),
+                None,
             );
             for quality in [0.1, BR_SPEED, BR_BALANCED, BR_BEST] {
                 let limit = max_repeat_frames(CodecFormat::H264, quality, expected);

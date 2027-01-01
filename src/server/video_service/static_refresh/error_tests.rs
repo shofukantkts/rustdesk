@@ -215,6 +215,7 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
     use Outcome::*;
     let sp = GenericService::new("repeat-dropped-capture-test".to_owned(), false);
     let recorder = Arc::new(Mutex::new(None));
+    let rebuild_diag = Mutex::new(super::super::RebuildDiag::default());
     for codec in [CodecFormat::VP8, CodecFormat::VP9] {
         let (tx, mut rx) = mpsc::unbounded_channel();
         sp.on_subscribe(ConnInner::new(1, None, Some(tx)));
@@ -242,6 +243,8 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
             &mut encoder_warmed_up,
             1,
             1,
+            &rebuild_diag,
+            None,
         )
         .unwrap();
         assert!(result.send_conn_ids.is_empty());
@@ -277,6 +280,7 @@ fn captured_frame_errors_do_not_enable_repeat() {
     use super::super::handle_one_frame;
     let sp = GenericService::new("repeat-capture-error-test".to_owned(), false);
     let recorder = Arc::new(Mutex::new(None));
+    let rebuild_diag = Mutex::new(super::super::RebuildDiag::default());
     for (codec, outcome, vpx_no_output) in [
         (CodecFormat::VP8, Outcome::Error, false),
         (CodecFormat::VP9, Outcome::Error, false),
@@ -301,6 +305,8 @@ fn captured_frame_errors_do_not_enable_repeat() {
             &mut encoder_warmed_up,
             1,
             1,
+            &rebuild_diag,
+            None,
         )
         .unwrap();
         assert!(result.send_conn_ids.is_empty());
@@ -510,6 +516,7 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
     use Outcome::*;
     let sp = GenericService::new("repeat-normal-errors-test".to_owned(), false);
     let recorder = Arc::new(Mutex::new(None));
+    let rebuild_diag = Mutex::new(super::super::RebuildDiag::default());
     let mut refresh = new_refresh(
         VideoSource::Monitor,
         CodecFormat::H264,
@@ -540,6 +547,8 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
         &mut encoder_warmed_up,
         1,
         1,
+        &rebuild_diag,
+        None,
     )
     .unwrap();
     attempt(&mut refresh, &mut encoder);
@@ -558,6 +567,8 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
             &mut encoder_warmed_up,
             1,
             1,
+            &rebuild_diag,
+            None,
         )
         .unwrap();
     }
@@ -573,6 +584,8 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
         &mut encoder_warmed_up,
         1,
         1,
+        &rebuild_diag,
+        None,
     );
     assert_eq!(result.unwrap_err().to_string(), "SWITCH");
     assert_eq!(state.borrow().disabled, 1);

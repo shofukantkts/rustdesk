@@ -24,6 +24,13 @@ use hwcodec::{
         ffmpeg_linesize_offset_length, CodecInfo,
     },
 };
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
+    time::{Duration, Instant},
+};
 
 #[cfg(all(test, windows, feature = "vram"))]
 mod tests;
@@ -33,6 +40,143 @@ pub const DEFAULT_FPS: i32 = 30;
 const DEFAULT_GOP: i32 = i32::MAX;
 const DEFAULT_HW_QUALITY: Quality = Quality_Default;
 pub const ERR_HEVC_POC: i32 = HwcodecErrno::HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC as i32;
+
+const ENC_DIAG_MAX_SAMPLES: usize = 256;
+const ENC_DIAG_WINDOW: Duration = Duration::from_secs(2);
+
+static ENCODER_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn enc_diag_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("RUSTDESK_VIDEO_TIMING").as_deref() == Ok("1"))
+}
+
+fn next_encoder_gen() -> u64 {
+    ENCODER_GEN.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn percentile_us(samples: &[u32], percentile: f64) -> u32 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let rank = ((percentile * sorted.len() as f64).ceil() as usize)
+        .max(1)
+        .min(sorted.len());
+    sorted[rank - 1]
+}
+
+struct SampleRing {
+    buf: [u32; ENC_DIAG_MAX_SAMPLES],
+    next: usize,
+    len: usize,
+}
+
+impl SampleRing {
+    fn new() -> Self {
+        Self {
+            buf: [0; ENC_DIAG_MAX_SAMPLES],
+            next: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, value: u32) {
+        self.buf[self.next] = value;
+        self.next = (self.next + 1) % ENC_DIAG_MAX_SAMPLES;
+        if self.len < ENC_DIAG_MAX_SAMPLES {
+            self.len += 1;
+        }
+    }
+
+    fn values(&self) -> &[u32] {
+        &self.buf[..self.len]
+    }
+}
+
+struct HwEncDiag {
+    window_started: Instant,
+    samples: u32,
+    total_us: u64,
+    max_us: u32,
+    key_frames: u32,
+    pkts: u32,
+    bytes: u64,
+    ring: SampleRing,
+}
+
+#[derive(Debug)]
+struct EncDiagSummary {
+    samples: u32,
+    mean_ms: f64,
+    max_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    key_frames: u32,
+    pkts: u32,
+    payload_kbps: f64,
+}
+
+impl HwEncDiag {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_started: now,
+            samples: 0,
+            total_us: 0,
+            max_us: 0,
+            key_frames: 0,
+            pkts: 0,
+            bytes: 0,
+            ring: SampleRing::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        encode_us: u32,
+        pkt_count: u32,
+        key_count: u32,
+        pkt_bytes: u64,
+        now: Instant,
+    ) -> Option<EncDiagSummary> {
+        self.samples += 1;
+        self.total_us += u64::from(encode_us);
+        self.max_us = self.max_us.max(encode_us);
+        self.key_frames += key_count;
+        self.pkts += pkt_count;
+        self.bytes += pkt_bytes;
+        self.ring.push(encode_us);
+        let elapsed = now.duration_since(self.window_started);
+        if elapsed < ENC_DIAG_WINDOW {
+            return None;
+        }
+        let secs = elapsed.as_secs_f64();
+        let summary = EncDiagSummary {
+            samples: self.samples,
+            mean_ms: self.total_us as f64 / 1000.0 / f64::from(self.samples),
+            max_ms: f64::from(self.max_us) / 1000.0,
+            p50_ms: f64::from(percentile_us(self.ring.values(), 0.50)) / 1000.0,
+            p95_ms: f64::from(percentile_us(self.ring.values(), 0.95)) / 1000.0,
+            key_frames: self.key_frames,
+            pkts: self.pkts,
+            payload_kbps: if secs > 0.0 {
+                self.bytes as f64 * 8.0 / 1000.0 / secs
+            } else {
+                0.0
+            },
+        };
+        *self = Self::new(now);
+        Some(summary)
+    }
+}
+
+fn format_keys(frames: &[EncodeFrame]) -> String {
+    frames
+        .iter()
+        .map(|frame| if frame.key == 1 { '1' } else { '0' })
+        .collect()
+}
 
 crate::generate_call_macro!(call_yuv, false);
 
@@ -58,6 +202,8 @@ pub struct HwRamEncoder {
     pub pixfmt: AVPixelFormat,
     bitrate: u32, //kbs
     config: HwRamEncoderConfig,
+    gen: u64,
+    enc_diag: Option<Box<HwEncDiag>>,
 }
 
 impl EncoderApi for HwRamEncoder {
@@ -67,11 +213,13 @@ impl EncoderApi for HwRamEncoder {
     {
         match cfg {
             EncoderCfg::HWRAM(config) => {
+                let gen = next_encoder_gen();
                 let rc = Self::rate_control(&config);
                 let mut bitrate =
                     Self::bitrate(&config.name, config.width, config.height, config.quality);
                 bitrate = Self::check_bitrate_range(&config, bitrate);
                 let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
+                let thread_count = codec_thread_num(16) as i32;
                 let ctx = EncodeContext {
                     name: config.name.clone(),
                     mc_name: config.mc_name.clone(),
@@ -85,11 +233,24 @@ impl EncoderApi for HwRamEncoder {
                     quality: DEFAULT_HW_QUALITY,
                     rc,
                     q: -1,
-                    thread_count: codec_thread_num(16) as _, // ffmpeg's thread_count is used for cpu
+                    thread_count, // ffmpeg's thread_count is used for cpu
                 };
                 let format = match Encoder::format_from_name(config.name.clone()) {
                     Ok(format) => format,
                     Err(_) => {
+                        if enc_diag_enabled() {
+                            log::warn!(
+                                "hwcodec_encoder new failed gen={gen} name={} width={} height={} pixfmt={:?} quality={} bitrate={bitrate} fps={} gop={gop} keyframe_interval={:?} rc={:?} thread_count={thread_count} reason=format_from_name",
+                                config.name,
+                                config.width,
+                                config.height,
+                                ctx.pixfmt,
+                                config.quality,
+                                ctx.fps,
+                                config.keyframe_interval,
+                                ctx.rc,
+                            );
+                        }
                         return Err(anyhow!(format!(
                             "failed to get format from name:{}",
                             config.name
@@ -97,14 +258,47 @@ impl EncoderApi for HwRamEncoder {
                     }
                 };
                 match Encoder::new(ctx.clone()) {
-                    Ok(encoder) => Ok(HwRamEncoder {
-                        encoder,
-                        format,
-                        pixfmt: ctx.pixfmt,
-                        bitrate,
-                        config,
-                    }),
-                    Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
+                    Ok(encoder) => {
+                        if enc_diag_enabled() {
+                            log::info!(
+                                "hwcodec_encoder new gen={gen} name={} width={} height={} pixfmt={:?} quality={} bitrate={bitrate} fps={} gop={gop} keyframe_interval={:?} rc={:?} thread_count={thread_count} format={format:?}",
+                                config.name,
+                                config.width,
+                                config.height,
+                                ctx.pixfmt,
+                                config.quality,
+                                ctx.fps,
+                                config.keyframe_interval,
+                                ctx.rc,
+                            );
+                        }
+                        Ok(HwRamEncoder {
+                            encoder,
+                            format,
+                            pixfmt: ctx.pixfmt,
+                            bitrate,
+                            config,
+                            gen,
+                            enc_diag: enc_diag_enabled()
+                                .then(|| Box::new(HwEncDiag::new(Instant::now()))),
+                        })
+                    }
+                    Err(_) => {
+                        if enc_diag_enabled() {
+                            log::warn!(
+                                "hwcodec_encoder new failed gen={gen} name={} width={} height={} pixfmt={:?} quality={} bitrate={bitrate} fps={} gop={gop} keyframe_interval={:?} rc={:?} thread_count={thread_count} format={format:?} reason=encoder_new",
+                                config.name,
+                                config.width,
+                                config.height,
+                                ctx.pixfmt,
+                                config.quality,
+                                ctx.fps,
+                                config.keyframe_interval,
+                                ctx.rc,
+                            );
+                        }
+                        Err(anyhow!(format!("Failed to create encoder")))
+                    }
                 }
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -174,16 +368,32 @@ impl EncoderApi for HwRamEncoder {
     }
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
-        let mut bitrate = Self::bitrate(
+        let old_ratio = self.config.quality;
+        let old_bitrate = self.bitrate;
+        let mut requested_bitrate = Self::bitrate(
             &self.config.name,
             self.config.width,
             self.config.height,
             ratio,
         );
-        if bitrate > 0 {
-            bitrate = Self::check_bitrate_range(&self.config, bitrate);
-            self.encoder.set_bitrate(bitrate as _).ok();
-            self.bitrate = bitrate;
+        let mut set_bitrate_ok = false;
+        if requested_bitrate > 0 {
+            requested_bitrate = Self::check_bitrate_range(&self.config, requested_bitrate);
+            set_bitrate_ok = self.encoder.set_bitrate(requested_bitrate as _).is_ok();
+            self.bitrate = requested_bitrate;
+        }
+        if enc_diag_enabled() && (old_ratio != ratio || old_bitrate != self.bitrate) {
+            log::info!(
+                "hwcodec_set_quality gen={} name={} old_ratio={} new_ratio={} old_bitrate={} requested_bitrate={} cached_bitrate={} set_bitrate_ok={}",
+                self.gen,
+                self.config.name,
+                old_ratio,
+                ratio,
+                old_bitrate,
+                requested_bitrate,
+                self.bitrate,
+                set_bitrate_ok,
+            );
         }
         self.config.quality = ratio;
         Ok(())
@@ -233,13 +443,59 @@ impl HwRamEncoder {
     }
 
     pub fn encode(&mut self, yuv: &[u8], ms: i64) -> ResultType<Vec<EncodeFrame>> {
+        let diag_started = self.enc_diag.as_ref().map(|_| Instant::now());
         match self.encoder.encode(yuv, ms) {
             Ok(v) => {
                 let mut data = Vec::<EncodeFrame>::new();
                 data.append(v);
+                if let Some(started) = diag_started {
+                    self.record_encode_diag(started, ms, &data);
+                }
                 Ok(data)
             }
-            Err(code) => Err(anyhow!("RAM encode failed: {}", code)),
+            Err(code) => {
+                if let Some(started) = diag_started {
+                    self.record_encode_diag(started, ms, &[]);
+                }
+                Err(anyhow!("RAM encode failed: {}", code))
+            }
+        }
+    }
+
+    fn record_encode_diag(&mut self, started: Instant, ms: i64, frames: &[EncodeFrame]) {
+        let encode_us = started.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let pkt_count = frames.len() as u32;
+        let key_count = frames.iter().filter(|frame| frame.key == 1).count() as u32;
+        let pkt_bytes: u64 = frames.iter().map(|frame| frame.data.len() as u64).sum();
+        let summary = match self.enc_diag.as_mut() {
+            Some(diag) => diag.record(encode_us, pkt_count, key_count, pkt_bytes, Instant::now()),
+            None => return,
+        };
+        log::trace!(
+            "hwcodec_enc gen={} name={} encode_us={} ms={} pkt_count={} key_first={} keys={} pkt_bytes={}",
+            self.gen,
+            self.config.name,
+            encode_us,
+            ms,
+            pkt_count,
+            frames.first().map(|frame| frame.key == 1).unwrap_or(false),
+            format_keys(frames),
+            pkt_bytes,
+        );
+        if let Some(summary) = summary {
+            log::info!(
+                "hwcodec_enc_diag gen={} name={} samples={} mean_ms={:.3} max_ms={:.3} p50_ms={:.3} p95_ms={:.3} key_frames={} pkts={} payload_kbps={:.1}",
+                self.gen,
+                self.config.name,
+                summary.samples,
+                summary.mean_ms,
+                summary.max_ms,
+                summary.p50_ms,
+                summary.p95_ms,
+                summary.key_frames,
+                summary.pkts,
+                summary.payload_kbps,
+            );
         }
     }
 
@@ -519,6 +775,46 @@ struct HwCodecConfig2 {
 // install: --server start check process, check process send to --server,  ui get from --server
 // portable: ui start check process, check process send to ui
 // sciter and unilink: get from ipc server
+fn format_codec_candidates(codecs: &[CodecInfo]) -> String {
+    codecs
+        .iter()
+        .map(|codec| {
+            format!(
+                "{}(format={:?},mc={:?},priority={},hwdevice={:?})",
+                codec.name, codec.format, codec.mc_name, codec.priority, codec.hwdevice
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn log_codec_probe_report(context: &str, config: &HwCodecConfig) {
+    let has_h264_enc = config
+        .ram_encode
+        .iter()
+        .any(|codec| codec.format == DataFormat::H264);
+    let has_h265_enc = config
+        .ram_encode
+        .iter()
+        .any(|codec| codec.format == DataFormat::H265);
+    #[cfg(target_os = "linux")]
+    let has_hevc_vaapi = config
+        .ram_encode
+        .iter()
+        .any(|codec| codec.name == "hevc_vaapi");
+    log::info!(
+        "hwcodec_probe {context} ram_encode=[{}] ram_decode=[{}] has_h264_enc={has_h264_enc} has_h265_enc={has_h265_enc}",
+        format_codec_candidates(&config.ram_encode),
+        format_codec_candidates(&config.ram_decode),
+    );
+    #[cfg(target_os = "linux")]
+    if !has_hevc_vaapi {
+        log::info!(
+            "hevc_vaapi absent from hwcodec probe report (commented out in hwcodec@ec38eba Linux candidate list)"
+        );
+    }
+}
+
 impl HwCodecConfig {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set(config: &str) -> ResultType<()> {
@@ -528,6 +824,7 @@ impl HwCodecConfig {
             config.ram_encode.len(),
             config.ram_decode.len()
         );
+        log_codec_probe_report("accepted", &config);
         log::debug!("{config:?}");
         #[cfg(any(windows, target_os = "macos"))]
         hbb_common::config::common_store(
@@ -718,6 +1015,7 @@ pub fn check_available_hwcodec() -> String {
         vram_decode: vram.1,
         signature: hwcodec::common::get_gpu_signature(),
     };
+    log_codec_probe_report("probe result", &c);
     log::debug!("{c:?}");
     serde_json::to_string(&c).unwrap_or_default()
 }
@@ -760,6 +1058,9 @@ pub fn start_check_process() {
                             log::error!("Check hwcodec config, error attempting to wait: {e}")
                         }
                     }
+                    if let Some(config) = HwCodecConfig::get_set_value() {
+                        log_codec_probe_report("config_snapshot", &config);
+                    }
                     #[cfg(target_os = "linux")]
                     if !HwCodecConfig::already_set() {
                         log::warn!("Hardware codec probe exited without a report");
@@ -774,4 +1075,70 @@ pub fn start_check_process() {
     ONCE.call_once(|| {
         std::thread::spawn(f);
     });
+}
+
+#[cfg(test)]
+mod diag_tests {
+    use super::*;
+
+    #[test]
+    fn percentile_us_empty_single_and_multiple() {
+        assert_eq!(percentile_us(&[], 0.50), 0);
+        assert_eq!(percentile_us(&[1234], 0.50), 1234);
+        assert_eq!(percentile_us(&[1234], 0.95), 1234);
+        let samples = [50_000, 1000, 30_000, 10_000, 20_000];
+        assert_eq!(percentile_us(&samples, 0.50), 20_000);
+        assert_eq!(percentile_us(&samples, 0.95), 50_000);
+    }
+
+    #[test]
+    fn sample_ring_keeps_last_256_samples() {
+        let mut ring = SampleRing::new();
+        for value in 1..=300u32 {
+            ring.push(value);
+        }
+        assert_eq!(ring.values().len(), ENC_DIAG_MAX_SAMPLES);
+        assert!(ring.values().contains(&45));
+        assert!(ring.values().contains(&300));
+        assert!(!ring.values().contains(&44));
+        assert_eq!(percentile_us(ring.values(), 0.50), 172);
+        assert_eq!(percentile_us(ring.values(), 0.95), 288);
+    }
+
+    #[test]
+    fn enc_diag_window_flushes_after_two_seconds() {
+        let start = Instant::now();
+        let mut diag = HwEncDiag::new(start);
+        assert!(diag
+            .record(1000, 1, 1, 1000, start + Duration::from_millis(500))
+            .is_none());
+        assert!(diag
+            .record(3000, 2, 0, 3000, start + Duration::from_millis(1500))
+            .is_none());
+        let summary = diag
+            .record(2000, 1, 0, 2000, start + Duration::from_millis(2000))
+            .unwrap();
+        assert_eq!(summary.samples, 3);
+        assert_eq!(summary.pkts, 4);
+        assert_eq!(summary.key_frames, 1);
+        assert!((summary.mean_ms - 2.0).abs() < 1e-9);
+        assert!((summary.max_ms - 3.0).abs() < 1e-9);
+        assert!((summary.p50_ms - 2.0).abs() < 1e-9);
+        assert!((summary.p95_ms - 3.0).abs() < 1e-9);
+        assert!((summary.payload_kbps - 24.0).abs() < 1e-9);
+        assert!(diag
+            .record(1000, 1, 0, 0, start + Duration::from_millis(2100))
+            .is_none());
+        let summary = diag
+            .record(1000, 2, 1, 2000, start + Duration::from_millis(4100))
+            .unwrap();
+        assert_eq!(summary.samples, 2);
+        assert_eq!(summary.pkts, 3);
+        assert_eq!(summary.key_frames, 1);
+        assert!((summary.mean_ms - 1.0).abs() < 1e-9);
+        assert!((summary.max_ms - 1.0).abs() < 1e-9);
+        assert!((summary.p50_ms - 1.0).abs() < 1e-9);
+        assert!((summary.p95_ms - 1.0).abs() < 1e-9);
+        assert!((summary.payload_kbps - 16.0 / 2.1).abs() < 1e-9);
+    }
 }
