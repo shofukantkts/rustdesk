@@ -433,6 +433,12 @@ fn terminal_direct_failure<T>(
     }
 }
 
+/// Wraps a direct-attempt failure for the no-relay exit with a fixed display
+/// message while keeping the underlying cause chain for the exit classifier.
+fn direct_connection_failure(err: hbb_common::anyhow::Error) -> hbb_common::anyhow::Error {
+    err.context("Failed to make direct connection to remote desktop")
+}
+
 /// Takes the first successful candidate, but scans every candidate that is
 /// ready in the same poll round first and returns a terminal security failure
 /// instead of letting a success hide it.
@@ -541,7 +547,7 @@ impl Client {
                 let err_str = err.to_string();
                 if err_str.starts_with("Failed") {
                     return Err(failure::rewrap(
-                        &err,
+                        err,
                         format!("{}{}", err_str, ": Please try later"),
                     ));
                 } else {
@@ -1142,7 +1148,16 @@ impl Client {
                 my_addr,
                 peer
             );
-            socket.send(&msg_out).await?;
+            if let Err(e) = socket.send(&msg_out).await {
+                log::warn!(
+                    "#{} {} punch send failed, id: {}: {}",
+                    i,
+                    punch_type,
+                    peer,
+                    e
+                );
+                return Err(e);
+            }
             // below timeout should not bigger than hbbs's connection timeout.
             let attempt_deadline = Instant::now() + Duration::from_millis((i * 3000) as u64);
             loop {
@@ -1153,11 +1168,99 @@ impl Client {
                 let timeout_ms = remaining
                     .as_millis()
                     .clamp(1, u64::MAX as u128) as u64;
-                let Some(msg_in) =
-                    crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout_ms)).await
-                else {
-                    break;
+                let recv_started = Instant::now();
+                let msg_in = match crate::common::get_next_nonkeyexchange_msg_detailed(
+                    &mut socket,
+                    Some(timeout_ms),
+                )
+                .await
+                {
+                    crate::common::RendezvousRecvOutcome::Message(msg_in) => msg_in,
+                    crate::common::RendezvousRecvOutcome::Timeout => {
+                        log::warn!(
+                            "#{} {} punch recv timed out: attempt={}, timeout_ms={} (single read budget), elapsed_ms={}, id={}",
+                            i,
+                            punch_type,
+                            i,
+                            timeout_ms,
+                            recv_started.elapsed().as_millis(),
+                            peer
+                        );
+                        break;
+                    }
+                    crate::common::RendezvousRecvOutcome::Closed => {
+                        log::warn!(
+                            "#{} {} punch recv closed by peer (EOF): attempt={}, elapsed_ms={}, id={}",
+                            i,
+                            punch_type,
+                            i,
+                            recv_started.elapsed().as_millis(),
+                            peer
+                        );
+                        break;
+                    }
+                    crate::common::RendezvousRecvOutcome::ReadError(e) => {
+                        log::warn!(
+                            "#{} {} punch recv read error: attempt={}, elapsed_ms={}, id={}, error={}",
+                            i,
+                            punch_type,
+                            i,
+                            recv_started.elapsed().as_millis(),
+                            peer,
+                            e
+                        );
+                        break;
+                    }
+                    crate::common::RendezvousRecvOutcome::ParseError(e) => {
+                        log::warn!(
+                            "#{} {} punch recv protobuf parse failed: attempt={}, elapsed_ms={}, id={}, error={}",
+                            i,
+                            punch_type,
+                            i,
+                            recv_started.elapsed().as_millis(),
+                            peer,
+                            e
+                        );
+                        break;
+                    }
+                    crate::common::RendezvousRecvOutcome::KeyExchangeOnly => {
+                        log::warn!(
+                            "#{} {} punch recv got only KeyExchange messages: attempt={}, elapsed_ms={}, id={}",
+                            i,
+                            punch_type,
+                            i,
+                            recv_started.elapsed().as_millis(),
+                            peer
+                        );
+                        break;
+                    }
                 };
+                let response_type = match &msg_in.union {
+                    Some(rendezvous_message::Union::PunchHoleResponse(_)) => "PunchHoleResponse",
+                    Some(rendezvous_message::Union::RelayResponse(_)) => "RelayResponse",
+                    _ => "Other",
+                };
+                if response_type == "Other" {
+                    log::debug!(
+                        "#{} {} punch received other message: type={}, attempt={}, elapsed_ms={}, id={}",
+                        i,
+                        punch_type,
+                        response_type,
+                        i,
+                        recv_started.elapsed().as_millis(),
+                        peer
+                    );
+                } else {
+                    log::info!(
+                        "#{} {} punch received response: type={}, attempt={}, elapsed_ms={}, id={}",
+                        i,
+                        punch_type,
+                        response_type,
+                        i,
+                        recv_started.elapsed().as_millis(),
+                        peer
+                    );
+                }
                 match msg_in.union {
                     Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
                         if ph.socket_addr.is_empty() {
@@ -1782,12 +1885,16 @@ impl Client {
                 if let Err(e) = conn {
                     // this direct is mainly used by on_establish_connection_error, so we update it here before bail
                     interface.update_direct(Some(false));
-                    bail!("Failed to connect via relay server: {}", e);
+                    let message = format!("Failed to connect via relay server: {}", e);
+                    return Err(e.context(message));
                 }
                 typ = "Relay";
                 direct = false;
             } else {
-                bail!("Failed to make direct connection to remote desktop");
+                match conn {
+                    Err(e) => return Err(direct_connection_failure(e)),
+                    Ok(_) => bail!("Failed to make direct connection to remote desktop"),
+                }
             }
         }
         let mut conn = conn?;
@@ -6971,5 +7078,176 @@ mod webrtc_race_tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("webrtc dead") && err.contains("relay dead"), "{}", err);
+    }
+}
+
+#[cfg(test)]
+mod ios_channel_failure_tests {
+    use super::{direct_connection_failure, failure};
+    use crate::common::{
+        get_next_nonkeyexchange_msg, get_next_nonkeyexchange_msg_detailed, RendezvousRecvOutcome,
+    };
+    use hbb_common::{
+        anyhow::anyhow,
+        protobuf::{Enum, EnumOrUnknown},
+        rendezvous_proto::*,
+        tokio::{
+            self,
+            net::{TcpListener, TcpStream},
+            time::{sleep, Duration},
+        },
+        AddrMangle, Stream,
+    };
+    use std::net::SocketAddr;
+
+    async fn mock_hbbs<F, Fut>(serve: F) -> SocketAddr
+    where
+        F: FnOnce(hbb_common::tcp::FramedStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, peer)) = listener.accept().await {
+                serve(hbb_common::tcp::FramedStream::from(stream, peer)).await;
+            }
+        });
+        addr
+    }
+
+    async fn connect_mock(addr: SocketAddr) -> Stream {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let local = stream.local_addr().unwrap();
+        Stream::from(stream, local)
+    }
+
+    #[test]
+    fn direct_failure_without_relay_keeps_underlying_reason() {
+        for (reason, expected, fallbackable) in [
+            (
+                "Connection timed out",
+                failure::FAILURE_CONNECT_TIMEOUT,
+                true,
+            ),
+            (
+                "Connection refused (os error 111)",
+                failure::FAILURE_REFUSED,
+                true,
+            ),
+            (
+                "Network is unreachable",
+                failure::FAILURE_UNREACHABLE,
+                true,
+            ),
+            ("Key mismatch", failure::FAILURE_KEY_MISMATCH, false),
+            ("Password Required", failure::FAILURE_AUTH_REQUIRED, false),
+        ] {
+            let err = direct_connection_failure(anyhow!("{reason}"));
+            assert_eq!(
+                err.to_string(),
+                "Failed to make direct connection to remote desktop",
+                "{reason}"
+            );
+            let chain: Vec<String> = err.chain().map(|layer| layer.to_string()).collect();
+            assert!(
+                chain.iter().any(|layer| layer == reason),
+                "underlying reason missing from source chain for {reason}: {chain:?}"
+            );
+            let err = failure::tag_stage(failure::ConnectionFailureStage::Transport, err);
+            let classified = failure::classify_anyhow(&err);
+            assert_eq!(classified, expected, "{reason}");
+            assert_eq!(
+                failure::failure_allows_fallback(classified),
+                fallbackable,
+                "{reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn negotiate_recv_reports_timeout_without_response() {
+        let addr = mock_hbbs(|s| async move {
+            let _keep_open = s;
+            sleep(Duration::from_secs(2)).await;
+        })
+        .await;
+        let mut stream = connect_mock(addr).await;
+        let outcome = get_next_nonkeyexchange_msg_detailed(&mut stream, Some(50)).await;
+        assert!(
+            matches!(outcome, RendezvousRecvOutcome::Timeout),
+            "{outcome:?}"
+        );
+        // The legacy helper keeps its Option-returning shape.
+        assert!(get_next_nonkeyexchange_msg(&mut stream, Some(30))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn negotiate_recv_reports_peer_closed_before_response() {
+        let addr = mock_hbbs(|s| async move { drop(s) }).await;
+        let mut stream = connect_mock(addr).await;
+        let outcome = get_next_nonkeyexchange_msg_detailed(&mut stream, Some(1_000)).await;
+        assert!(
+            matches!(outcome, RendezvousRecvOutcome::Closed),
+            "{outcome:?}"
+        );
+        assert!(get_next_nonkeyexchange_msg(&mut stream, Some(100))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn negotiate_recv_delivers_explicit_offline_failure() {
+        let addr = mock_hbbs(|mut s| async move {
+            let mut msg = RendezvousMessage::new();
+            msg.set_punch_hole_response(PunchHoleResponse {
+                failure: EnumOrUnknown::new(punch_hole_response::Failure::OFFLINE),
+                ..Default::default()
+            });
+            s.send(&msg).await.unwrap();
+            sleep(Duration::from_millis(100)).await;
+        })
+        .await;
+        let mut stream = connect_mock(addr).await;
+        let outcome = get_next_nonkeyexchange_msg_detailed(&mut stream, Some(1_000)).await;
+        let RendezvousRecvOutcome::Message(msg) = outcome else {
+            panic!("expected PunchHoleResponse, got {outcome:?}");
+        };
+        let Some(rendezvous_message::Union::PunchHoleResponse(ph)) = msg.union else {
+            panic!("expected PunchHoleResponse");
+        };
+        assert!(ph.socket_addr.is_empty());
+        assert_eq!(
+            ph.failure.enum_value(),
+            Ok(punch_hole_response::Failure::OFFLINE)
+        );
+    }
+
+    #[tokio::test]
+    async fn negotiate_recv_parses_relay_response_with_ipv6_socket_addr() {
+        let ipv6 = "[::1]:21118".parse::<SocketAddr>().unwrap();
+        let encoded_v6 = AddrMangle::encode(ipv6);
+        let addr = mock_hbbs(move |mut s| async move {
+            let mut msg = RendezvousMessage::new();
+            msg.set_relay_response(RelayResponse {
+                socket_addr_v6: encoded_v6.into(),
+                relay_server: "127.0.0.1".to_owned(),
+                ..Default::default()
+            });
+            s.send(&msg).await.unwrap();
+            sleep(Duration::from_millis(100)).await;
+        })
+        .await;
+        let mut stream = connect_mock(addr).await;
+        let outcome = get_next_nonkeyexchange_msg_detailed(&mut stream, Some(1_000)).await;
+        let RendezvousRecvOutcome::Message(msg) = outcome else {
+            panic!("expected RelayResponse, got {outcome:?}");
+        };
+        let Some(rendezvous_message::Union::RelayResponse(rr)) = msg.union else {
+            panic!("expected RelayResponse");
+        };
+        assert_eq!(AddrMangle::decode(&rr.socket_addr_v6), ipv6);
+        assert_eq!(rr.relay_server, "127.0.0.1");
     }
 }

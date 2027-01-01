@@ -1855,6 +1855,84 @@ void main() {
       expect(harness.active, 1);
       expect(plan.completeClose(now: t0), isNull);
     });
+
+    test('retryable failures wait for close before advancing through plan', () {
+      for (final reason in [
+        'rendezvous_failed',
+        'refused',
+        'dial_timeout',
+        'connect_timeout',
+      ]) {
+        final plan = IosChannelFallbackPlan<String>(
+          candidates: const ['lan', 'id'],
+          clock: () => t0,
+        );
+        expect(plan.start(now: t0), 'lan');
+        final decision = plan.onFailure(round: 1, reason: reason, now: t0);
+        expect(decision.shouldClosePrevious, isTrue, reason: reason);
+        expect(decision.phase, IosChannelFallbackPhase.closingPrevious,
+            reason: reason);
+        expect(plan.currentCandidate, 'lan', reason: reason);
+        expect(decision.nextCandidate, 'id', reason: reason);
+        expect(plan.completeClose(now: t0), 'id', reason: reason);
+        expect(plan.currentCandidate, 'id', reason: reason);
+      }
+    });
+
+    test('exhausted plan reports the last failure reason', () {
+      final plan = IosChannelFallbackPlan<String>(
+        candidates: const ['lan', 'id'],
+        clock: () => t0,
+      );
+      plan.start(now: t0);
+      final first = plan.onFailure(
+        round: 1,
+        reason: 'rendezvous_failed',
+        now: t0,
+      );
+      expect(first.reason, IosChannelFailureReason.rendezvousFailed);
+      expect(first.shouldClosePrevious, isTrue);
+      expect(plan.completeClose(now: t0), 'id');
+      final last = plan.onFailure(round: 1, reason: 'refused', now: t0);
+      expect(last.shouldClosePrevious, isFalse);
+      expect(last.phase, IosChannelFallbackPhase.exhausted);
+      expect(last.reason, IosChannelFailureReason.refused);
+      expect(plan.lastReason, IosChannelFailureReason.refused);
+      expect(plan.completeClose(now: t0), isNull);
+    });
+
+    test('manual single-candidate plan and key_mismatch never fall back', () {
+      final manual = IosChannelFallbackPlan<String>(
+        candidates: const ['lan'],
+        autoFallback: false,
+        clock: () => t0,
+      );
+      manual.start(now: t0);
+      final manualDecision = manual.onFailure(
+        round: 1,
+        reason: 'rendezvous_failed',
+        now: t0,
+      );
+      expect(manualDecision.shouldClosePrevious, isFalse);
+      expect(manualDecision.phase, IosChannelFallbackPhase.exhausted);
+      expect(manual.completeClose(now: t0), isNull);
+      expect(manual.requestManualNext(now: t0), isFalse);
+
+      final security = IosChannelFallbackPlan<String>(
+        candidates: const ['lan', 'id'],
+        clock: () => t0,
+      );
+      security.start(now: t0);
+      final securityDecision = security.onFailure(
+        round: 1,
+        reason: 'key_mismatch',
+        now: t0,
+      );
+      expect(securityDecision.shouldClosePrevious, isFalse);
+      expect(securityDecision.phase, IosChannelFallbackPhase.stopped);
+      expect(security.completeClose(now: t0), isNull);
+      expect(security.requestManualNext(now: t0), isFalse);
+    });
   });
 }
 
@@ -2076,6 +2154,70 @@ void _coordinatorTests() {
     expect(harness.pushed[1].password, 'pw-id',
         reason: 'each candidate must resolve its own credentials');
     expect(harness.pushed[1].isSharedPassword, isTrue);
+  });
+
+  _coordTest(
+      'current-round rendezvous, refused and direct timeout wait for I/O close before the next channel',
+      (tester) async {
+    for (final reason in [
+      'rendezvous_failed',
+      'refused',
+      'dial_timeout',
+      'connect_timeout',
+    ]) {
+      final harness = _IosFallbackCoordinatorHarness(coordinator);
+      await harness.install();
+      final navigator = await _pumpTestNavigator(tester);
+      await coordinator.begin(
+        navigator: navigator,
+        hostPlan: _testPlan([
+          _testCandidate('192.168.1.20'),
+          _testCandidate('1335010209', kind: HostChannelKind.id),
+        ]),
+      );
+      expect(harness.pushed, hasLength(1), reason: reason);
+      final first = harness.pushed.single;
+      harness.startPage(first);
+
+      expect(
+        harness.fail(first, reason: reason),
+        IosChannelFallbackEventAction.consume,
+        reason: reason,
+      );
+      first.token.settleFromPage();
+      await tester.pump();
+      expect(harness.pushed, hasLength(1),
+          reason: '$reason must wait for old session I/O exit');
+
+      notifyIosMobileSessionIoClosed(first.sessionId,
+          sessionGeneration: first.generation);
+      await tester.pump();
+      expect(harness.pushed, hasLength(2), reason: reason);
+      expect(harness.pushed[1].remoteId, '1335010209', reason: reason);
+    }
+  });
+
+  _coordTest('key_mismatch never advances to the next channel', (tester) async {
+    final harness = _IosFallbackCoordinatorHarness(coordinator);
+    await harness.install();
+    final navigator = await _pumpTestNavigator(tester);
+    await coordinator.begin(
+      navigator: navigator,
+      hostPlan: _testPlan([
+        _testCandidate('192.168.1.20'),
+        _testCandidate('1335010209', kind: HostChannelKind.id),
+      ]),
+    );
+    final first = harness.pushed.single;
+    harness.startPage(first);
+    expect(harness.fail(first, reason: 'key_mismatch'),
+        IosChannelFallbackEventAction.ignore);
+    first.token.settleFromPage();
+    notifyIosMobileSessionIoClosed(first.sessionId,
+        sessionGeneration: first.generation);
+    await tester.pump();
+    expect(harness.pushed, hasLength(1));
+    expect(coordinator.isActive, isFalse);
   });
 
   _coordTest('a thrown session close aborts the plan instead of switching',

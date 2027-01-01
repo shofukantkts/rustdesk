@@ -2221,6 +2221,40 @@ pub async fn get_next_nonkeyexchange_msg(
     None
 }
 
+/// Result of reading the next non-key-exchange rendezvous message, keeping
+/// apart the outcomes the legacy helper collapsed into `None`.
+#[derive(Debug)]
+pub enum RendezvousRecvOutcome {
+    Message(RendezvousMessage),
+    Timeout,
+    Closed,
+    ReadError(String),
+    ParseError(String),
+    KeyExchangeOnly,
+}
+
+pub async fn get_next_nonkeyexchange_msg_detailed(
+    conn: &mut Stream,
+    timeout: Option<u64>,
+) -> RendezvousRecvOutcome {
+    let timeout = timeout.unwrap_or(READ_TIMEOUT);
+    for _ in 0..2 {
+        match tokio::time::timeout(Duration::from_millis(timeout), conn.next()).await {
+            Err(_) => return RendezvousRecvOutcome::Timeout,
+            Ok(None) => return RendezvousRecvOutcome::Closed,
+            Ok(Some(Err(e))) => return RendezvousRecvOutcome::ReadError(e.to_string()),
+            Ok(Some(Ok(bytes))) => match RendezvousMessage::parse_from_bytes(&bytes) {
+                Ok(msg_in) => match &msg_in.union {
+                    Some(rendezvous_message::Union::KeyExchange(_)) => continue,
+                    _ => return RendezvousRecvOutcome::Message(msg_in),
+                },
+                Err(e) => return RendezvousRecvOutcome::ParseError(e.to_string()),
+            },
+        }
+    }
+    RendezvousRecvOutcome::KeyExchangeOnly
+}
+
 #[cfg(all(target_os = "windows", not(target_pointer_width = "64")))]
 pub fn check_process(arg: &str, same_session_id: bool) -> bool {
     let mut path = std::env::current_exe().unwrap_or_default();
