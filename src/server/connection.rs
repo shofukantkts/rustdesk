@@ -298,6 +298,20 @@ pub struct SessionKey {
     session_id: u64,
 }
 
+impl SessionKey {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn display_scale_key(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.peer_id.len(),
+            self.peer_id,
+            self.name.len(),
+            self.name,
+            self.session_id
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Session {
     last_recv_time: Arc<Mutex<Instant>>,
@@ -2058,6 +2072,82 @@ impl Connection<'_> {
         if !self.check_trusted_device().await {
             return false;
         }
+        #[cfg(target_os = "linux")]
+        let remote_registration_guard = if self.is_remote() {
+            let guard = if let Some(guard) =
+                crate::server::display_scale_latch::try_acquire_remote_registration()
+            {
+                guard
+            } else {
+                let deadline = crate::server::display_scale_latch::remote_register_deadline();
+                let _retry_slot =
+                    match crate::server::display_scale_latch::acquire_remote_retry_slot(deadline)
+                        .await
+                    {
+                        Ok(slot) => slot,
+                        Err(err) => {
+                            self.send_login_error_before_close(err).await;
+                            return false;
+                        }
+                    };
+                loop {
+                    let waited =
+                        match crate::server::display_scale_latch::acquire_remote_registration(
+                            deadline,
+                        )
+                        .await
+                        {
+                            Ok(guard) => guard,
+                            Err(err) => {
+                                self.send_login_error_before_close(err).await;
+                                return false;
+                            }
+                        };
+                    drop(waited);
+                    let trusted_ok = match hbb_common::tokio::time::timeout_at(
+                        deadline,
+                        self.check_trusted_device(),
+                    )
+                    .await
+                    {
+                        Ok(ok) => ok,
+                        Err(_) => {
+                            self.send_login_error_before_close(
+                                crate::server::display_scale_latch::REMOTE_REGISTER_PENDING_ERR,
+                            )
+                            .await;
+                            return false;
+                        }
+                    };
+                    if !trusted_ok {
+                        return false;
+                    }
+                    if let Some(guard) =
+                        crate::server::display_scale_latch::try_acquire_remote_registration()
+                    {
+                        if hbb_common::tokio::time::Instant::now() >= deadline {
+                            drop(guard);
+                            self.send_login_error_before_close(
+                                crate::server::display_scale_latch::REMOTE_REGISTER_PENDING_ERR,
+                            )
+                            .await;
+                            return false;
+                        }
+                        break guard;
+                    }
+                    if hbb_common::tokio::time::Instant::now() >= deadline {
+                        self.send_login_error_before_close(
+                            crate::server::display_scale_latch::REMOTE_REGISTER_PENDING_ERR,
+                        )
+                        .await;
+                        return false;
+                    }
+                }
+            };
+            Some(guard)
+        } else {
+            None
+        };
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
         self.unauthorized_id = None;
@@ -2085,6 +2175,8 @@ impl Connection<'_> {
             self.session_key(),
             self.tx_from_authed.clone(),
             self.lr.clone(),
+            #[cfg(target_os = "linux")]
+            remote_registration_guard,
         ));
         self.session_last_recv_time = SESSIONS
             .lock()
@@ -2131,6 +2223,14 @@ impl Connection<'_> {
         {
             if crate::platform::current_is_wayland() {
                 platform_additions.insert("is_wayland".into(), json!(true));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.authed_conn_type() == Some(AuthConnType::Remote) && !self.view_camera {
+            let presets =
+                crate::platform::linux::display_scale::advertised_presets_async().await;
+            if !presets.is_empty() {
+                platform_additions.insert("remote_display_scale_presets".into(), json!(presets));
             }
         }
         #[cfg(target_os = "windows")]
@@ -4310,6 +4410,10 @@ impl Connection<'_> {
                             }
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    Some(misc::Union::RemoteDisplayScalePercent(percent)) => {
+                        self.handle_remote_display_scale(percent).await;
+                    }
                     _ => {}
                 },
                 Some(message::Union::AudioFrame(frame)) => {
@@ -5065,6 +5169,41 @@ impl Connection<'_> {
             self.turn_on_privacy(t.impl_key).await;
         } else {
             self.turn_off_privacy(t.impl_key).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn handle_remote_display_scale(&mut self, percent: u32) {
+        use crate::platform::linux::display_scale;
+
+        if self.authed_conn_type() != Some(AuthConnType::Remote)
+            || self.view_camera
+            || !self.keyboard
+        {
+            return;
+        }
+        if percent > 0
+            && (!self.peer_keyboard_enabled() || !display_scale::PRESETS.contains(&percent))
+        {
+            return;
+        }
+        let session_key = Some(self.session_key().display_scale_key());
+        if let Err(err) = display_scale::apply_request(self.inner.id(), session_key, percent).await {
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(5),
+                warn,
+                "Remote display scale request failed: {err}"
+            );
+            let mut msg_out = Message::new();
+            let res = MessageBox {
+                msgtype: "custom-nook-nocancel-hasclose".to_owned(),
+                title: "Display scale".to_owned(),
+                text: format!("Failed to change the display scale: {err}"),
+                link: "".to_owned(),
+                ..Default::default()
+            };
+            msg_out.set_message_box(res);
+            self.send(msg_out).await;
         }
     }
 
@@ -6540,6 +6679,9 @@ impl Connection<'_> {
             Some(misc::Union::MessageQuery(_)) => "misc.message_query",
             Some(misc::Union::FollowCurrentDisplay(_)) => "misc.follow_current_display",
             Some(misc::Union::SwitchSidesRequest(_)) => "misc.switch_sides_request",
+            Some(misc::Union::RemoteDisplayScalePercent(_)) => {
+                "misc.remote_display_scale_percent"
+            }
             Some(_) => "misc.other",
             None => "misc.empty",
         }
@@ -7254,17 +7396,32 @@ mod raii {
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
+            #[cfg(target_os = "linux")] remote_registration_guard: Option<
+                hbb_common::tokio::sync::OwnedMutexGuard<()>,
+            >,
         ) -> Self {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
                 && lr.my_platform == hbb_common::whoami::Platform::Windows.to_string();
-            AUTHED_CONNS.lock().unwrap().push(AuthedConn {
+            let conn = AuthedConn {
                 conn_id,
                 conn_type,
                 session_key,
                 sender,
                 printer,
-            });
+            };
+            #[cfg(target_os = "linux")]
+            {
+                let mut conns = AUTHED_CONNS.lock().unwrap();
+                conns.push(conn);
+                if remote_registration_guard.is_some() {
+                    crate::server::display_scale_latch::bump_generation();
+                }
+                drop(conns);
+                drop(remote_registration_guard);
+            }
+            #[cfg(not(target_os = "linux"))]
+            AUTHED_CONNS.lock().unwrap().push(conn);
             Self::check_wake_lock();
             use std::sync::Once;
             static _ONCE: Once = Once::new();
@@ -7416,6 +7573,10 @@ mod raii {
                 }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();
+                #[cfg(target_os = "linux")]
+                if self.1 == AuthConnType::Remote {
+                    crate::platform::linux::display_scale::schedule_restore_if_idle();
+                }
                 #[cfg(windows)]
                 let _ = virtual_display_manager::reset_all();
                 #[cfg(target_os = "linux")]

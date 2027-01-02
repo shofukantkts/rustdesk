@@ -3,6 +3,7 @@ use crate::server::uinput::session as uinput_session;
 use desktop::Desktop;
 pub use base::platform::linux::*;
 
+pub(crate) mod display_scale;
 pub(crate) mod terminal;
 
 #[cfg(feature = "drm")]

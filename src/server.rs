@@ -74,6 +74,112 @@ mod connection;
 mod login_failure_check;
 pub(crate) mod port_forward_mux;
 pub mod display_service;
+
+#[cfg(target_os = "linux")]
+pub(crate) mod display_scale_latch {
+    use super::connection::{AuthConnType, AUTHED_CONNS};
+    use hbb_common::tokio::{
+        sync::{Mutex, OwnedMutexGuard},
+        time::{timeout_at, Instant},
+    };
+    use std::{
+        sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc, OnceLock,
+        },
+        time::Duration,
+    };
+
+    const REMOTE_REGISTER_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
+    pub(crate) const REMOTE_REGISTER_PENDING_ERR: &str =
+        "Display scale change is still pending; please retry shortly.";
+
+    static COMMIT_GATE: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
+    static REMOTE_RETRY_QUEUE: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
+    static REMOTE_GENERATION: AtomicU64 = AtomicU64::new(0);
+    static UNRESOLVED_NO_REPLY: AtomicBool = AtomicBool::new(false);
+
+    fn commit_gate() -> &'static Arc<Mutex<()>> {
+        COMMIT_GATE.get_or_init(|| Arc::new(Mutex::new(())))
+    }
+
+    fn retry_queue() -> &'static Arc<Mutex<()>> {
+        REMOTE_RETRY_QUEUE.get_or_init(|| Arc::new(Mutex::new(())))
+    }
+
+    pub(crate) fn blocking_acquire_commit() -> OwnedMutexGuard<()> {
+        Arc::clone(commit_gate()).blocking_lock_owned()
+    }
+
+    pub(crate) fn set_unresolved_no_reply(unresolved: bool) {
+        UNRESOLVED_NO_REPLY.store(unresolved, Ordering::SeqCst);
+    }
+
+    pub(crate) fn has_unresolved_no_reply() -> bool {
+        UNRESOLVED_NO_REPLY.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn remote_register_deadline() -> Instant {
+        Instant::now() + REMOTE_REGISTER_WAIT_TIMEOUT
+    }
+
+    pub(crate) fn try_acquire_remote_registration() -> Option<OwnedMutexGuard<()>> {
+        Arc::clone(commit_gate()).try_lock_owned().ok()
+    }
+
+    pub(crate) async fn acquire_remote_registration(
+        deadline: Instant,
+    ) -> Result<OwnedMutexGuard<()>, String> {
+        if has_unresolved_no_reply() {
+            crate::platform::linux::display_scale::request_pending_recheck();
+        }
+        timeout_at(deadline, Arc::clone(commit_gate()).lock_owned())
+            .await
+            .map_err(|_| REMOTE_REGISTER_PENDING_ERR.to_owned())
+    }
+
+    pub(crate) async fn acquire_remote_retry_slot(
+        deadline: Instant,
+    ) -> Result<OwnedMutexGuard<()>, String> {
+        timeout_at(deadline, Arc::clone(retry_queue()).lock_owned())
+            .await
+            .map_err(|_| REMOTE_REGISTER_PENDING_ERR.to_owned())
+    }
+
+    pub(crate) fn bump_generation() {
+        REMOTE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn current_generation() -> u64 {
+        REMOTE_GENERATION.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn has_active_remote() -> bool {
+        AUTHED_CONNS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .any(|conn| conn.conn_type == AuthConnType::Remote)
+    }
+
+    pub(crate) fn is_stale_connection(conn_id: i32, session_key: Option<&str>) -> bool {
+        let Some(session_key) = session_key else {
+            return false;
+        };
+        if session_key.is_empty() {
+            return false;
+        }
+        AUTHED_CONNS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .any(|conn| {
+                conn.conn_id > conn_id
+                    && conn.conn_type == AuthConnType::Remote
+                    && conn.session_key.display_scale_key() == session_key
+            })
+    }
+}
 #[cfg(windows)]
 pub mod portable_service;
 mod service;
@@ -738,6 +844,8 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         crate::platform::try_kill_broker();
         #[cfg(feature = "hwcodec")]
         scrap::hwcodec::start_check_process();
+        #[cfg(target_os = "linux")]
+        crate::platform::linux::display_scale::startup_recover_if_needed();
         crate::RendezvousMediator::start_all().await;
     } else {
         match crate::ipc::connect(1000, "").await {
