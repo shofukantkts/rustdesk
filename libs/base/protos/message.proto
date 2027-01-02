@@ -856,6 +856,7 @@ message Misc {
     DisplayResolution change_display_resolution = 36;
     MessageQuery message_query = 37;
     int32 follow_current_display = 38;
+    uint32 remote_display_scale_percent = 40;
   }
 }
 

@@ -37,6 +37,108 @@ fn is_reconnect_control_msgbox(msgtype: &str, title: &str) -> bool {
     ) || (msgtype == "error" && title == "Connection Error")
 }
 
+#[cfg(any(target_os = "ios", test))]
+pub(crate) const REMOTE_DISPLAY_SCALE_PRESETS: &[u32] = &[100, 125, 150, 175, 200];
+#[cfg(any(target_os = "ios", test))]
+pub(crate) const REMOTE_DISPLAY_SCALE_PLATFORM_KEY: &str = "remote_display_scale_presets";
+
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn parse_remote_display_scale_presets(platform_additions: &str) -> Vec<u32> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(platform_additions) else {
+        return Vec::new();
+    };
+    let Some(values) = root
+        .as_object()
+        .and_then(|obj| obj.get(REMOTE_DISPLAY_SCALE_PLATFORM_KEY))
+        .and_then(|value| value.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut presets = Vec::new();
+    for value in values {
+        if let Some(raw) = value.as_u64() {
+            if let Some(preset) = REMOTE_DISPLAY_SCALE_PRESETS
+                .iter()
+                .copied()
+                .find(|preset| *preset as u64 == raw)
+            {
+                presets.push(preset);
+            }
+        }
+    }
+    presets.sort_unstable();
+    presets.dedup();
+    presets
+}
+
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn parse_auto_remote_display_scale_pref(raw: &str) -> Option<(bool, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "inherit" {
+        return None;
+    }
+    let mut parts = trimmed.split(':');
+    let mode = parts.next()?;
+    let percent_text = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let enabled = match mode {
+        "on" => true,
+        "off" => false,
+        _ => return None,
+    };
+    if percent_text.is_empty() || !percent_text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let percent = percent_text.parse::<u32>().ok()?;
+    if !REMOTE_DISPLAY_SCALE_PRESETS.contains(&percent) {
+        return None;
+    }
+    Some((enabled, percent))
+}
+
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn resolve_auto_remote_display_scale_target(
+    peer_pref: &str,
+    local_pref: &str,
+    supported_presets: &[u32],
+    is_default_conn: bool,
+    keyboard_enabled: bool,
+    view_only: bool,
+) -> Option<u32> {
+    if !is_default_conn || supported_presets.is_empty() || !keyboard_enabled {
+        return None;
+    }
+    let (enabled, percent) = parse_auto_remote_display_scale_pref(peer_pref)
+        .or_else(|| parse_auto_remote_display_scale_pref(local_pref))
+        .unwrap_or((false, 150));
+    if !enabled {
+        return Some(0);
+    }
+    if view_only {
+        return None;
+    }
+    if supported_presets.contains(&percent) {
+        Some(percent)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_display_scale_msgbox(msgtype: &str, title: &str) -> bool {
+    msgtype == "custom-nook-nocancel-hasclose" && title == "Display scale"
+}
+
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn build_remote_display_scale_msg(percent: u32) -> Message {
+    let mut misc = Misc::new();
+    misc.set_remote_display_scale_percent(percent);
+    let mut msg = Message::new();
+    msg.set_misc(misc);
+    msg
+}
+
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -107,6 +209,10 @@ pub struct Remote<T: InvokeUiSession> {
     video_format: CodecFormat,
     elevation_requested: bool,
     peer_info: ParsedPeerInfo,
+    #[cfg(target_os = "ios")]
+    peer_info_received: bool,
+    #[cfg(target_os = "ios")]
+    last_sent_remote_display_scale: Option<u32>,
     video_threads: HashMap<usize, VideoThread>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
@@ -163,6 +269,8 @@ struct ParsedPeerInfo {
     idd_impl: String,
     support_view_camera: bool,
     support_terminal: bool,
+    #[cfg(target_os = "ios")]
+    remote_display_scale_presets: Vec<u32>,
 }
 
 impl ParsedPeerInfo {
@@ -207,6 +315,10 @@ impl<T: InvokeUiSession> Remote<T> {
             voice_call_request_timestamp: None,
             elevation_requested: false,
             peer_info: Default::default(),
+            #[cfg(target_os = "ios")]
+            peer_info_received: false,
+            #[cfg(target_os = "ios")]
+            last_sent_remote_display_scale: None,
             video_threads: Default::default(),
             chroma: Default::default(),
             last_record_state: false,
@@ -221,6 +333,46 @@ impl<T: InvokeUiSession> Remote<T> {
         self.handler.is_round_current(self.round)
     }
 
+    #[cfg(target_os = "ios")]
+    async fn maybe_send_remote_display_scale(&mut self, peer: &mut Stream, force: bool) {
+        if !self.is_round_current() || !self.peer_info_received || !self.handler.is_default() {
+            return;
+        }
+        let peer_pref = self
+            .handler
+            .get_option(keys::OPTION_AUTO_REMOTE_DISPLAY_SCALE.to_owned());
+        let local_pref = config::LocalConfig::get_option(keys::OPTION_AUTO_REMOTE_DISPLAY_SCALE);
+        let keyboard_enabled = *self.handler.server_keyboard_enabled.read().unwrap();
+        let view_only = self.handler.lc.read().unwrap().view_only.v;
+        let Some(percent) = resolve_auto_remote_display_scale_target(
+            &peer_pref,
+            &local_pref,
+            &self.peer_info.remote_display_scale_presets,
+            self.handler.is_default(),
+            keyboard_enabled,
+            view_only,
+        ) else {
+            return;
+        };
+        if !force && self.last_sent_remote_display_scale == Some(percent) {
+            return;
+        }
+        if !self.is_round_current() {
+            return;
+        }
+        let msg = build_remote_display_scale_msg(percent);
+        if let Err(err) = peer.send(&msg).await {
+            log::warn!(
+                "Failed to send remote display scale {}% for peer {}: {}",
+                percent,
+                self.handler.get_id(),
+                err
+            );
+        } else {
+            self.last_sent_remote_display_scale = Some(percent);
+        }
+    }
+
     fn forward_msgbox(&self, msgbox: MessageBox) {
         let mut link = msgbox.link;
         if let Some(v) = config::HELPER_URL.get(&link as &str) {
@@ -229,7 +381,9 @@ impl<T: InvokeUiSession> Remote<T> {
             log::warn!("Message box ignore link {} for security", &link);
             link = "".to_string();
         }
-        if is_reconnect_control_msgbox(&msgbox.msgtype, &msgbox.title) {
+        if is_reconnect_control_msgbox(&msgbox.msgtype, &msgbox.title)
+            || is_display_scale_msgbox(&msgbox.msgtype, &msgbox.title)
+        {
             self.handler.msgbox_with_failure_for_round(
                 self.round,
                 &msgbox.msgtype,
@@ -1474,6 +1628,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 });
                 allow_err!(peer.send(&msg).await);
             }
+            #[cfg(target_os = "ios")]
+            Data::SyncRemoteDisplayScale(force) => {
+                self.maybe_send_remote_display_scale(peer, force).await;
+            }
             _ => {}
         }
         true
@@ -1992,7 +2150,26 @@ impl<T: InvokeUiSession> Remote<T> {
                                 return false;
                             }
                         }
+                        #[cfg(target_os = "ios")]
+                        let has_displays = !pi.displays.is_empty();
+                        #[cfg(target_os = "ios")]
+                        if self.handler.is_default() && has_displays {
+                            if !self.peer_info.remote_display_scale_presets.is_empty() {
+                                let kb_enabled =
+                                    *self.handler.server_keyboard_enabled.read().unwrap();
+                                self.handler.set_permission_with_round(
+                                    self.round,
+                                    "keyboard",
+                                    kb_enabled,
+                                );
+                            }
+                        }
                         self.handler.handle_peer_info_for_round(self.round, pi);
+                        #[cfg(target_os = "ios")]
+                        if self.handler.is_default() && has_displays {
+                            self.peer_info_received = true;
+                            self.sender.send(Data::SyncRemoteDisplayScale(false)).ok();
+                        }
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
@@ -2493,6 +2670,14 @@ impl<T: InvokeUiSession> Remote<T> {
                                 crate::flutter::update_file_clipboard_required();
                                 self.handler
                                     .set_permission_with_round(self.round, "keyboard", p.enabled);
+                                #[cfg(target_os = "ios")]
+                                if p.enabled {
+                                    if self.peer_info_received {
+                                        self.sender.send(Data::SyncRemoteDisplayScale(false)).ok();
+                                    }
+                                } else {
+                                    self.last_sent_remote_display_scale = None;
+                                }
                             }
                             Ok(Permission::Clipboard) => {
                                 *self.handler.server_clipboard_enabled.write().unwrap() = p.enabled;
@@ -2814,6 +2999,12 @@ impl<T: InvokeUiSession> Remote<T> {
 
     fn set_peer_info(&mut self, pi: &PeerInfo) {
         self.peer_info.platform = pi.platform.clone();
+        #[cfg(target_os = "ios")]
+        {
+            self.peer_info.remote_display_scale_presets.clear();
+            self.peer_info.remote_display_scale_presets =
+                parse_remote_display_scale_presets(&pi.platform_additions);
+        }
 
         // Check features field for terminal support
         if let Some(features) = pi.features.as_ref() {
@@ -3892,6 +4083,253 @@ mod tests {
         assert!(matches!(
             receiver.recv().await,
             Some(Data::ResetDecoder(Some(2)))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod remote_display_scale_tests {
+    use super::*;
+
+    fn encode_message(msg: &Message) -> Vec<u8> {
+        <Message as hbb_common::protobuf::Message>::write_to_bytes(msg)
+            .expect("encode protobuf message")
+    }
+
+    fn decode_message(data: &[u8]) -> Message {
+        <Message as hbb_common::protobuf::Message>::parse_from_bytes(data)
+            .expect("decode protobuf message")
+    }
+
+    #[test]
+    fn remote_display_scale_proto_round_trips_zero_and_nonzero() {
+        for percent in [0u32, 150u32] {
+            let encoded = encode_message(&build_remote_display_scale_msg(percent));
+            let decoded = decode_message(&encoded);
+            let Some(message::Union::Misc(misc)) = decoded.union else {
+                panic!("expected misc message");
+            };
+            assert!(misc.has_remote_display_scale_percent());
+            assert_eq!(misc.remote_display_scale_percent(), percent);
+            assert!(matches!(
+                &misc.union,
+                Some(misc::Union::RemoteDisplayScalePercent(value)) if *value == percent
+            ));
+        }
+    }
+
+    #[test]
+    fn parse_remote_display_scale_presets_accepts_supported_integers() {
+        assert_eq!(
+            parse_remote_display_scale_presets(
+                r#"{"remote_display_scale_presets":[150,100]}"#
+            ),
+            vec![100, 150]
+        );
+        assert_eq!(
+            parse_remote_display_scale_presets(
+                r#"{"remote_display_scale_presets":[200,125,200,100,175,150]}"#
+            ),
+            vec![100, 125, 150, 175, 200]
+        );
+        assert!(parse_remote_display_scale_presets("{}").is_empty());
+        assert!(parse_remote_display_scale_presets("not json").is_empty());
+        assert!(parse_remote_display_scale_presets("[]").is_empty());
+        assert!(parse_remote_display_scale_presets(
+            r#"{"remote_display_scale_presets":"150"}"#
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn parse_remote_display_scale_presets_rejects_invalid_values() {
+        let parsed = parse_remote_display_scale_presets(
+            r#"{"remote_display_scale_presets":["150",150.0,150.5,true,-150,123,175,100,null]}"#,
+        );
+        assert_eq!(parsed, vec![100, 175]);
+    }
+
+    #[test]
+    fn parse_auto_remote_display_scale_pref_accepts_valid_presets() {
+        assert_eq!(
+            parse_auto_remote_display_scale_pref("on:150"),
+            Some((true, 150))
+        );
+        assert_eq!(
+            parse_auto_remote_display_scale_pref(" off:125 "),
+            Some((false, 125))
+        );
+    }
+
+    #[test]
+    fn parse_auto_remote_display_scale_pref_rejects_invalid_values() {
+        for raw in [
+            "",
+            "   ",
+            "inherit",
+            " inherit ",
+            "on",
+            "on:",
+            ":150",
+            "on:150:1",
+            "maybe:150",
+            "ON:150",
+            "on:-150",
+            "on:+150",
+            "on:150.0",
+            "on:123",
+            "on: 150",
+        ] {
+            assert_eq!(
+                parse_auto_remote_display_scale_pref(raw),
+                None,
+                "expected {:?} to be rejected",
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_auto_remote_display_scale_target_requires_capability_and_permission() {
+        assert_eq!(
+            resolve_auto_remote_display_scale_target(
+                "on:150",
+                "",
+                &[],
+                true,
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_auto_remote_display_scale_target(
+                "on:150",
+                "",
+                &[150],
+                false,
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_auto_remote_display_scale_target(
+                "on:150",
+                "",
+                &[150],
+                true,
+                false,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_auto_remote_display_scale_target_handles_view_only_and_disabled() {
+        assert_eq!(
+            resolve_auto_remote_display_scale_target(
+                "on:150",
+                "",
+                &[150],
+                true,
+                true,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_auto_remote_display_scale_target(
+                "off:150",
+                "",
+                &[150],
+                true,
+                true,
+                true
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_auto_remote_display_scale_target(
+                "off:150",
+                "",
+                &[150],
+                true,
+                true,
+                false
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn resolve_auto_remote_display_scale_target_prefers_peer_then_local() {
+        assert_eq!(
+            resolve_auto_remote_display_scale_target(
+                "on:125",
+                "off:150",
+                &[100, 125, 150],
+                true,
+                true,
+                false
+            ),
+            Some(125)
+        );
+        for peer_pref in ["inherit", "", "invalid"] {
+            assert_eq!(
+                resolve_auto_remote_display_scale_target(
+                    peer_pref,
+                    "on:175",
+                    &[100, 175],
+                    true,
+                    true,
+                    false
+                ),
+                Some(175)
+            );
+        }
+        assert_eq!(
+            resolve_auto_remote_display_scale_target(
+                "on:200",
+                "",
+                &[100, 150],
+                true,
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_auto_remote_display_scale_target(
+                "",
+                "invalid",
+                &[100, 150],
+                true,
+                true,
+                false
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn display_scale_msgbox_matches_exact_type_and_title() {
+        assert!(is_display_scale_msgbox(
+            "custom-nook-nocancel-hasclose",
+            "Display scale"
+        ));
+        assert!(!is_display_scale_msgbox(
+            "custom-nook-nocancel-hasclose",
+            "Other"
+        ));
+        assert!(!is_display_scale_msgbox(
+            "custom-nook-nocancel",
+            "Display scale"
+        ));
+        assert!(!is_display_scale_msgbox(
+            "custom-nook-nocancel-hasclose",
+            "display scale"
         ));
     }
 }

@@ -18,6 +18,7 @@ import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
+import 'package:flutter_hbb/utils/remote_display_scale.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:get/get_rx/src/rx_workers/utils/debouncer.dart';
@@ -3235,6 +3236,12 @@ class IosChannelFallbackCoordinator {
       _finishRun(run);
       return;
     }
+    await GlobalRemoteDisplayScaleStore.instance.writer.idle;
+    if (!identical(_run, run) || run.plan.isFinished) return;
+    if (!navigator.mounted) {
+      _finishRun(run);
+      return;
+    }
     final credentials = run.resolveCredentials(candidate.channel.peerId);
     final push = debugPushSession ?? pushIosMobileSessionRoute;
     final handle = await push(
@@ -3723,6 +3730,14 @@ connect(BuildContext context, String id,
           ),
         );
       } else if (isIOS) {
+        if (!isFileTransfer &&
+            !isViewCamera &&
+            !isTerminal &&
+            !isTcpTunneling &&
+            !isRDP) {
+          await GlobalRemoteDisplayScaleStore.instance.writer.idle;
+          if (!context.mounted) return;
+        }
         final hostPlan = iosConnectionPlan;
         if (hostPlan != null &&
             hostPlan.isMultiChannel &&

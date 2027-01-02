@@ -419,6 +419,11 @@ impl<T: InvokeUiSession> Session<T> {
         if let Some(msg) = msg {
             self.send(Data::Message(msg));
         }
+        #[cfg(target_os = "ios")]
+        if name == "view-only" || name == base::config::keys::OPTION_VIEW_ONLY {
+            let is_view_only = self.lc.read().unwrap().view_only.v;
+            self.send(Data::SyncRemoteDisplayScale(!is_view_only));
+        }
     }
 
     pub fn toggle_privacy_mode(&self, impl_key: String, on: bool) {
@@ -690,11 +695,18 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_option(&self, k: String, mut v: String) {
+        #[cfg(target_os = "ios")]
+        let is_scale_opt = k == base::config::keys::OPTION_AUTO_REMOTE_DISPLAY_SCALE;
         let mut lc = self.lc.write().unwrap();
         if k.eq("remote_dir") {
             v = lc.get_all_remote_dir(v);
         }
         lc.set_option(k, v);
+        drop(lc);
+        #[cfg(target_os = "ios")]
+        if is_scale_opt {
+            self.send(Data::SyncRemoteDisplayScale(true));
+        }
     }
 
     #[inline]

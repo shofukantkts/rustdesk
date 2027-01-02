@@ -793,5 +793,15 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Switch windows", ""),
         ("Lock screen", ""),
         ("Combined key mode", ""),
+        ("Auto remote display scale", ""),
+        ("Default display scale", ""),
+        ("Remote display scale", ""),
+        ("Use global default", ""),
+        ("Global default", ""),
+        ("Waiting for peer display capabilities", ""),
+        ("Remote host does not support automatic display scale", ""),
+        ("Remote control permission is required to apply", ""),
+        ("Disabled while view-only mode is active", ""),
+        ("Selected scale is not supported by the current remote mode", ""),
     ].iter().cloned().collect();
 }

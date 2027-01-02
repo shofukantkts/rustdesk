@@ -6020,6 +6020,8 @@ pub enum Data {
     ResetAudio,
     RenameFile((i32, String, String, bool)),
     TakeScreenshot((i32, String)),
+    #[cfg(target_os = "ios")]
+    SyncRemoteDisplayScale(bool),
 }
 
 pub async fn confirm_insecure_connection(
