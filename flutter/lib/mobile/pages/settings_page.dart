@@ -17,6 +17,7 @@ import '../../common/widgets/login.dart';
 import '../../consts.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import '../../utils/remote_display_scale.dart';
 import '../widgets/deploy_dialog.dart';
 import '../widgets/dialog.dart';
 import '../widgets/ios_data_usage.dart';
@@ -1291,6 +1292,41 @@ class _DisplayPage extends StatefulWidget {
 
 class __DisplayPageState extends State<_DisplayPage> {
   @override
+  void initState() {
+    super.initState();
+    GlobalRemoteDisplayScaleStore.instance
+        .addListener(_onAutoRemoteDisplayScaleChanged);
+  }
+
+  @override
+  void dispose() {
+    GlobalRemoteDisplayScaleStore.instance
+        .removeListener(_onAutoRemoteDisplayScaleChanged);
+    super.dispose();
+  }
+
+  void _onAutoRemoteDisplayScaleChanged() {
+    if (mounted) setState(() {});
+  }
+
+  RemoteDisplayScalePref _currentAutoRemoteDisplayScalePref() =>
+      GlobalRemoteDisplayScaleStore.instance.current(
+          () => bind.mainGetLocalOption(key: kOptionAutoRemoteDisplayScale));
+
+  Future<void> _updateAutoRemoteDisplayScalePref(
+      RemoteDisplayScalePref next) async {
+    await GlobalRemoteDisplayScaleStore.instance.update(
+      next,
+      write: (encoded) => bind.mainSetLocalOption(
+        key: kOptionAutoRemoteDisplayScale,
+        value: encoded,
+      ),
+      readRaw: () =>
+          bind.mainGetLocalOption(key: kOptionAutoRemoteDisplayScale),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final Map codecsJson = jsonDecode(bind.mainSupportedHwdecodings());
     final h264 = codecsJson['h264'] ?? false;
@@ -1368,6 +1404,40 @@ class __DisplayPageState extends State<_DisplayPage> {
                           key: kOptionCodecPreference, value: value);
                     },
             ),
+            if (isIOS) ...[
+              SettingsTile.switchTile(
+                initialValue: _currentAutoRemoteDisplayScalePref().enabled,
+                title: Text(translate('Auto remote display scale')),
+                onToggle: (value) async {
+                  await _updateAutoRemoteDisplayScalePref(
+                    RemoteDisplayScalePref(
+                      enabled: value,
+                      percent: _currentAutoRemoteDisplayScalePref().percent,
+                    ),
+                  );
+                },
+              ),
+              _getPopupDialogRadioEntry(
+                title: 'Default display scale',
+                list: [
+                  _RadioEntry('100%', '100'),
+                  _RadioEntry('125%', '125'),
+                  _RadioEntry('150%', '150'),
+                  _RadioEntry('175%', '175'),
+                  _RadioEntry('200%', '200'),
+                ],
+                getter: () =>
+                    _currentAutoRemoteDisplayScalePref().percent.toString(),
+                asyncSetter: (value) async {
+                  await _updateAutoRemoteDisplayScalePref(
+                    RemoteDisplayScalePref(
+                      enabled: _currentAutoRemoteDisplayScalePref().enabled,
+                      percent: int.parse(value),
+                    ),
+                  );
+                },
+              ),
+            ],
           ],
         ),
         SettingsSection(

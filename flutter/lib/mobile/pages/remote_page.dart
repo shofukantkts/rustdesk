@@ -37,6 +37,7 @@ import '../../models/platform_model.dart';
 import '../../utils/image.dart';
 import '../../utils/ios_cursor_size.dart';
 import '../../utils/ios_canvas_geometry.dart';
+import '../../utils/remote_display_scale.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
 
@@ -124,6 +125,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   int? _iosAppliedThrottleFps;
   int? _iosDisplayBitrateMbps;
   int? _iosDisplayFps;
+  // `sessionGetPeerOption` is async; cache it for the live quick-action sheet.
+  String _iosRemoteDisplayScalePeerRaw = '';
+  final SerialAsyncWriter _iosRemoteDisplayScaleWriter = SerialAsyncWriter();
+  SessionID? _iosRemoteDisplayScaleSessionId;
+  int _iosRemoteDisplayScaleGeneration = 0;
   int _iosLastReconnectEpoch = 0;
   final GlobalKey<RemoteKeyboardPanelState> _iosKeyboardPanelKey =
       GlobalKey<RemoteKeyboardPanelState>();
@@ -936,6 +942,49 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     } catch (_) {}
   }
 
+  void _syncIosRemoteDisplayScaleSession() {
+    final currentSessionId = gFFI.sessionId;
+    final currentGeneration = gFFI.sessionGeneration;
+    if (_iosRemoteDisplayScaleSessionId != currentSessionId ||
+        _iosRemoteDisplayScaleGeneration != currentGeneration) {
+      _iosRemoteDisplayScaleSessionId = currentSessionId;
+      _iosRemoteDisplayScaleGeneration = currentGeneration;
+      _iosRemoteDisplayScalePeerRaw = '';
+    }
+  }
+
+  Future<void> _refreshIosRemoteDisplayScalePref() async {
+    try {
+      if (_sessionTeardownFuture != null || _iosDisposed) return;
+      _syncIosRemoteDisplayScaleSession();
+      final targetSessionId = gFFI.sessionId;
+      final targetGeneration = gFFI.sessionGeneration;
+      final startSeq = _iosRemoteDisplayScaleWriter.seq;
+      await _iosRemoteDisplayScaleWriter.idle;
+      if (!mounted ||
+          _sessionTeardownFuture != null ||
+          _iosDisposed ||
+          gFFI.sessionId != targetSessionId ||
+          gFFI.sessionGeneration != targetGeneration ||
+          _iosRemoteDisplayScaleWriter.seq != startSeq) {
+        return;
+      }
+      final value = await bind.sessionGetPeerOption(
+        sessionId: targetSessionId,
+        name: kOptionAutoRemoteDisplayScale,
+      );
+      if (!mounted ||
+          _sessionTeardownFuture != null ||
+          _iosDisposed ||
+          gFFI.sessionId != targetSessionId ||
+          gFFI.sessionGeneration != targetGeneration ||
+          _iosRemoteDisplayScaleWriter.seq != startSeq) {
+        return;
+      }
+      setState(() => _iosRemoteDisplayScalePeerRaw = value);
+    } catch (_) {}
+  }
+
   Future<void> _selectIosBitratePreset(
       int mbps, StateSetter setSheetState, BuildContext sheetContext) async {
     if (_iosDisplayBitrateMbps == mbps) return;
@@ -1103,6 +1152,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     bool ownsSession() => closingGeneration == gFFI.sessionGeneration;
     _sessionTeardownFuture = () async {
       try {
+        try {
+          await _iosRemoteDisplayScaleWriter.idle;
+        } catch (error, stack) {
+          debugPrint('Remote display scale write flush failed: $error\n$stack');
+        }
         if (ownsSession()) {
           try {
             await gFFI.fileModel.endRemoteSession();
@@ -1889,6 +1943,78 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildIosRemoteDisplayScaleSection(
+      StateSetter setSheetState, BuildContext sheetContext) {
+    final ffiModel = gFFI.ffiModel;
+    return AnimatedBuilder(
+      animation: ffiModel,
+      builder: (_, __) {
+        _syncIosRemoteDisplayScaleSession();
+        final localRaw = bind.mainGetLocalOption(
+            key: kOptionAutoRemoteDisplayScale);
+        final resolved = resolveRemoteDisplayScalePref(
+          peerRaw: _iosRemoteDisplayScalePeerRaw,
+          localRaw: localRaw,
+        );
+        final peerInfoReady = ffiModel.isPeerInfoReadyForCurrentRound;
+        final supportedPresets = peerInfoReady
+            ? ffiModel.pi.remoteDisplayScalePresets
+            : const <int>[];
+        final uiState = remoteDisplayScaleUiState(
+          peerInfoReady: peerInfoReady,
+          supportedPresets: supportedPresets,
+          keyboardEnabled: ffiModel.keyboard,
+          viewOnly: ffiModel.viewOnly,
+        );
+        void onChanged(String value) {
+          if (_sessionTeardownFuture != null || _iosDisposed) {
+            return;
+          }
+          HapticFeedback.selectionClick();
+          final targetSessionId = gFFI.sessionId;
+          final targetGeneration = gFFI.sessionGeneration;
+          bool isTargetSessionCurrent() =>
+              _sessionTeardownFuture == null &&
+              !_iosDisposed &&
+              gFFI.sessionId == targetSessionId &&
+              gFFI.sessionGeneration == targetGeneration;
+          _iosRemoteDisplayScalePeerRaw = value;
+          if (sheetContext.mounted) setSheetState(() {});
+          if (mounted) setState(() {});
+          final future = _iosRemoteDisplayScaleWriter.enqueue(() async {
+            if (!isTargetSessionCurrent()) return;
+            await bind.sessionPeerOption(
+              sessionId: targetSessionId,
+              name: kOptionAutoRemoteDisplayScale,
+              value: value,
+            );
+          });
+          final writeSeq = _iosRemoteDisplayScaleWriter.seq;
+          unawaited(future.then<void>((_) {},
+              onError: (Object error, StackTrace stack) async {
+            try {
+              if (!isTargetSessionCurrent() ||
+                  !mounted ||
+                  _iosRemoteDisplayScaleWriter.seq != writeSeq) {
+                return;
+              }
+              await _refreshIosRemoteDisplayScalePref();
+              if (sheetContext.mounted) setSheetState(() {});
+              if (mounted) setState(() {});
+            } catch (_) {}
+          }));
+        }
+
+        return RemoteDisplayScaleQuickActionSection(
+          resolved: resolved,
+          uiState: uiState,
+          supportedPresets: supportedPresets,
+          onChanged: onChanged,
+        );
+      },
+    );
+  }
+
   Widget _buildIosSensitivitySlider({
     required String label,
     required double value,
@@ -2135,8 +2261,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   Future<void> _showIosQuickActions() async {
+    final openSessionId = gFFI.sessionId;
+    final openGeneration = gFFI.sessionGeneration;
     await _refreshIosDisplayPresets();
-    if (!mounted) return;
+    await _refreshIosRemoteDisplayScalePref();
+    if (!mounted ||
+        gFFI.sessionId != openSessionId ||
+        gFFI.sessionGeneration != openGeneration) {
+      return;
+    }
     final ffiModel = gFFI.ffiModel;
     showModalBottomSheet<void>(
       context: context,
@@ -2507,6 +2640,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 12),
                     _buildIosDisplayPresetSection(setSheetState, sheetContext),
+                    const SizedBox(height: 12),
+                    _buildIosRemoteDisplayScaleSection(
+                        setSheetState, sheetContext),
                     const SizedBox(height: 12),
                     _buildIosInputSensitivitySection(setSheetState),
                     const SizedBox(height: 12),

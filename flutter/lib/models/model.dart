@@ -32,6 +32,7 @@ import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/ios_cursor_size.dart';
 import 'package:flutter_hbb/utils/ios_canvas_geometry.dart';
+import 'package:flutter_hbb/utils/remote_display_scale.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 import 'package:tuple/tuple.dart';
 import 'package:image/image.dart' as img2;
@@ -2394,14 +2395,11 @@ class FfiModel with ChangeNotifier {
           sessionId: sessionId, arg: kOptionToggleShowMyCursor));
     }
     if (connType == ConnType.defaultConn || connType == ConnType.viewCamera) {
-      final platformAdditions = evt['platform_additions'];
-      if (platformAdditions != null && platformAdditions != '') {
-        try {
-          _pi.platformAdditions = json.decode(platformAdditions);
-        } catch (e) {
-          debugPrint('Failed to decode platformAdditions $e');
-        }
-      }
+      updateRemoteDisplayScalePlatformAdditions(
+        _pi.platformAdditions,
+        rawPlatformAdditions: evt['platform_additions'],
+        isCache: isCache,
+      );
     }
 
     _pi.isSet.value = true;
@@ -7344,6 +7342,8 @@ class PeerInfo with ChangeNotifier {
       platformAdditions[kPlatformAdditionsIsInstalled] == true;
   List<int> get RustDeskVirtualDisplays => List<int>.from(
       platformAdditions[kPlatformAdditionsRustDeskVirtualDisplays] ?? []);
+  List<int> get remoteDisplayScalePresets =>
+      parseRemoteDisplayScalePresets(platformAdditions);
   int get amyuniVirtualDisplayCount =>
       platformAdditions[kPlatformAdditionsAmyuniVirtualDisplays] ?? 0;
 

@@ -796,5 +796,15 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Actions", "操作"),
         ("Keyboard", "键盘"),
         ("Direct ASCII input", "英文/符号直出"),
+        ("Auto remote display scale", "自动调整远端显示缩放"),
+        ("Default display scale", "默认显示缩放"),
+        ("Remote display scale", "远端显示缩放"),
+        ("Use global default", "使用全局默认"),
+        ("Global default", "全局默认"),
+        ("Waiting for peer display capabilities", "等待远端上报显示缩放能力"),
+        ("Remote host does not support automatic display scale", "远端主机不支持自动调整显示缩放"),
+        ("Remote control permission is required to apply", "需要远控键鼠权限后才会应用"),
+        ("Disabled while view-only mode is active", "仅观看模式下不会应用"),
+        ("Selected scale is not supported by the current remote mode", "当前远端显示模式不支持所选缩放"),
     ].iter().cloned().collect();
 }
