@@ -9,6 +9,7 @@ import 'package:flutter_hbb/common/widgets/ios_canvas_gesture_recognizer.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/utils/ios_cursor_size.dart';
+import 'package:flutter_hbb/utils/ios_canvas_geometry.dart';
 import 'package:flutter_hbb/utils/image.dart';
 import 'package:provider/provider.dart';
 
@@ -277,6 +278,42 @@ class _CanvasScrollState {
     if (dx == 0) return 0;
     final s = canvasModel.scale;
     if (!s.isFinite || s <= 0) return 0;
+    if (isIOS && canvasModel.iosUnifiedViewportEnabled) {
+      final image = canvasModel.parent.target?.imageModel.image;
+      if (image == null) return 0;
+      final size = canvasModel.getSize();
+      if (size.width <= 0 || size.height <= 0) return 0;
+      final display = iosLogicalDisplaySize(
+        bitmapWidth: image.width.toDouble(),
+        bitmapHeight: image.height.toDouble(),
+        linuxDisplayScale: canvasModel.iosDisplayScale,
+      );
+      final scaledWidth = display.width * s;
+      if (scaledWidth <= size.width) return 0;
+      final isPortrait = (canvasModel.iosWindowOrientation ??
+              (size.height >= size.width
+                  ? Orientation.portrait
+                  : Orientation.landscape)) ==
+          Orientation.portrait;
+      final bounds = iosRestingAxisBounds(
+        viewportAxis: size.width,
+        scaledAxis: scaledWidth,
+        isVertical: false,
+        isPortrait: isPortrait,
+      );
+      final x = remotePosition.dx.truncateToDouble();
+      final edgeDx = dx > 0
+          ? (x - _displayRect.left) * s
+          : (x - (_displayRect.right - 1)) * s;
+      final clamped =
+          dx > 0 ? max(0.0, min(dx, edgeDx)) : min(0.0, max(dx, edgeDx));
+      if (clamped == 0) return 0;
+      final remaining =
+          dx > 0 ? bounds.max - canvasModel.x : bounds.min - canvasModel.x;
+      return dx > 0
+          ? max(0.0, min(clamped, remaining))
+          : min(0.0, max(clamped, remaining));
+    }
     final x = remotePosition.dx.truncateToDouble();
     final edgeDx = dx > 0
         ? (x - _displayRect.left) * s
@@ -300,6 +337,42 @@ class _CanvasScrollState {
     if (dy == 0) return 0;
     final s = canvasModel.scale;
     if (!s.isFinite || s <= 0) return 0;
+    if (isIOS && canvasModel.iosUnifiedViewportEnabled) {
+      final image = canvasModel.parent.target?.imageModel.image;
+      if (image == null) return 0;
+      final size = canvasModel.getSize();
+      if (size.width <= 0 || size.height <= 0) return 0;
+      final display = iosLogicalDisplaySize(
+        bitmapWidth: image.width.toDouble(),
+        bitmapHeight: image.height.toDouble(),
+        linuxDisplayScale: canvasModel.iosDisplayScale,
+      );
+      final scaledHeight = display.height * s;
+      if (scaledHeight <= size.height) return 0;
+      final isPortrait = (canvasModel.iosWindowOrientation ??
+              (size.height >= size.width
+                  ? Orientation.portrait
+                  : Orientation.landscape)) ==
+          Orientation.portrait;
+      final bounds = iosRestingAxisBounds(
+        viewportAxis: size.height,
+        scaledAxis: scaledHeight,
+        isVertical: true,
+        isPortrait: isPortrait,
+      );
+      final y = remotePosition.dy.truncateToDouble();
+      final edgeDy = dy > 0
+          ? (y - _displayRect.top) * s
+          : (y - (_displayRect.bottom - 1)) * s;
+      final clamped =
+          dy > 0 ? max(0.0, min(dy, edgeDy)) : min(0.0, max(dy, edgeDy));
+      if (clamped == 0) return 0;
+      final remaining =
+          dy > 0 ? bounds.max - canvasModel.y : bounds.min - canvasModel.y;
+      return dy > 0
+          ? max(0.0, min(clamped, remaining))
+          : min(0.0, max(clamped, remaining));
+    }
     final y = remotePosition.dy.truncateToDouble();
     final edgeDy = dy > 0
         ? (y - _displayRect.top) * s

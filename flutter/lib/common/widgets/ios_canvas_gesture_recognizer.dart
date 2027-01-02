@@ -30,6 +30,7 @@ enum IosCanvasGestureState {
   longPressDrag,
   twoPending,
   twoMotion,
+  pinchHandoffPan,
   threeMotion,
   drain,
 }
@@ -429,6 +430,7 @@ class _IosPendingClick {
   Timer? timer;
   Completer<void>? timerDone;
   void Function()? commit;
+  VoidCallback? onActionDone;
 }
 
 /// Runs FFI input work in strict order so move/down/up of one gesture can
@@ -462,18 +464,24 @@ class IosCanvasGestureExecutor {
     IosInputSerialQueue? queue,
     Duration touchTapDedupWindow =
         IosCanvasGestureConfig.touchTapDedupWindow,
+    this.onHapticLongPress,
   })  : _queue = queue ?? IosInputSerialQueue(),
         _touchTapDedupWindow = touchTapDedupWindow;
 
   final IosCanvasInputBridge bridge;
   final IosInputSerialQueue _queue;
   final Duration _touchTapDedupWindow;
+  final VoidCallback? onHapticLongPress;
 
   IosClickGroup? _clickGroup;
   _IosDragRound? _drag;
   final List<_IosPendingClick> _pendingClicks = <_IosPendingClick>[];
   int _nextDragId = 0;
   int _cancelGeneration = 0;
+  int _longPressRightClickGeneration = 0;
+  int _nextLongPressRightClickToken = 0;
+  int? _pointerlessLongPressRightClickToken;
+  final Map<int, int> _longPressRightClickTokens = <int, int>{};
   bool _disposed = false;
 
   Future<void> get idle async {
@@ -514,17 +522,22 @@ class IosCanvasGestureExecutor {
       _queue.enqueue(action);
 
   void onTap(Offset local, Offset global, Duration timeStamp,
-      {int? pointer}) {
-    if (_disposed) return;
+      {int? pointer, VoidCallback? onActionDone}) {
+    if (_disposed) {
+      onActionDone?.call();
+      return;
+    }
     final round = bridge.captureRound();
     if (!_aliveAndControllable(round) || bridge.isBlockedAt(local, global)) {
       _clickGroup = null;
+      onActionDone?.call();
       return;
     }
     final mode = _mode;
     final remotePixel = bridge.remotePixelFor(local);
     if (mode == IosCanvasClickMode.touch && remotePixel == null) {
       _clickGroup = null;
+      onActionDone?.call();
       return;
     }
     final transform = bridge.transformSignature;
@@ -557,6 +570,7 @@ class IosCanvasGestureExecutor {
     final clickGroup = group;
     final generation = _cancelGeneration;
     final pending = _IosPendingClick(pointer, clickGroup);
+    pending.onActionDone = onActionDone;
     pending.commit = () => _enqueueClick(
           pending,
           clickGroup,
@@ -667,6 +681,8 @@ class IosCanvasGestureExecutor {
         await lease.release(bridge);
       } finally {
         _pendingClicks.remove(pending);
+        pending.onActionDone?.call();
+        pending.onActionDone = null;
       }
     });
   }
@@ -684,6 +700,8 @@ class IosCanvasGestureExecutor {
           pending.committed = true;
           pending.commit = null;
           _pendingClicks.remove(pending);
+          pending.onActionDone?.call();
+          pending.onActionDone = null;
         }
         if (identical(_clickGroup, pending.group)) {
           _clickGroup = null;
@@ -713,52 +731,159 @@ class IosCanvasGestureExecutor {
 
   void onPanCancel(Offset local, Offset global) => _cancelDrag();
 
-  bool onRightClick(Offset local, Offset global) {
-    if (_disposed) return false;
+  bool onRightClick(Offset local, Offset global, {VoidCallback? onActionDone}) {
+    if (_disposed) {
+      onActionDone?.call();
+      return false;
+    }
     final round = bridge.captureRound();
     if (!_aliveAndControllable(round) || bridge.isBlockedAt(local, global)) {
+      onActionDone?.call();
       return false;
     }
     final mode = _mode;
-    final remotePixel =
-        mode == IosCanvasClickMode.touch ? bridge.remotePixelFor(local) : null;
-    if (mode == IosCanvasClickMode.touch && remotePixel == null) {
+    final transform = bridge.transformSignature;
+    _clickGroup = null;
+    final generation = _cancelGeneration;
+    _enqueue(() async {
+      try {
+        if (!_isCurrent(generation)) return;
+        if (!_aliveAndControllable(round) || _mode != mode) return;
+        if (bridge.transformSignature != transform) return;
+        if (bridge.isBlockedAt(local, global)) return;
+        if (!_isCurrent(generation)) return;
+        await bridge.sendButton('down', IosCanvasButton.right, round);
+        final lease = IosButtonLease(
+          round: round,
+          owner: 0,
+          button: IosCanvasButton.right,
+        )..downSent = true;
+        await lease.release(bridge);
+      } finally {
+        onActionDone?.call();
+      }
+    });
+    return true;
+  }
+
+  bool onLongPressRightClick(Offset local, Offset global,
+      {int? pointer, VoidCallback? onActionDone}) {
+    if (_disposed) {
+      onActionDone?.call();
+      return false;
+    }
+    final round = bridge.captureRound();
+    if (!_aliveAndControllable(round) ||
+        !bridge.touchMode ||
+        bridge.relativeMouseMode ||
+        bridge.specialHoldDragActive ||
+        bridge.isBlockedAt(local, global)) {
+      onActionDone?.call();
+      return false;
+    }
+    final mode = _mode;
+    if (mode != IosCanvasClickMode.touch) {
+      onActionDone?.call();
+      return false;
+    }
+    final remotePixel = bridge.remotePixelFor(local);
+    if (remotePixel == null) {
+      onActionDone?.call();
       return false;
     }
     final transform = bridge.transformSignature;
     _clickGroup = null;
     final generation = _cancelGeneration;
+    final rightClickGeneration = _longPressRightClickGeneration;
+    final token = ++_nextLongPressRightClickToken;
+    if (pointer == null) {
+      _pointerlessLongPressRightClickToken = token;
+    } else {
+      _longPressRightClickTokens[pointer] = token;
+    }
     _enqueue(() async {
-      if (!_isCurrent(generation)) return;
-      if (!_aliveAndControllable(round) || _mode != mode) return;
-      if (bridge.transformSignature != transform) return;
-      if (bridge.isBlockedAt(local, global)) return;
-      if (mode == IosCanvasClickMode.touch) {
+      try {
+        if (!_isLongPressRightClickCurrent(
+            pointer, token, generation, rightClickGeneration)) {
+          return;
+        }
+        if (!_aliveAndControllable(round) || _mode != mode) return;
+        if (!bridge.touchMode ||
+            bridge.relativeMouseMode ||
+            bridge.specialHoldDragActive) {
+          return;
+        }
+        if (bridge.transformSignature != transform) return;
+        if (bridge.isBlockedAt(local, global)) return;
         final anchor = remotePixel;
-        if (anchor == null) return;
         final anchorLocal = bridge.localForRemotePixel(anchor);
         if (anchorLocal == null) return;
         final anchorGlobal = anchorLocal + (global - local);
         if (bridge.isBlockedAt(anchorLocal, anchorGlobal)) return;
         final moved = await bridge.moveToRemotePixel(anchor, round);
-        if (!moved || !_isCurrent(generation)) return;
-        if (!_aliveAndControllable(round) || _mode != mode) {
+        if (!moved ||
+            !_isLongPressRightClickCurrent(
+                pointer, token, generation, rightClickGeneration)) {
+          return;
+        }
+        if (!_aliveAndControllable(round) || _mode != mode) return;
+        if (!bridge.touchMode ||
+            bridge.relativeMouseMode ||
+            bridge.specialHoldDragActive) {
           return;
         }
         if (bridge.transformSignature != transform) return;
-        if (bridge.isBlockedAt(local, global)) return;
-        if (bridge.isBlockedAt(anchorLocal, anchorGlobal)) return;
+        if (bridge.isBlockedAt(local, global) ||
+            bridge.isBlockedAt(anchorLocal, anchorGlobal)) {
+          return;
+        }
+        if (!_isLongPressRightClickCurrent(
+            pointer, token, generation, rightClickGeneration)) {
+          return;
+        }
+        await bridge.sendButton('down', IosCanvasButton.right, round);
+        final lease = IosButtonLease(
+          round: round,
+          owner: 0,
+          button: IosCanvasButton.right,
+        )..downSent = true;
+        final released = await lease.release(bridge);
+        if (released && _isCurrent(generation)) {
+          onHapticLongPress?.call();
+        }
+      } finally {
+        if (pointer == null) {
+          if (_pointerlessLongPressRightClickToken == token) {
+            _pointerlessLongPressRightClickToken = null;
+          }
+        } else if (_longPressRightClickTokens[pointer] == token) {
+          _longPressRightClickTokens.remove(pointer);
+        }
+        onActionDone?.call();
       }
-      if (!_isCurrent(generation)) return;
-      await bridge.sendButton('down', IosCanvasButton.right, round);
-      final lease = IosButtonLease(
-        round: round,
-        owner: 0,
-        button: IosCanvasButton.right,
-      )..downSent = true;
-      await lease.release(bridge);
     });
     return true;
+  }
+
+  bool _isLongPressRightClickCurrent(int? pointer, int token, int generation,
+      int rightClickGeneration) {
+    if (!_isCurrent(generation) ||
+        rightClickGeneration != _longPressRightClickGeneration) {
+      return false;
+    }
+    return pointer == null
+        ? _pointerlessLongPressRightClickToken == token
+        : _longPressRightClickTokens[pointer] == token;
+  }
+
+  void cancelPendingLongPressRightClickForPointer(int pointer) {
+    _longPressRightClickTokens.remove(pointer);
+  }
+
+  void cancelPendingLongPressRightClicks() {
+    _longPressRightClickGeneration++;
+    _pointerlessLongPressRightClickToken = null;
+    _longPressRightClickTokens.clear();
   }
 
   bool _startDrag(Offset local, Offset global, _IosDragKind kind) {
@@ -910,12 +1035,17 @@ class IosCanvasGestureExecutor {
       pending.commit = null;
       _completePendingDelay(pending);
       _pendingClicks.remove(pending);
+      pending.onActionDone?.call();
+      pending.onActionDone = null;
     }
   }
 
   /// Ends the click group and releases any active drag exactly once.
   void invalidate() {
     _cancelGeneration++;
+    _longPressRightClickGeneration++;
+    _pointerlessLongPressRightClickToken = null;
+    _longPressRightClickTokens.clear();
     invalidateClickGroup();
     for (final pending in List<_IosPendingClick>.of(_pendingClicks)) {
       pending.timer?.cancel();
@@ -926,6 +1056,8 @@ class IosCanvasGestureExecutor {
         pending.committed = true;
         pending.commit = null;
         _pendingClicks.remove(pending);
+        pending.onActionDone?.call();
+        pending.onActionDone = null;
       }
     }
     final drag = _drag;
@@ -955,19 +1087,22 @@ class IosCanvasGestureStateMachine {
     IosGestureAllowed? isTwoFingerAllowed,
     Object? Function()? transformSignature,
     Object? Function()? viewportSignature,
+    bool Function()? isTouchMode,
     this.onLongPressTimer,
     this.onRightClickTimer,
   })  : _isAllowed = isAllowed ?? ((_, __) => true),
         _isTwoFingerAllowed =
             isTwoFingerAllowed ?? isAllowed ?? ((_, __) => true),
         _transformSignature = transformSignature,
-        _viewportSignature = viewportSignature;
+        _viewportSignature = viewportSignature,
+        _isTouchMode = isTouchMode;
 
   final IosCanvasGestureTarget target;
   final IosGestureAllowed _isAllowed;
   final IosGestureAllowed _isTwoFingerAllowed;
   final Object? Function()? _transformSignature;
   final Object? Function()? _viewportSignature;
+  final bool Function()? _isTouchMode;
 
   /// Receives the delay for the long-press timer, or null to cancel it.
   final void Function(Duration? delay)? onLongPressTimer;
@@ -980,6 +1115,7 @@ class IosCanvasGestureStateMachine {
   IosCanvasGestureState _state = IosCanvasGestureState.idle;
   bool _tapEligible = false;
   bool _tapConsumed = false;
+  bool _singleFollowsTap = false;
   Object? _roundTransform;
   Object? _roundViewport;
   int _sequenceId = 0;
@@ -998,6 +1134,9 @@ class IosCanvasGestureStateMachine {
   double? _twoMotionStartSpan;
   Offset? _lastTwoFocal;
   Offset? _lastThreeFocal;
+  int? _handoffPointerId;
+  bool _twoFingerPinchEverActive = false;
+  bool _pinchHandoffDraining = false;
 
   IosCanvasGestureState get state => _state;
   int get sequenceId => _sequenceId;
@@ -1005,14 +1144,43 @@ class IosCanvasGestureStateMachine {
   bool get rightClickCommitted => _rightClickCommitted;
   Offset? get frozenRightClickMidpoint => _frozenMidLocal;
   int get contactCount => _contacts.length;
+  int? get handoffPointerId => _handoffPointerId;
 
   bool hasContact(int pointer) => _contacts.containsKey(pointer);
+
+  bool get isPinchHandoffSequence =>
+      _state == IosCanvasGestureState.pinchHandoffPan ||
+      (_state == IosCanvasGestureState.twoMotion && _isTwoFingerPinchActive);
+  bool get isPinchHandoffDraining => _pinchHandoffDraining;
+
+  bool get isPinchHandoffValid {
+    if (!isPinchHandoffSequence) return true;
+    if (!_viewportUnchanged) return false;
+    if (_state == IosCanvasGestureState.pinchHandoffPan) {
+      final survivor = _contacts[_handoffPointerId];
+      return survivor != null &&
+          survivor.isDown &&
+          _isTwoFingerAllowed(survivor.lastLocal, survivor.lastGlobal);
+    }
+    final active = _activeContacts;
+    if (active.length != 2) return false;
+    for (final contact in active) {
+      if (!_isTwoFingerAllowed(contact.lastLocal, contact.lastGlobal)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool get _isTwoFingerPinchActive =>
+      _twoFingerPinchEverActive || target.isTwoFingerPinchActive;
 
   /// Whether this recognizer wants to win the gesture arena now.
   bool get wantsArena =>
       _state == IosCanvasGestureState.singlePan ||
       _state == IosCanvasGestureState.longPressDrag ||
       _state == IosCanvasGestureState.twoMotion ||
+      _state == IosCanvasGestureState.pinchHandoffPan ||
       _state == IosCanvasGestureState.threeMotion;
 
   bool get canStartLongPress {
@@ -1048,6 +1216,7 @@ class IosCanvasGestureStateMachine {
     if (_contacts.isEmpty && _state == IosCanvasGestureState.idle) {
       final followsTap = _isHoldDragFollowUp(local, timeStamp);
       _beginSequence();
+      _singleFollowsTap = followsTap;
       _roundTransform = _transformSignature?.call();
       _roundViewport = _viewportSignature?.call();
       _tapEligible = _isAllowed(local, global);
@@ -1062,6 +1231,7 @@ class IosCanvasGestureStateMachine {
     }
     _contacts[pointer] = contact;
     if (_downContactCount >= 2) {
+      _singleFollowsTap = false;
       target.onMultiFingerDown();
     }
     switch (_state) {
@@ -1089,6 +1259,12 @@ class IosCanvasGestureStateMachine {
           _startThreeFingerMotion();
         } else {
           _startTwoFingerMotion();
+        }
+      case IosCanvasGestureState.pinchHandoffPan:
+        if (_downContactCount >= 3) {
+          _startThreeFingerMotion();
+        } else {
+          _resumeTwoFingerFromHandoff();
         }
       case IosCanvasGestureState.threeMotion:
         break;
@@ -1149,8 +1325,48 @@ class IosCanvasGestureStateMachine {
         );
         _emitTwoFingerUpdate();
       case IosCanvasGestureState.twoMotion:
+        if (!_viewportUnchanged) {
+          final wasPinch = isPinchHandoffSequence;
+          target.onTwoFingerEnd(allowSnapBack: !_twoFingerPinchEverActive);
+          _clearTwoMotion();
+          _clearHandoff();
+          _twoFingerPinchEverActive = false;
+          _settleAfterRelease();
+          if (wasPinch) {
+            _pinchHandoffDraining = _contacts.isNotEmpty;
+          }
+          break;
+        }
+        if (_twoFingerPinchEverActive && !isPinchHandoffValid) {
+          target.onTwoFingerEnd(allowSnapBack: false);
+          _clearTwoMotion();
+          _clearHandoff();
+          _twoFingerPinchEverActive = false;
+          _settleAfterRelease();
+          _pinchHandoffDraining = _contacts.isNotEmpty;
+          break;
+        }
         _emitTwoFingerUpdate();
+      case IosCanvasGestureState.pinchHandoffPan:
+        if (pointer != _handoffPointerId) break;
+        if (!_viewportUnchanged ||
+            !_isTwoFingerAllowed(local, global)) {
+          target.onTwoFingerEnd(allowSnapBack: false);
+          _clearTwoMotion();
+          _clearHandoff();
+          _twoFingerPinchEverActive = false;
+          _settleAfterRelease();
+          _pinchHandoffDraining = _contacts.isNotEmpty;
+          break;
+        }
+        target.onPinchHandoffPanUpdate(delta);
       case IosCanvasGestureState.threeMotion:
+        if (!_viewportUnchanged) {
+          target.onThreeFingerEnd();
+          _lastThreeFocal = null;
+          _settleAfterRelease();
+          break;
+        }
         _emitThreeFingerUpdate();
       case IosCanvasGestureState.drain:
       case IosCanvasGestureState.idle:
@@ -1196,12 +1412,36 @@ class IosCanvasGestureStateMachine {
       case IosCanvasGestureState.twoPending:
         _handleTwoPendingUp(contact, timeStamp);
       case IosCanvasGestureState.twoMotion:
+        final wasPinch = isPinchHandoffSequence;
         _contacts.remove(pointer);
         if (_downContactCount < 2) {
-          target.onTwoFingerEnd();
-          _clearTwoMotion();
-          _settleAfterRelease();
+          if (_downContactCount == 1 && _canHandoffPinchToPan()) {
+            final survivor = _activeContacts.single;
+            _state = IosCanvasGestureState.pinchHandoffPan;
+            _handoffPointerId = survivor.pointer;
+            _twoFingerPinchEverActive = true;
+            _clearTwoMotion();
+            _revokeRightClick();
+          } else {
+            target.onTwoFingerEnd(allowSnapBack: !_twoFingerPinchEverActive);
+            _clearTwoMotion();
+            _clearHandoff();
+            _twoFingerPinchEverActive = false;
+            _settleAfterRelease();
+            if (wasPinch) {
+              _pinchHandoffDraining = _contacts.isNotEmpty;
+            }
+          }
         }
+      case IosCanvasGestureState.pinchHandoffPan:
+        if (pointer != _handoffPointerId) break;
+        _contacts.remove(pointer);
+        _clearTwoMotion();
+        _clearHandoff();
+        _twoFingerPinchEverActive = false;
+        target.onTwoFingerEnd();
+        _settleAfterRelease();
+        _pinchHandoffDraining = _contacts.isNotEmpty;
       case IosCanvasGestureState.threeMotion:
         _contacts.remove(pointer);
         if (_downContactCount < 3) {
@@ -1243,12 +1483,33 @@ class IosCanvasGestureStateMachine {
         _contacts.remove(pointer);
         _settleAfterRelease();
       case IosCanvasGestureState.twoMotion:
+        final wasPinch = isPinchHandoffSequence;
         _contacts.remove(pointer);
         if (_downContactCount < 2) {
-          target.onTwoFingerEnd();
-          _clearTwoMotion();
-          _settleAfterRelease();
+          if (_twoFingerPinchEverActive) {
+            target.onTwoFingerEnd(allowSnapBack: false);
+            _clearTwoMotion();
+            _clearHandoff();
+            _twoFingerPinchEverActive = false;
+            _settleAfterRelease();
+          } else {
+            target.onTwoFingerEnd();
+            _clearTwoMotion();
+            _settleAfterRelease();
+          }
+          if (wasPinch) {
+            _pinchHandoffDraining = _contacts.isNotEmpty;
+          }
         }
+      case IosCanvasGestureState.pinchHandoffPan:
+        if (pointer != _handoffPointerId) break;
+        _contacts.remove(pointer);
+        target.onTwoFingerEnd(allowSnapBack: false);
+        _clearTwoMotion();
+        _clearHandoff();
+        _twoFingerPinchEverActive = false;
+        _settleAfterRelease();
+        _pinchHandoffDraining = _contacts.isNotEmpty;
       case IosCanvasGestureState.threeMotion:
         _contacts.remove(pointer);
         if (_downContactCount < 3) {
@@ -1276,38 +1537,60 @@ class IosCanvasGestureStateMachine {
   /// any active gesture so remaining pointers can drain and the next sequence
   /// starts cleanly.
   void onArenaRejected(int pointer) {
-    final contact = _contacts.remove(pointer);
+    final contact = _contacts[pointer];
+    if (contact == null) return;
+    final wasPinch = isPinchHandoffSequence;
+    _contacts.remove(pointer);
     onLongPressTimer?.call(null);
     _revokeRightClick();
-    if (contact != null) {
-      final local = contact.lastLocal;
-      final global = contact.lastGlobal;
-      switch (_state) {
-        case IosCanvasGestureState.singlePan:
-          target.onPanCancel(local, global);
-        case IosCanvasGestureState.longPressDrag:
-          target.onLongPressCancel(local, global);
-        case IosCanvasGestureState.twoMotion:
-          target.onTwoFingerEnd();
-          _clearTwoMotion();
-        case IosCanvasGestureState.threeMotion:
-          target.onThreeFingerEnd();
-          _lastThreeFocal = null;
-        case IosCanvasGestureState.singlePending:
-        case IosCanvasGestureState.twoPending:
-        case IosCanvasGestureState.drain:
-        case IosCanvasGestureState.idle:
-          break;
-      }
+    final local = contact.lastLocal;
+    final global = contact.lastGlobal;
+    switch (_state) {
+      case IosCanvasGestureState.singlePan:
+        target.onPanCancel(local, global);
+      case IosCanvasGestureState.longPressDrag:
+        target.onLongPressCancel(local, global);
+      case IosCanvasGestureState.twoMotion:
+        target.onTwoFingerEnd(allowSnapBack: !wasPinch);
+        _clearTwoMotion();
+        _clearHandoff();
+        _twoFingerPinchEverActive = false;
+      case IosCanvasGestureState.pinchHandoffPan:
+        target.onTwoFingerEnd(allowSnapBack: false);
+        _clearTwoMotion();
+        _clearHandoff();
+        _twoFingerPinchEverActive = false;
+      case IosCanvasGestureState.threeMotion:
+        target.onThreeFingerEnd();
+        _lastThreeFocal = null;
+      case IosCanvasGestureState.singlePending:
+      case IosCanvasGestureState.twoPending:
+      case IosCanvasGestureState.drain:
+      case IosCanvasGestureState.idle:
+        break;
     }
     _tapEligible = false;
     _settleAfterRelease();
+    if (wasPinch) {
+      _pinchHandoffDraining = _contacts.isNotEmpty;
+    }
   }
 
   void handleLongPressTimeout() {
     if (!canStartLongPress) return;
     final contact = _contacts.values.first;
     _tapEligible = false;
+    if ((_isTouchMode?.call() ?? false) && !_singleFollowsTap) {
+      _singleFollowsTap = false;
+      _state = IosCanvasGestureState.drain;
+      target.onLongPressRightClick(
+        contact.downLocal,
+        contact.downGlobal,
+        pointer: contact.pointer,
+      );
+      return;
+    }
+    _singleFollowsTap = false;
     _state = IosCanvasGestureState.longPressDrag;
     final accepted =
         target.onLongPressStart(contact.downLocal, contact.downGlobal);
@@ -1366,12 +1649,16 @@ class IosCanvasGestureStateMachine {
     _state = IosCanvasGestureState.idle;
     _tapEligible = false;
     _tapConsumed = false;
+    _singleFollowsTap = false;
     _lastTapUpTime = null;
     _lastTapLocal = null;
     _roundTransform = null;
     _roundViewport = null;
     _clearRightClickState();
     _clearTwoMotion();
+    _clearHandoff();
+    _twoFingerPinchEverActive = false;
+    _pinchHandoffDraining = false;
     _lastThreeFocal = null;
   }
 
@@ -1384,6 +1671,10 @@ class IosCanvasGestureStateMachine {
       target.onPanCancel(local, global);
     } else if (_state == IosCanvasGestureState.longPressDrag) {
       target.onLongPressCancel(local, global);
+    } else if (_state == IosCanvasGestureState.pinchHandoffPan ||
+        (_state == IosCanvasGestureState.twoMotion &&
+            _twoFingerPinchEverActive)) {
+      target.onTwoFingerEnd(allowSnapBack: false);
     } else if (_state == IosCanvasGestureState.twoMotion) {
       target.onTwoFingerEnd();
     } else if (_state == IosCanvasGestureState.threeMotion) {
@@ -1392,11 +1683,27 @@ class IosCanvasGestureStateMachine {
     reset();
   }
 
+  /// Aborts an in-flight pinch handoff when the canvas viewport or lock
+  /// changes. Remaining contacts drain until release starts a normal settle.
+  void abortTwoFingerForCanvasChange() {
+    if (!isPinchHandoffSequence) return;
+    target.onTwoFingerEnd(allowSnapBack: false);
+    _clearTwoMotion();
+    _clearHandoff();
+    _twoFingerPinchEverActive = false;
+    _settleAfterRelease();
+    _pinchHandoffDraining = _contacts.isNotEmpty;
+  }
+
   void _beginSequence() {
     _sequenceId++;
     _tapConsumed = false;
+    _singleFollowsTap = false;
     _clearRightClickState();
     _clearTwoMotion();
+    _clearHandoff();
+    _twoFingerPinchEverActive = false;
+    _pinchHandoffDraining = false;
   }
 
   void _removeLiftedContacts() {
@@ -1405,13 +1712,21 @@ class IosCanvasGestureStateMachine {
 
   void _settleAfterRelease() {
     _removeLiftedContacts();
+    _clearHandoff();
+    _twoFingerPinchEverActive = false;
     if (_contacts.isEmpty) {
+      _pinchHandoffDraining = false;
       _state = IosCanvasGestureState.idle;
+      _singleFollowsTap = false;
       _roundTransform = null;
       _roundViewport = null;
     } else {
       _state = IosCanvasGestureState.drain;
     }
+  }
+
+  void _clearHandoff() {
+    _handoffPointerId = null;
   }
 
   bool _isHoldDragFollowUp(Offset local, Duration timeStamp) {
@@ -1628,20 +1943,84 @@ class IosCanvasGestureStateMachine {
     _lastTwoFocal = null;
   }
 
+  bool _canHandoffPinchToPan() {
+    if (_state != IosCanvasGestureState.twoMotion) return false;
+    if (!_isTwoFingerPinchActive) return false;
+    final active = _activeContacts;
+    if (active.length != 1) return false;
+    if (!_viewportUnchanged) return false;
+    final survivor = active.single;
+    return _isTwoFingerAllowed(survivor.lastLocal, survivor.lastGlobal);
+  }
+
+  void _resumeTwoFingerFromHandoff() {
+    final contacts = _activeContacts;
+    if (contacts.length != 2) {
+      if (contacts.isNotEmpty) {
+        target.onTwoFingerEnd(allowSnapBack: false);
+      }
+      _clearTwoMotion();
+      _clearHandoff();
+      _twoFingerPinchEverActive = false;
+      _settleAfterRelease();
+      _pinchHandoffDraining = _contacts.isNotEmpty;
+      return;
+    }
+    final first = contacts[0];
+    final second = contacts[1];
+    final valid = _viewportUnchanged &&
+        _isTwoFingerAllowed(first.lastLocal, first.lastGlobal) &&
+        _isTwoFingerAllowed(second.lastLocal, second.lastGlobal);
+    if (!valid) {
+      target.onTwoFingerEnd(allowSnapBack: false);
+      _clearTwoMotion();
+      _clearHandoff();
+      _twoFingerPinchEverActive = false;
+      _settleAfterRelease();
+      _pinchHandoffDraining = _contacts.isNotEmpty;
+      return;
+    }
+    final focalLocal = _centroidLocal(contacts);
+    _clearHandoff();
+    _revokeRightClick();
+    _twoBaselineFirstLocal = first.lastLocal;
+    _twoBaselineSecondLocal = second.lastLocal;
+    _twoMotionStartSpan = _span(contacts);
+    _lastTwoFocal = focalLocal;
+    _state = IosCanvasGestureState.twoMotion;
+    target.onTwoFingerResume(
+      focalLocal,
+      firstLocal: first.lastLocal,
+      secondLocal: second.lastLocal,
+    );
+  }
+
   void _startThreeFingerMotion() {
     final contacts = _activeContacts;
     if (contacts.length < 3) {
-      _startTwoFingerMotion();
+      if (_state == IosCanvasGestureState.pinchHandoffPan) {
+        _resumeTwoFingerFromHandoff();
+      } else {
+        _startTwoFingerMotion();
+      }
       return;
     }
     final wasTwoMotion = _state == IosCanvasGestureState.twoMotion;
-    if (wasTwoMotion) {
-      target.onTwoFingerEnd();
+    final wasPinchHandoff = _state == IosCanvasGestureState.pinchHandoffPan;
+    final wasPinch = wasPinchHandoff || _isTwoFingerPinchActive;
+    final canEnterThree = _canEnterThreeFingerMotion();
+    if (wasTwoMotion || wasPinchHandoff) {
+      target.onTwoFingerEnd(allowSnapBack: !wasPinch);
       _clearTwoMotion();
+      _clearHandoff();
+      _twoFingerPinchEverActive = false;
     }
-    if (!_canEnterThreeFingerMotion()) {
+    if (!canEnterThree) {
       _revokeRightClick();
       _settleAfterRelease();
+      if ((wasTwoMotion || wasPinchHandoff) && wasPinch) {
+        _pinchHandoffDraining = _contacts.isNotEmpty;
+      }
       return;
     }
     _clearRightClickState();
@@ -1745,6 +2124,8 @@ typedef IosGestureAllowed = bool Function(Offset local, Offset global);
 
 /// Consumer of high level canvas gestures.
 abstract class IosCanvasGestureTarget {
+  bool get isTwoFingerPinchActive => false;
+
   void onTap(Offset local, Offset global, Duration timeStamp, {int? pointer});
 
   void onPanStart(Offset local, Offset global);
@@ -1765,6 +2146,8 @@ abstract class IosCanvasGestureTarget {
 
   bool onRightClick(Offset local, Offset global);
 
+  bool onLongPressRightClick(Offset local, Offset global, {int? pointer});
+
   void onMultiFingerDown();
 
   void onTwoFingerStart(Offset focalLocal, Offset focalGlobal,
@@ -1774,7 +2157,12 @@ abstract class IosCanvasGestureTarget {
       Offset focalLocal, Offset focalGlobal, Offset delta, double scale,
       {Offset? firstLocal, Offset? secondLocal});
 
-  void onTwoFingerEnd();
+  void onTwoFingerResume(Offset focalLocal,
+      {required Offset firstLocal, required Offset secondLocal});
+
+  void onPinchHandoffPanUpdate(Offset delta);
+
+  void onTwoFingerEnd({bool allowSnapBack = true});
 
   void onThreeFingerStart(Offset focalLocal, Offset focalGlobal);
 
@@ -1800,9 +2188,18 @@ class IosCanvasGestureRecognizer extends OneSequenceGestureRecognizer {
     IosGestureAllowed? isTwoFingerAllowed,
     Object? Function()? transformSignature,
     Object? Function()? viewportSignature,
+    bool Function()? isTouchMode,
     bool Function(PointerEvent event)? shouldIgnorePointer,
+    VoidCallback? onPointerCancel,
+    VoidCallback? onArenaRejected,
+    void Function(int pointer)? onLongPressRightClickCancel,
+    VoidCallback? onPointerReleased,
     super.debugOwner,
   })  : _target = target,
+        _onPointerCancel = onPointerCancel,
+        _onArenaRejected = onArenaRejected,
+        _onLongPressRightClickCancel = onLongPressRightClickCancel,
+        _onPointerReleased = onPointerReleased,
         super(
           supportedDevices: const <PointerDeviceKind>{PointerDeviceKind.touch},
         ) {
@@ -1814,12 +2211,17 @@ class IosCanvasGestureRecognizer extends OneSequenceGestureRecognizer {
       isTwoFingerAllowed: isTwoFingerAllowed,
       transformSignature: transformSignature,
       viewportSignature: viewportSignature,
+      isTouchMode: isTouchMode,
       onLongPressTimer: _scheduleLongPress,
       onRightClickTimer: _scheduleRightClickExpiry,
     );
   }
 
   final IosCanvasGestureTarget _target;
+  final VoidCallback? _onPointerCancel;
+  final VoidCallback? _onArenaRejected;
+  final void Function(int pointer)? _onLongPressRightClickCancel;
+  final VoidCallback? _onPointerReleased;
   late final _IosGatedGestureTarget _gatedTarget;
   late final IosCanvasGestureStateMachine machine;
   bool Function(PointerEvent event)? _shouldIgnorePointer;
@@ -1868,18 +2270,59 @@ class IosCanvasGestureRecognizer extends OneSequenceGestureRecognizer {
           machine.rightClickCommitted) {
         _ensureArenaAccepted();
       }
+      if (machine.state == IosCanvasGestureState.twoMotion &&
+          !_allRequiredPointersAccepted()) {
+        _ensureArenaAccepted();
+        if (!_allRequiredPointersAccepted()) {
+          _acceptedPointers.remove(event.pointer);
+          _sequencePointers.remove(event.pointer);
+          _pendingCallbacks.clear();
+          _gatedTarget.cancelPendingStarts();
+          resolvePointer(event.pointer, GestureDisposition.rejected);
+          machine.onArenaRejected(event.pointer);
+          if (machine.contactCount == 0) {
+            _onArenaRejected?.call();
+            _onPointerReleased?.call();
+          }
+          _stopTracking(event.pointer);
+          _maybeResetArenaState();
+          return;
+        }
+      }
       machine.pointerUp(
           event.pointer, event.localPosition, event.position, event.timeStamp);
+      if (machine.state == IosCanvasGestureState.pinchHandoffPan) {
+        _acceptedPointers.remove(event.pointer);
+        _sequencePointers.remove(event.pointer);
+        if (_pendingCallbacks.isNotEmpty) {
+          _pendingCallbacks.clear();
+          _gatedTarget.cancelPendingStarts();
+        }
+      }
       _afterMachineEvent();
+      if (machine.contactCount == 0) {
+        _onPointerReleased?.call();
+      }
       _stopTracking(event.pointer);
       _maybeResetArenaState();
     } else if (event is PointerCancelEvent) {
+      if (!machine.hasContact(event.pointer) && machine.isPinchHandoffSequence) {
+        _stopTracking(event.pointer);
+        _maybeResetArenaState();
+        return;
+      }
+      final hadContact = machine.hasContact(event.pointer);
+      _onLongPressRightClickCancel?.call(event.pointer);
       _acceptedPointers.remove(event.pointer);
       _sequencePointers.remove(event.pointer);
       _pendingCallbacks.clear();
       _gatedTarget.cancelPendingStarts();
       machine.pointerCancel(
           event.pointer, event.localPosition, event.position, event.timeStamp);
+      if (hadContact && machine.contactCount == 0) {
+        _onPointerCancel?.call();
+        _onPointerReleased?.call();
+      }
       _stopTracking(event.pointer);
       resolvePointer(event.pointer, GestureDisposition.rejected);
       _maybeResetArenaState();
@@ -1897,12 +2340,30 @@ class IosCanvasGestureRecognizer extends OneSequenceGestureRecognizer {
   @override
   void rejectGesture(int pointer) {
     if (_disposed) return;
+    if (!machine.hasContact(pointer) && machine.isPinchHandoffSequence) {
+      _stopTracking(pointer);
+      _maybeResetArenaState();
+      return;
+    }
+    final hadContact = machine.hasContact(pointer);
+    if (!hadContact) {
+      _acceptedPointers.remove(pointer);
+      _sequencePointers.remove(pointer);
+      _stopTracking(pointer);
+      _maybeResetArenaState();
+      return;
+    }
+    _onLongPressRightClickCancel?.call(pointer);
     _acceptedPointers.remove(pointer);
     _sequencePointers.remove(pointer);
     resolvePointer(pointer, GestureDisposition.rejected);
     _pendingCallbacks.clear();
     _gatedTarget.cancelPendingStarts();
     machine.onArenaRejected(pointer);
+    if (machine.contactCount == 0) {
+      _onArenaRejected?.call();
+      _onPointerReleased?.call();
+    }
     _stopTracking(pointer);
     _maybeResetArenaState();
   }
@@ -1911,6 +2372,11 @@ class IosCanvasGestureRecognizer extends OneSequenceGestureRecognizer {
   /// physical mouse click that arrived first.
   void revokePointer(int pointer) {
     if (_disposed) return;
+    if (!machine.hasContact(pointer) && machine.isPinchHandoffSequence) {
+      _stopTracking(pointer);
+      return;
+    }
+    _onLongPressRightClickCancel?.call(pointer);
     if (!machine.hasContact(pointer)) return;
     _acceptedPointers.remove(pointer);
     _sequencePointers.remove(pointer);
@@ -1919,6 +2385,20 @@ class IosCanvasGestureRecognizer extends OneSequenceGestureRecognizer {
     resolvePointer(pointer, GestureDisposition.rejected);
     _pendingCallbacks.clear();
     _gatedTarget.cancelPendingStarts();
+    if (machine.contactCount == 0) {
+      _onPointerReleased?.call();
+    }
+    _maybeResetArenaState();
+  }
+
+  /// Aborts an in-flight pinch handoff when the canvas viewport or lock
+  /// changes, discarding queued callbacks before draining active contacts.
+  void abortTwoFingerForCanvasChange() {
+    if (_disposed) return;
+    if (!machine.isPinchHandoffSequence) return;
+    _pendingCallbacks.clear();
+    _gatedTarget.cancelPendingStarts();
+    machine.abortTwoFingerForCanvasChange();
     _maybeResetArenaState();
   }
 
@@ -1930,6 +2410,7 @@ class IosCanvasGestureRecognizer extends OneSequenceGestureRecognizer {
     _longPressTimer = null;
     _rightClickTimer?.cancel();
     _rightClickTimer = null;
+    machine.abortTwoFingerForCanvasChange();
     machine.reset();
     _pendingCallbacks.clear();
     _acceptedPointers.clear();
@@ -1991,6 +2472,12 @@ class IosCanvasGestureRecognizer extends OneSequenceGestureRecognizer {
 
   void _flushPendingIfReady() {
     if (!_allRequiredPointersAccepted()) return;
+    if (machine.isPinchHandoffSequence && !machine.isPinchHandoffValid) {
+      _pendingCallbacks.clear();
+      _gatedTarget.cancelPendingStarts();
+      machine.abortTwoFingerForCanvasChange();
+      return;
+    }
     final pending = List<void Function()>.of(_pendingCallbacks);
     _pendingCallbacks.clear();
     for (final callback in pending) {
@@ -2055,6 +2542,10 @@ class _IosGatedGestureTarget implements IosCanvasGestureTarget {
   bool _threeFingerStartCancelled = false;
 
   IosCanvasGestureTarget get _target => _recognizer._target;
+
+  @override
+  bool get isTwoFingerPinchActive =>
+      _recognizer._twoFingerDispatched && _target.isTwoFingerPinchActive;
 
   void cancelPendingStarts() {
     _twoFingerStartCancelled = true;
@@ -2126,6 +2617,16 @@ class _IosGatedGestureTarget implements IosCanvasGestureTarget {
   }
 
   @override
+  bool onLongPressRightClick(Offset local, Offset global, {int? pointer}) {
+    if (!_recognizer._allRequiredPointersAccepted()) {
+      _recognizer._dispatch(() => _target
+          .onLongPressRightClick(local, global, pointer: pointer));
+      return false;
+    }
+    return _target.onLongPressRightClick(local, global, pointer: pointer);
+  }
+
+  @override
   void onMultiFingerDown() {
     _target.onMultiFingerDown();
   }
@@ -2154,13 +2655,32 @@ class _IosGatedGestureTarget implements IosCanvasGestureTarget {
   }
 
   @override
-  void onTwoFingerEnd() {
+  void onTwoFingerResume(Offset focalLocal,
+      {required Offset firstLocal, required Offset secondLocal}) {
+    _recognizer._dispatch(() {
+      if (!_recognizer._twoFingerDispatched) return;
+      _target.onTwoFingerResume(focalLocal,
+          firstLocal: firstLocal, secondLocal: secondLocal);
+    });
+  }
+
+  @override
+  void onPinchHandoffPanUpdate(Offset delta) {
+    _recognizer._dispatch(() {
+      if (!_recognizer._twoFingerDispatched) return;
+      _target.onPinchHandoffPanUpdate(delta);
+    });
+  }
+
+  @override
+  void onTwoFingerEnd({bool allowSnapBack = true}) {
     if (!_recognizer._twoFingerDispatched) {
       _twoFingerStartCancelled = true;
       return;
     }
     _recognizer._twoFingerDispatched = false;
-    _target.onTwoFingerEnd();
+    _recognizer._pendingCallbacks.clear();
+    _target.onTwoFingerEnd(allowSnapBack: allowSnapBack);
   }
 
   @override

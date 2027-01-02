@@ -36,6 +36,7 @@ import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../utils/image.dart';
 import '../../utils/ios_cursor_size.dart';
+import '../../utils/ios_canvas_geometry.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
 
@@ -97,7 +98,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final _uniqueKey = UniqueKey();
   Timer? _iosKeyboardWorkaroundTimer;
   int _focusEpoch = 0;
-  Timer? _keyboardMeasurement;
   Timer? _rotationTimer;
 
   final _blockableOverlayState = BlockableOverlayState();
@@ -141,8 +141,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Route<dynamic>? _ownerRoute;
   int _iosNetworkStateEpoch = 0;
   int _galleryPasteEpoch = 0;
-  double? _lastPortraitKeyboardHeight;
-  double? _lastLandscapeKeyboardHeight;
   static const MethodChannel _iosNetworkChannel =
       MethodChannel('rustdesk/ios_network');
   static const MethodChannel _iosPipChannel =
@@ -1050,7 +1048,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _iosCanvasPhysicalPointers.clear();
       _iosCanvasLastPointerEvent = null;
       _galleryPasteEpoch++;
-      _keyboardMeasurement?.cancel();
       _rotationTimer?.cancel();
       _iosKeyboardWorkaroundTimer?.cancel();
       _iosQuickBarAutoCollapseTimer?.cancel();
@@ -1247,7 +1244,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   _keyboardTab == RemoteKeyboardTab.inputMethod))) {
         return;
       }
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
+      if (!isIOS) {
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
+      }
       // [pi.version.isNotEmpty] -> check ready or not, avoid login without soft-keyboard
       if (gFFI.chatModel.chatWindowOverlayEntry == null &&
           gFFI.ffiModel.pi.version.isNotEmpty) {
@@ -1276,8 +1275,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       final focusEpoch = _focusEpoch;
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
         if (!mounted || focusEpoch != _focusEpoch) return;
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-            overlays: SystemUiOverlay.values);
+        if (!isIOS) {
+          SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+              overlays: SystemUiOverlay.values);
+        }
         _mobileFocusNode.requestFocus();
       });
     }
@@ -1465,8 +1466,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
         if (!mounted || focusEpoch != _focusEpoch) return;
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-            overlays: SystemUiOverlay.values);
+        if (!isIOS) {
+          SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+              overlays: SystemUiOverlay.values);
+        }
         _mobileFocusNode.requestFocus();
       });
     });
@@ -1511,15 +1514,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _showEdit = false;
     });
     gFFI.invokeMethod("enable_soft_keyboard", false);
-    gFFI.canvasModel.setMobileBottomOverlayHeight(0);
     _mobileFocusNode.unfocus();
     _physicalFocusNode.requestFocus();
   }
 
-  void _onKeyboardPanelHeightChanged(double height) {
-    if (!_showKeyboardPanel || !_supportsRemoteKeyboardPanel) return;
-    gFFI.canvasModel.setMobileBottomOverlayHeight(height);
-  }
+  IosKeyboardTab? get _iosKeyboardTab => !_showKeyboardPanel
+      ? null
+      : switch (_keyboardTab) {
+          RemoteKeyboardTab.inputMethod => IosKeyboardTab.inputMethod,
+          RemoteKeyboardTab.shortcuts => IosKeyboardTab.shortcuts,
+          RemoteKeyboardTab.computer => IosKeyboardTab.computer,
+        };
+
+  Orientation _iosWholeWindowOrientation() =>
+      MediaQuery.of(context).orientation;
 
   bool _iosCanPasteImageToRemote() {
     final ffiModel = gFFI.ffiModel;
@@ -1620,53 +1628,29 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
-  double? _lockedKeyboardTotalHeight(BuildContext context) {
-    final media = MediaQuery.of(context);
-    final portrait = media.orientation == Orientation.portrait;
-    return portrait ? _lastPortraitKeyboardHeight : _lastLandscapeKeyboardHeight;
-  }
-
-  Widget _bottomWidget() {
+  Widget _bottomWidget(MediaQueryData media) {
     if (_showKeyboardPanel && _supportsRemoteKeyboardPanel) {
-      final media = MediaQuery.of(context);
-      final input = _keyboardTab == RemoteKeyboardTab.inputMethod;
-      final inset = media.viewInsets.bottom;
-      final locked = _lockedKeyboardTotalHeight(context);
-      final budget = locked ?? RemoteKeyboardPanel.defaultTotalHeight(media);
-      const header = RemoteKeyboardPanel.headerHeight;
-      // Save settled measurements only, never intermediate dismissal frames.
-      _keyboardMeasurement?.cancel();
-      if (input && inset >= 140 && inset + header <= media.size.height - 72 &&
-          locked != inset + header) {
-        _keyboardMeasurement = Timer(const Duration(milliseconds: 120), () {
-          if (!mounted || !_showKeyboardPanel ||
-              _keyboardTab != RemoteKeyboardTab.inputMethod) return;
-          setState(() {
-            if (media.orientation == Orientation.portrait) {
-              _lastPortraitKeyboardHeight = inset + header;
-            } else {
-              _lastLandscapeKeyboardHeight = inset + header;
-            }
-          });
-        });
-      }
-      // Reserve the shared budget while the native keyboard animates in.
-      final reserved = input ? math.max(inset, budget - header) : 0.0;
-      return Padding(
-        padding: EdgeInsets.only(bottom: reserved),
-        child: RemoteKeyboardPanel(
-          key: _iosKeyboardPanelKey,
-          tab: _keyboardTab,
-          inputModel: inputModel,
-          isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
-          isLinux: gFFI.ffiModel.pi.platform == kPeerPlatformLinux,
-          onTabSelected: _selectKeyboardTab,
-          onClose: _closeKeyboardPanel,
-          onHeightChanged: _onKeyboardPanelHeightChanged,
-          onPasteMedia: isIOS ? _pasteMediaToRemoteClipboard : null,
-          lockedTotalHeight: budget,
-          reservedInset: reserved,
-        ),
+      final layout = computeIosKeyboardLayout(
+        windowSize: media.size,
+        viewPaddingTop: media.viewPadding.top,
+        viewPaddingBottom: media.viewPadding.bottom,
+        viewPaddingLeft: media.viewPadding.left,
+        viewPaddingRight: media.viewPadding.right,
+        viewInsetBottom: media.viewInsets.bottom,
+        tab: _iosKeyboardTab,
+        headerHeight: RemoteKeyboardPanel.headerHeight,
+      );
+      return RemoteKeyboardPanel(
+        key: _iosKeyboardPanelKey,
+        tab: _keyboardTab,
+        inputModel: inputModel,
+        isMac: gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+        isLinux: gFFI.ffiModel.pi.platform == kPeerPlatformLinux,
+        onTabSelected: _selectKeyboardTab,
+        onClose: _closeKeyboardPanel,
+        contentHeight: layout.panelContentHeight,
+        bottomPadding: layout.panelBottomPadding,
+        onPasteMedia: isIOS ? _pasteMediaToRemoteClipboard : null,
       );
     }
     if (_showGestureHelp) return getGestureHelp();
@@ -2604,6 +2588,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (!_sessionRegistered) {
       return const Scaffold(body: SizedBox.shrink());
     }
+    final outerMedia = MediaQuery.of(context);
     _maybeResetIosKeyboardOnReconnect(defer: true);
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
@@ -2622,6 +2607,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         return false;
       },
       child: Scaffold(
+          resizeToAvoidBottomInset: isIOS ? false : null,
           // workaround for https://github.com/rustdesk/rustdesk/issues/3131
           floatingActionButtonLocation: keyboardIsVisible
               ? FABLocation(FloatingActionButtonLocation.endFloat, 0, -35)
@@ -2661,7 +2647,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           gFFI.ffiModel.tryShowAndroidActionsOverlay();
                           return Offstage();
                         }(),
-                  _bottomWidget(),
+                  _bottomWidget(outerMedia),
                   gFFI.ffiModel.pi.isSet.isFalse
                       ? emptyOverlay(MyTheme.canvasColor)
                       : Offstage(),
@@ -2678,7 +2664,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         : OrientationBuilder(
                             builder: (ctx, availableOrientation) {
                               final orientation = isIOS
-                                  ? MediaQuery.orientationOf(ctx)
+                                  ? _iosWholeWindowOrientation()
                                   : availableOrientation;
                               if (_currentOrientation != orientation) {
                                 _currentOrientation = orientation;
@@ -2712,8 +2698,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                     gFFI.dialogManager
                                         .resetMobileActionsOverlay(ffi: gFFI);
                                     final handled = isIOS &&
-                                        gFFI.canvasModel
-                                            .applyIosOrientation(orientation);
+                                        (gFFI.canvasModel
+                                                .iosUnifiedViewportEnabled ||
+                                            gFFI.canvasModel
+                                                .applyIosOrientation(
+                                                    orientation));
                                     if (!handled) {
                                       gFFI.canvasModel.updateViewStyle();
                                     }
@@ -2901,6 +2890,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   Widget getBodyForMobile() {
+    if (isIOS) return _getIosBodyForMobile();
     final keyboardIsVisible = keyboardVisibilityController.isVisible;
     final isPortrait = MediaQuery.orientationOf(context) == Orientation.portrait;
     final rightSafePadding = MediaQuery.paddingOf(context).right;
@@ -3128,6 +3118,261 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
+  Widget _getIosBodyForMobile() {
+    final outerMedia = MediaQuery.of(context);
+    final keyboardIsVisible = keyboardVisibilityController.isVisible;
+    final isPortrait = outerMedia.orientation == Orientation.portrait;
+    final rightSafePadding = outerMedia.padding.right;
+    final rightViewPadding = outerMedia.viewPadding.right;
+    final iosQuickBarRightInset =
+        rightSafePadding > rightViewPadding ? rightSafePadding : rightViewPadding;
+    final showLandscapeQuickBar = _useIosUuOverlay &&
+        gFFI.ffiModel.pi.displays.isNotEmpty &&
+        !_showKeyboardPanel &&
+        !_showGestureHelp &&
+        !isPortrait;
+
+    Widget remoteCanvas = Container(
+      color: MyTheme.canvasColor,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ImagePaint(ffiModel: gFFI.ffiModel),
+          if (showCursorPaint)
+            CursorPaint(widget.id, iosCursorSize: _iosCursorSize.notifier),
+        ],
+      ),
+    );
+    final keepIosCanvasTouch = isIOS && !gFFI.ffiModel.isPeerMobile;
+    if (!inputModel.isPhysicalMouse.value || keepIosCanvasTouch) {
+      remoteCanvas = RawTouchGestureDetectorRegion(
+        child: remoteCanvas,
+        ffi: gFFI,
+      );
+    }
+
+    return LayoutBuilder(builder: (context, constraints) {
+      final layout = computeIosKeyboardLayout(
+        windowSize: outerMedia.size,
+        viewPaddingTop: outerMedia.viewPadding.top,
+        viewPaddingBottom: outerMedia.viewPadding.bottom,
+        viewPaddingLeft: outerMedia.viewPadding.left,
+        viewPaddingRight: outerMedia.viewPadding.right,
+        viewInsetBottom: outerMedia.viewInsets.bottom,
+        tab: _iosKeyboardTab,
+        headerHeight: RemoteKeyboardPanel.headerHeight,
+        scaffoldBodyHeight: constraints.maxHeight,
+      );
+      final canvasOrigin = Offset(
+        outerMedia.viewPadding.left,
+        outerMedia.viewPadding.top,
+      );
+      final viewport = Size(
+        math.max(
+          0.0,
+          constraints.maxWidth -
+              outerMedia.viewPadding.left -
+              outerMedia.viewPadding.right,
+        ),
+        math.max(
+          0.0,
+          constraints.maxHeight -
+              outerMedia.viewPadding.top -
+              layout.canvasExtraBottomPadding,
+        ),
+      );
+      gFFI.canvasModel.commitIosViewport(
+        viewportSize: viewport,
+        baseViewportSize: layout.safeViewport,
+        windowOrientation: outerMedia.orientation,
+        canvasOrigin: canvasOrigin,
+      );
+      return Container(
+        color: kColorCanvas,
+        child: Stack(
+          children: [
+            Positioned.fromRect(
+              rect: Rect.fromLTWH(
+                canvasOrigin.dx,
+                canvasOrigin.dy,
+                viewport.width,
+                viewport.height,
+              ),
+              child: ClipRect(
+                child: Listener(
+                  behavior: HitTestBehavior.opaque,
+                  onPointerHover: (e) {
+                    if (e.kind == ui.PointerDeviceKind.mouse) {
+                      _iosCanvasLastPointerEvent = e.original ?? e;
+                    }
+                  },
+                  onPointerSignal: (e) {
+                    _iosCanvasLastPointerEvent = e.original ?? e;
+                  },
+                  onPointerDown: (e) {
+                    if (e.kind == ui.PointerDeviceKind.mouse) {
+                      _iosCanvasPhysicalPointers.add(e.pointer);
+                    }
+                  },
+                  onPointerUp: (e) =>
+                      _iosCanvasPhysicalPointers.remove(e.pointer),
+                  onPointerCancel: (e) =>
+                      _iosCanvasPhysicalPointers.remove(e.pointer),
+                  child: remoteCanvas,
+                ),
+              ),
+            ),
+            Positioned.fill(
+              child: SafeArea(
+                child: Stack(
+                  children: [
+                    if (_useIosUuOverlay)
+                      Positioned(
+                        top: 10,
+                        left: 10,
+                        child: IosStatusHud(
+                          qualityMonitorModel: gFFI.qualityMonitorModel,
+                          ffiModel: gFFI.ffiModel,
+                          visible: _iosShowStatusHud,
+                          networkLabel: _iosNetworkLabel,
+                          channelLabel: inferHostChannelLabel(widget.id),
+                        ),
+                      )
+                    else
+                      Positioned(
+                        top: 10,
+                        right: 10,
+                        child: QualityMonitor(gFFI.qualityMonitorModel),
+                      ),
+                    if (_useIosUuOverlay &&
+                        gFFI.ffiModel.pi.displays.isNotEmpty &&
+                        !_showKeyboardPanel &&
+                        !_showGestureHelp &&
+                        isPortrait)
+                      Positioned(
+                        left: 10,
+                        right: 10,
+                        bottom: 8,
+                        child: IosPortraitBottomBar(
+                          showKeyboardButton: !gFFI.ffiModel.viewOnly &&
+                              gFFI.ffiModel.keyboard,
+                          showShortcutButtons: !gFFI.ffiModel.viewOnly &&
+                              gFFI.ffiModel.keyboard &&
+                              !gFFI.ffiModel.isPeerAndroid,
+                          onOpenActions: _showIosQuickActions,
+                          onOpenKeyboard: openKeyboard,
+                          onShowDesktop: () => sendIosShowDesktop(
+                            inputModel,
+                            isMac:
+                                gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                          ),
+                          onSwitchWindows: () => sendIosOverview(
+                            inputModel,
+                            isLinux: gFFI.ffiModel.isPeerLinux,
+                            isMac:
+                                gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                          ),
+                          onDisconnect: _disconnect,
+                        ),
+                      ),
+                    KeyHelpTools(
+                      keyboardIsVisible: keyboardIsVisible,
+                      showGestureHelp: _showGestureHelp,
+                      keyboardPanelOpen: _showKeyboardPanel,
+                      useIosViewportPath: true,
+                    ),
+                    SizedBox(
+                      width: 0,
+                      height: 0,
+                      child: !_showEdit
+                          ? Container()
+                          : TextFormField(
+                              textInputAction: TextInputAction.newline,
+                              autocorrect: false,
+                              autofocus: true,
+                              focusNode: _mobileFocusNode,
+                              maxLines: null,
+                              controller: _textController,
+                              keyboardType: TextInputType.multiline,
+                              onChanged: handleSoftKeyboardInput,
+                            ).workaroundFreezeLinuxMint(),
+                    ),
+                    if (gFFI.ffiModel.touchMode)
+                      FloatingMouse(
+                        ffi: gFFI,
+                        iosCursorSize: _iosCursorSize.notifier,
+                      )
+                    else
+                      FloatingMouseWidgets(
+                        ffi: gFFI,
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            if (showLandscapeQuickBar && !_iosQuickBarCollapsed)
+              Positioned.fill(
+                key: const ValueKey('ios_quick_bar_barrier'),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _collapseIosQuickBar,
+                ),
+              ),
+            if (showLandscapeQuickBar)
+              Positioned(
+                key: const ValueKey('ios_quick_bar'),
+                right: iosQuickBarRightInset,
+                top: 0,
+                bottom: 0,
+                child: Center(
+                  child: IosQuickBar(
+                    collapsed: _iosQuickBarCollapsed,
+                    showKeyboardButton:
+                        !gFFI.ffiModel.viewOnly && gFFI.ffiModel.keyboard,
+                    showShortcutButtons: !gFFI.ffiModel.viewOnly &&
+                        gFFI.ffiModel.keyboard &&
+                        !gFFI.ffiModel.isPeerAndroid,
+                    onToggleCollapsed: _toggleIosQuickBar,
+                    onOpenActions: () {
+                      _collapseIosQuickBar();
+                      _showIosQuickActions();
+                    },
+                    onOpenKeyboard: () {
+                      _collapseIosQuickBar();
+                      openKeyboard();
+                    },
+                    onShowDesktop: () {
+                      _iosQuickBarAutoCollapseTimer?.cancel();
+                      _iosQuickBarAutoCollapseTimer = null;
+                      sendIosShowDesktop(
+                        inputModel,
+                        isMac:
+                            gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                      );
+                    },
+                    onSwitchWindows: () {
+                      _iosQuickBarAutoCollapseTimer?.cancel();
+                      _iosQuickBarAutoCollapseTimer = null;
+                      sendIosOverview(
+                        inputModel,
+                        isMac:
+                            gFFI.ffiModel.pi.platform == kPeerPlatformMacOS,
+                        isLinux: gFFI.ffiModel.isPeerLinux,
+                      );
+                    },
+                    onDisconnect: () {
+                      _collapseIosQuickBar();
+                      _disconnect();
+                    },
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+    });
+  }
+
   Widget getBodyForDesktopWithListener() {
     final ffiModel = Provider.of<FfiModel>(context);
     var paints = <Widget>[ImagePaint(ffiModel: ffiModel)];
@@ -3331,6 +3576,7 @@ class KeyHelpTools extends StatefulWidget {
   final bool keyboardIsVisible;
   final bool showGestureHelp;
   final bool keyboardPanelOpen;
+  final bool useIosViewportPath;
 
   /// need to show by external request, etc [keyboardIsVisible] or [changeTouchMode]
   bool get requestShow => keyboardIsVisible || showGestureHelp;
@@ -3338,7 +3584,8 @@ class KeyHelpTools extends StatefulWidget {
   KeyHelpTools(
       {required this.keyboardIsVisible,
       required this.showGestureHelp,
-      required this.keyboardPanelOpen});
+      required this.keyboardPanelOpen,
+      this.useIosViewportPath = false});
 
   @override
   State<KeyHelpTools> createState() => _KeyHelpToolsState();
@@ -3384,15 +3631,17 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
       Offset pos = renderObject.localToGlobal(Offset.zero);
       gFFI.cursorModel.keyHelpToolsVisibilityChanged(
           Rect.fromLTWH(pos.dx, pos.dy, size.width, size.height),
-          widget.keyboardIsVisible);
+          widget.keyboardIsVisible,
+          keyboardVisibilityEffects: !widget.useIosViewportPath);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     if (widget.keyboardPanelOpen) {
-      gFFI.cursorModel
-          .keyHelpToolsVisibilityChanged(null, widget.keyboardIsVisible);
+      gFFI.cursorModel.keyHelpToolsVisibilityChanged(
+          null, widget.keyboardIsVisible,
+          keyboardVisibilityEffects: !widget.useIosViewportPath);
       return Offstage();
     }
     final hasModifierOn = inputModel.ctrl ||
@@ -3401,8 +3650,9 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
         inputModel.command;
 
     if (!_pin && !hasModifierOn && !widget.requestShow) {
-      gFFI.cursorModel
-          .keyHelpToolsVisibilityChanged(null, widget.keyboardIsVisible);
+      gFFI.cursorModel.keyHelpToolsVisibilityChanged(
+          null, widget.keyboardIsVisible,
+          keyboardVisibilityEffects: !widget.useIosViewportPath);
       return Offstage();
     }
     final size = MediaQuery.of(context).size;
@@ -3537,10 +3787,16 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
       }),
     ];
     final space = size.width > 320 ? 4.0 : 2.0;
-    // 500 ms is long enough for this widget to be built!
-    Future.delayed(Duration(milliseconds: 500), () {
-      _updateRect();
-    });
+    if (widget.useIosViewportPath) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _updateRect();
+      });
+    } else {
+      // 500 ms is long enough for this widget to be built!
+      Future.delayed(Duration(milliseconds: 500), () {
+        _updateRect();
+      });
+    }
     return Container(
         key: _key,
         color: Color(0xAA000000),
@@ -3566,15 +3822,18 @@ class ImagePaint extends StatelessWidget {
   Widget build(BuildContext context) {
     final m = Provider.of<ImageModel>(context);
     final c = Provider.of<CanvasModel>(context);
+    final unifiedIos = isIOS && c.iosUnifiedViewportEnabled;
     var s = c.scale;
-    if (ffiModel.isPeerLinux) {
+    if (unifiedIos) {
+      s = s / c.iosDisplayScale;
+    } else if (ffiModel.isPeerLinux) {
       final displays = ffiModel.pi.getCurDisplays();
       if (displays.isNotEmpty) {
         s = s / displays[0].scale;
       }
     }
     if (s <= 0) s = 1.0;
-    final adjust = c.getAdjustY();
+    final adjust = unifiedIos ? 0.0 : c.getAdjustY();
     return CustomPaint(
       painter: ImagePainter(
           image: m.image,
@@ -3622,7 +3881,8 @@ class CursorPaint extends StatelessWidget {
       return Offstage();
     }
 
-    final adjust = c.getAdjustY();
+    final adjust =
+        isIOS && c.iosUnifiedViewportEnabled ? 0.0 : c.getAdjustY();
     if (isIOS) {
       final img = image;
       final listenable =

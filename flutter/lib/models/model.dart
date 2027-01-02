@@ -31,6 +31,7 @@ import 'package:flutter_hbb/models/ios_channel_fallback.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/ios_cursor_size.dart';
+import 'package:flutter_hbb/utils/ios_canvas_geometry.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 import 'package:tuple/tuple.dart';
 import 'package:image/image.dart' as img2;
@@ -1483,6 +1484,11 @@ class FfiModel with ChangeNotifier {
       _iosReconnectLoadingTimer?.isActive ?? false;
 
   @visibleForTesting
+  void debugSetDisplayRect(Rect? rect) {
+    _rect = rect;
+  }
+
+  @visibleForTesting
   bool get debugHasPendingRelayHintRetry =>
       _relayHintRetryTimer?.isActive ?? false;
 
@@ -2902,6 +2908,11 @@ class ImageModel with ChangeNotifier {
 
   ui.Image? get image => _image;
 
+  @visibleForTesting
+  void debugSetImage(ui.Image? image) {
+    _image = image;
+  }
+
   String id = '';
 
   late final SessionID sessionId;
@@ -3040,9 +3051,33 @@ class ImageModel with ChangeNotifier {
       }
     }
     if (_disposeIfStale(image, isCurrentSession)) return;
+    final previousImage = _image;
+    final dimensionsChanged = image != null &&
+        (previousImage == null ||
+            previousImage.width != image.width ||
+            previousImage.height != image.height);
     _image?.dispose();
     _image = image;
-    if (image != null) notifyListeners();
+    if (image != null) {
+      final canvasModel = parent.target?.canvasModel;
+      if (canvasModel != null &&
+          (isIOS || canvasModel.iosUnifiedViewportEnabled)) {
+        if (canvasModel.hasPendingIosReconnectViewState) {
+          final restored =
+              canvasModel.restoreIosReconnectViewState(imageCommitted: true);
+          if (!restored &&
+              !canvasModel.hasPendingIosReconnectViewState &&
+              parent.target?.closed != true &&
+              (isCurrentSession?.call() ?? true)) {
+            unawaited(canvasModel
+                .updateViewStyle(isCurrentSession: isCurrentSession));
+          }
+        } else if (canvasModel.iosUnifiedViewportEnabled && dimensionsChanged) {
+          canvasModel.onIosBitmapCommitted();
+        }
+      }
+      notifyListeners();
+    }
   }
 
   bool _disposeIfStale(ui.Image? image, bool Function()? isCurrentSession) {
@@ -3055,6 +3090,18 @@ class ImageModel with ChangeNotifier {
   // mobile only
   double get maxScale {
     if (_image == null) return 1.5;
+    final canvasModel = parent.target?.canvasModel;
+    if (canvasModel != null && canvasModel.iosUnifiedViewportEnabled) {
+      final displaySize = iosLogicalDisplaySize(
+        bitmapWidth: _image!.width.toDouble(),
+        bitmapHeight: _image!.height.toDouble(),
+        linuxDisplayScale: canvasModel.iosDisplayScale,
+      );
+      return iosScaleLimits(
+        baseViewport: canvasModel.iosBaseViewportForLimits,
+        logicalDisplaySize: displaySize,
+      ).maxScale;
+    }
     final size = parent.target!.canvasModel.getSize();
     final xscale = size.width / _image!.width;
     final yscale = size.height / _image!.height;
@@ -3064,6 +3111,18 @@ class ImageModel with ChangeNotifier {
   // mobile only
   double get minScale {
     if (_image == null) return 1.5;
+    final canvasModel = parent.target?.canvasModel;
+    if (canvasModel != null && canvasModel.iosUnifiedViewportEnabled) {
+      final displaySize = iosLogicalDisplaySize(
+        bitmapWidth: _image!.width.toDouble(),
+        bitmapHeight: _image!.height.toDouble(),
+        linuxDisplayScale: canvasModel.iosDisplayScale,
+      );
+      return iosScaleLimits(
+        baseViewport: canvasModel.iosBaseViewportForLimits,
+        logicalDisplaySize: displaySize,
+      ).minScale;
+    }
     final size = parent.target!.canvasModel.getSize();
     final xscale = size.width / _image!.width;
     final yscale = size.height / _image!.height;
@@ -3267,6 +3326,41 @@ class ViewStyle {
   }
 }
 
+double iosScaleForViewStyle({
+  required String style,
+  required Size baseViewport,
+  required Size logicalDisplaySize,
+  double customScale = 1.0,
+  bool ignoreDpi = false,
+  double devicePixelRatio = 1.0,
+  double fallbackScale = 1.0,
+}) {
+  final limits = iosScaleLimits(
+    baseViewport: baseViewport,
+    logicalDisplaySize: logicalDisplaySize,
+  );
+  final dpr = devicePixelRatio.isFinite && devicePixelRatio > 0
+      ? devicePixelRatio
+      : 1.0;
+  double nextScale;
+  if (style == kRemoteViewStyleAdaptive) {
+    nextScale = limits.minScale;
+  } else if (style == kRemoteViewStyleOriginal) {
+    nextScale = ignoreDpi ? 1.0 / dpr : 1.0;
+  } else if (style == kRemoteViewStyleCustom) {
+    nextScale = customScale.isFinite && customScale > 0
+        ? customScale
+        : fallbackScale;
+    if (ignoreDpi) nextScale /= dpr;
+  } else {
+    nextScale = fallbackScale;
+  }
+  if (!nextScale.isFinite || nextScale <= 0) {
+    nextScale = limits.minScale;
+  }
+  return nextScale < limits.minScale ? limits.minScale : nextScale;
+}
+
 enum EdgeScrollState {
   inactive,
   armed,
@@ -3321,6 +3415,30 @@ class EdgeScrollFallbackState {
   }
 }
 
+class _IosReconnectViewState {
+  const _IosReconnectViewState({
+    required this.x,
+    required this.y,
+    required this.scale,
+    required this.displayId,
+    required this.displayRect,
+    required this.bitmapWidth,
+    required this.bitmapHeight,
+    required this.linuxDisplayScale,
+    required this.orientation,
+  });
+
+  final double x;
+  final double y;
+  final double scale;
+  final int displayId;
+  final Rect? displayRect;
+  final int bitmapWidth;
+  final int bitmapHeight;
+  final double linuxDisplayScale;
+  final Orientation? orientation;
+}
+
 class CanvasModel with ChangeNotifier {
   // image offset of canvas
   double _x = 0;
@@ -3367,8 +3485,22 @@ class CanvasModel with ChangeNotifier {
   bool isMobileCanvasChanged = false;
   final Map<Orientation, (double x, double y, double scale)>
       _iosOrientationViewStates = {};
-  (double, double, double, int, int, int, Orientation?)?
-      _iosSavedReconnectViewState;
+  _IosReconnectViewState? _iosSavedReconnectViewState;
+
+  bool _iosUnifiedViewportEnabled = false;
+  Size? _iosViewportSize;
+  Size? _iosBaseViewportSize;
+  Size? _iosCommittedDisplaySize;
+  double? _iosCommittedDisplayScale;
+  double? _iosCustomScale;
+  Orientation? _iosWindowOrientation;
+  Offset _iosCanvasOrigin = Offset.zero;
+  double _iosUserX = 0;
+  double _iosUserY = 0;
+  double _iosUserScale = 1.0;
+  bool _iosPoseInitialized = false;
+  bool _iosViewportNotifyScheduled = false;
+  int _iosViewportNotifyEpoch = 0;
 
   final ScrollController _horizontal = ScrollController();
   final ScrollController _vertical = ScrollController();
@@ -3391,7 +3523,327 @@ class CanvasModel with ChangeNotifier {
   ViewStyle get viewStyle => _lastViewStyle;
   RxBool get imageOverflow => _imageOverflow;
   bool get hasPendingIosReconnectViewState =>
-      isIOS && _iosSavedReconnectViewState != null;
+      (isIOS || _iosUnifiedViewportEnabled) &&
+      _iosSavedReconnectViewState != null;
+  bool get iosUnifiedViewportEnabled => _iosUnifiedViewportEnabled;
+  Size? get iosViewportSize => _iosViewportSize;
+  Size? get iosBaseViewportSize => _iosBaseViewportSize;
+  Offset get iosCanvasViewportOrigin => _iosCanvasOrigin;
+  Orientation? get iosWindowOrientation => _iosWindowOrientation;
+  Size get iosBaseViewportForLimits =>
+      _iosBaseViewportSize ?? _iosViewportSize ?? getSize();
+
+  @visibleForTesting
+  void debugSetIosViewStyle(String style, {double? customScale}) {
+    final base = iosBaseViewportForLimits;
+    final display = _iosLogicalDisplaySizeForStyle;
+    _lastViewStyle = ViewStyle(
+      style: style,
+      width: base.width,
+      height: base.height,
+      displayWidth: (display?.width ?? getDisplayWidth().toDouble()).round(),
+      displayHeight: (display?.height ?? getDisplayHeight().toDouble()).round(),
+    );
+    _iosCustomScale = customScale;
+  }
+
+  double get iosDisplayScale {
+    if (parent.target?.ffiModel.isPeerLinux != true) return 1.0;
+    final displays =
+        parent.target?.ffiModel.pi.getCurDisplays() ?? const <Display>[];
+    if (displays.isEmpty) return 1.0;
+    final scale = displays.first.scale;
+    return scale.isFinite && scale > 0 ? scale : 1.0;
+  }
+
+  Size? get iosLogicalDisplaySizeForImage {
+    final image = parent.target?.imageModel.image;
+    if (image == null || image.width <= 0 || image.height <= 0) return null;
+    return iosLogicalDisplaySize(
+      bitmapWidth: image.width.toDouble(),
+      bitmapHeight: image.height.toDouble(),
+      linuxDisplayScale: iosDisplayScale,
+    );
+  }
+
+  Object get iosViewportSignature {
+    final viewport = _iosViewportSize;
+    final rect = parent.target?.ffiModel.rect;
+    final image = parent.target?.imageModel.image;
+    return Object.hash(
+      sessionId,
+      parent.target?.sessionGeneration,
+      parent.target?.ffiModel.iosReconnectEpoch,
+      parent.target?.ffiModel.rustConnectionRound,
+      parent.target?.ffiModel.pi.currentDisplay,
+      viewport?.width,
+      viewport?.height,
+      _iosCanvasOrigin,
+      _iosBaseViewportSize,
+      _iosWindowOrientation,
+      rect?.left,
+      rect?.top,
+      rect?.width,
+      rect?.height,
+      iosDisplayScale,
+      image?.width,
+      image?.height,
+    );
+  }
+
+  bool get _iosIsPortrait =>
+      (_iosWindowOrientation ?? Orientation.portrait) == Orientation.portrait;
+
+  Size? get _iosLogicalDisplaySizeForStyle {
+    final fromImage = iosLogicalDisplaySizeForImage;
+    if (fromImage != null) return fromImage;
+    final displays =
+        parent.target?.ffiModel.pi.getCurDisplays() ?? const <Display>[];
+    if (displays.isNotEmpty &&
+        displays.first.width > 0 &&
+        displays.first.height > 0) {
+      return iosLogicalDisplaySize(
+        bitmapWidth: displays.first.width.toDouble(),
+        bitmapHeight: displays.first.height.toDouble(),
+        linuxDisplayScale: iosDisplayScale,
+      );
+    }
+    final rect = parent.target?.ffiModel.rect;
+    if (rect != null && rect.width > 0 && rect.height > 0) return rect.size;
+    return null;
+  }
+
+  Size? get _iosEffectiveLogicalDisplaySize =>
+      iosLogicalDisplaySizeForImage ?? _iosLogicalDisplaySizeForStyle;
+
+  static bool _iosClose(double? a, double b) =>
+      a != null && (a - b).abs() <= 1e-6;
+
+  static bool _iosSizeClose(Size? a, Size b) =>
+      a != null && _iosClose(a.width, b.width) && _iosClose(a.height, b.height);
+
+  static bool _iosOffsetClose(Offset a, Offset b) =>
+      _iosClose(a.dx, b.dx) && _iosClose(a.dy, b.dy);
+
+  (double x, double y, double scale) _iosRestingPoseForOrientation({
+    required Orientation orientation,
+    required Size baseViewport,
+    required double x,
+    required double y,
+    required double scale,
+  }) {
+    final display = _iosEffectiveLogicalDisplaySize;
+    if (display == null ||
+        baseViewport.width <= 0 ||
+        baseViewport.height <= 0) {
+      return (x, y, scale);
+    }
+    final limits = iosScaleLimits(
+      baseViewport: baseViewport,
+      logicalDisplaySize: display,
+    );
+    var nextScale = scale.isFinite && scale > 0 ? scale : limits.minScale;
+    if (nextScale < limits.minScale) nextScale = limits.minScale;
+    final scaled = Size(
+      display.width * nextScale,
+      display.height * nextScale,
+    );
+    final resting = clampIosCanvasTranslation(
+      translation: Offset(x, y),
+      viewportSize: baseViewport,
+      scaledDisplaySize: scaled,
+      isPortrait: orientation == Orientation.portrait,
+      allowOverscroll: false,
+    );
+    return (resting.dx, resting.dy, nextScale);
+  }
+
+  void commitIosViewport({
+    required Size viewportSize,
+    required Size baseViewportSize,
+    required Orientation windowOrientation,
+    Offset canvasOrigin = Offset.zero,
+  }) {
+    final v = Size(
+      viewportSize.width.isFinite ? max(0.0, viewportSize.width) : 0.0,
+      viewportSize.height.isFinite ? max(0.0, viewportSize.height) : 0.0,
+    );
+    final b = Size(
+      baseViewportSize.width.isFinite
+          ? max(0.0, baseViewportSize.width)
+          : 0.0,
+      baseViewportSize.height.isFinite
+          ? max(0.0, baseViewportSize.height)
+          : 0.0,
+    );
+    final display = _iosEffectiveLogicalDisplaySize;
+    final displayScale = iosDisplayScale;
+    final sameViewport = _iosUnifiedViewportEnabled &&
+        _iosPoseInitialized &&
+        _iosSizeClose(_iosViewportSize, v) &&
+        _iosSizeClose(_iosBaseViewportSize, b) &&
+        _iosWindowOrientation == windowOrientation &&
+        _iosOffsetClose(_iosCanvasOrigin, canvasOrigin) &&
+        display != null &&
+        _iosSizeClose(_iosCommittedDisplaySize, display) &&
+        _iosClose(_iosCommittedDisplayScale, displayScale);
+    if (sameViewport) {
+      return;
+    }
+    final changed = !_iosUnifiedViewportEnabled ||
+        !_iosSizeClose(_iosViewportSize, v) ||
+        !_iosSizeClose(_iosBaseViewportSize, b) ||
+        _iosWindowOrientation != windowOrientation ||
+        !_iosOffsetClose(_iosCanvasOrigin, canvasOrigin) ||
+        display == null ||
+        !_iosSizeClose(_iosCommittedDisplaySize, display) ||
+        !_iosClose(_iosCommittedDisplayScale, displayScale);
+    _iosUnifiedViewportEnabled = true;
+    final previousApplied = _appliedOrientation;
+    final orientationChanged =
+        previousApplied != null && previousApplied != windowOrientation;
+    if (orientationChanged && _iosPoseInitialized) {
+      final previousBase = _iosBaseViewportSize ?? _iosViewportSize ?? b;
+      _iosOrientationViewStates[previousApplied] =
+          _iosRestingPoseForOrientation(
+        orientation: previousApplied,
+        baseViewport: previousBase,
+        x: _iosUserX,
+        y: _iosUserY,
+        scale: _iosUserScale,
+      );
+    }
+    _iosViewportSize = v;
+    _iosBaseViewportSize = b;
+    _iosCanvasOrigin = canvasOrigin;
+    _iosWindowOrientation = windowOrientation;
+    _size = v;
+    if (previousApplied == null) {
+      _appliedOrientation = windowOrientation;
+    } else if (orientationChanged) {
+      _appliedOrientation = windowOrientation;
+      final saved = _iosOrientationViewStates[windowOrientation];
+      if (saved != null) {
+        final restored = _iosRestingPoseForOrientation(
+          orientation: windowOrientation,
+          baseViewport: b,
+          x: saved.$1,
+          y: saved.$2,
+          scale: saved.$3,
+        );
+        _iosUserX = restored.$1;
+        _iosUserY = restored.$2;
+        _iosUserScale = restored.$3;
+        _iosPoseInitialized = true;
+      } else if (display != null && b.width > 0 && b.height > 0) {
+        final nextScale = iosScaleForViewStyle(
+          style: _lastViewStyle.style,
+          baseViewport: b,
+          logicalDisplaySize: display,
+          customScale: _iosCustomScale ?? 1.0,
+          ignoreDpi: kIgnoreDpi,
+          devicePixelRatio: ui.window.devicePixelRatio,
+          fallbackScale: _iosUserScale,
+        );
+        final scaled = Size(
+          display.width * nextScale,
+          display.height * nextScale,
+        );
+        final centered = clampIosCanvasTranslation(
+          translation: Offset(
+            (b.width - scaled.width) / 2.0,
+            (b.height - scaled.height) / 2.0,
+          ),
+          viewportSize: b,
+          scaledDisplaySize: scaled,
+          isPortrait: windowOrientation == Orientation.portrait,
+          allowOverscroll: false,
+        );
+        _iosUserX = centered.dx;
+        _iosUserY = centered.dy;
+        _iosUserScale = nextScale;
+        _iosPoseInitialized = true;
+      }
+    }
+    if (!_iosPoseInitialized && display != null) {
+      final currentScale = _scale.isFinite && _scale > 0 ? _scale : 1.0;
+      _iosUserX = _x;
+      _iosUserY = _y;
+      _iosUserScale = currentScale;
+      _iosPoseInitialized = true;
+    }
+    _projectIosUserPose();
+    _syncIosViewStyle();
+    _iosCommittedDisplaySize = display;
+    _iosCommittedDisplayScale = displayScale;
+    if (changed) _scheduleIosViewportNotify();
+  }
+
+  void _scheduleIosViewportNotify() {
+    if (_iosViewportNotifyScheduled) return;
+    _iosViewportNotifyScheduled = true;
+    final startSessionId = sessionId;
+    final startGeneration = parent.target?.sessionGeneration;
+    final startRound = parent.target?.ffiModel.connectionRound;
+    final startEpoch = parent.target?.ffiModel.iosReconnectEpoch;
+    final startNotifyEpoch = _iosViewportNotifyEpoch;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _iosViewportNotifyScheduled = false;
+      if (startNotifyEpoch != _iosViewportNotifyEpoch) return;
+      final ffi = parent.target;
+      if (ffi == null || ffi.closed) return;
+      if (ffi.sessionId != startSessionId ||
+          ffi.sessionGeneration != startGeneration ||
+          ffi.ffiModel.connectionRound != startRound ||
+          ffi.ffiModel.iosReconnectEpoch != startEpoch) {
+        return;
+      }
+      notifyListeners();
+    });
+  }
+
+  void onIosBitmapCommitted() {
+    if (!_iosUnifiedViewportEnabled) return;
+    final display = _iosEffectiveLogicalDisplaySize;
+    if (display == null) return;
+    if (!_iosPoseInitialized) {
+      _iosUserX = _x;
+      _iosUserY = _y;
+      _iosUserScale = _scale.isFinite && _scale > 0 ? _scale : 1.0;
+      _iosPoseInitialized = true;
+    }
+    _projectIosUserPose();
+    _syncIosViewStyle();
+    notifyListeners();
+  }
+
+  void _projectIosUserPose({bool allowOverscroll = false}) {
+    final viewport = _iosViewportSize;
+    final display = _iosEffectiveLogicalDisplaySize;
+    if (viewport == null || display == null) return;
+    if (viewport.width <= 0 || viewport.height <= 0) return;
+    final limits = iosScaleLimits(
+      baseViewport: iosBaseViewportForLimits,
+      logicalDisplaySize: display,
+    );
+    var nextScale = _iosUserScale;
+    if (!nextScale.isFinite || nextScale <= 0) nextScale = limits.minScale;
+    if (nextScale < limits.minScale) nextScale = limits.minScale;
+    final scaled = Size(
+      display.width * nextScale,
+      display.height * nextScale,
+    );
+    final next = clampIosCanvasTranslation(
+      translation: Offset(_iosUserX, _iosUserY),
+      viewportSize: viewport,
+      scaledDisplaySize: scaled,
+      isPortrait: _iosIsPortrait,
+      allowOverscroll: allowOverscroll,
+    );
+    _scale = nextScale;
+    _x = next.dx;
+    _y = next.dy;
+  }
 
   void setMobileBottomOverlayHeight(double height) {
     final next = max(0.0, height);
@@ -3441,6 +3893,9 @@ class CanvasModel with ChangeNotifier {
       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
 
   Size getSize() {
+    if (_iosUnifiedViewportEnabled) {
+      return _iosViewportSize ?? Size.zero;
+    }
     final mediaData = MediaQueryData.fromView(ui.window);
     final size = mediaData.size;
     // If minimized, w or h may be negative here.
@@ -3478,12 +3933,19 @@ class CanvasModel with ChangeNotifier {
 
   // mobile only
   double getAdjustY() {
+    if (_iosUnifiedViewportEnabled) return 0.0;
     final bottom =
         parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ?? 0;
     return max(bottom - MediaQueryData.fromView(ui.window).padding.top, 0);
   }
 
-  updateSize() => _size = getSize();
+  updateSize() {
+    if (_iosUnifiedViewportEnabled) {
+      _size = _iosViewportSize ?? Size.zero;
+    } else {
+      _size = getSize();
+    }
+  }
 
   updateViewStyle({
     refreshMousePos = true,
@@ -3492,8 +3954,102 @@ class CanvasModel with ChangeNotifier {
   }) async {
     bool isStale() =>
         isCurrentSession != null && !isCurrentSession();
+    final startSessionId = sessionId;
+    final startSessionGeneration = parent.target?.sessionGeneration;
+    final startDisplayId = parent.target?.ffiModel.pi.currentDisplay;
+    final startDisplayRect = parent.target?.ffiModel.rect;
+    final startDisplayScale = iosDisplayScale;
+    bool isIosStyleStale() {
+      if (!_iosUnifiedViewportEnabled) return false;
+      final ffi = parent.target;
+      if (ffi == null || ffi.closed) return true;
+      return ffi.sessionId != startSessionId ||
+          ffi.sessionGeneration != startSessionGeneration ||
+          ffi.ffiModel.pi.currentDisplay != startDisplayId ||
+          ffi.ffiModel.rect != startDisplayRect ||
+          (iosDisplayScale - startDisplayScale).abs() > 1e-6;
+    }
     final style = await bind.sessionGetViewStyle(sessionId: sessionId);
-    if (style == null || isStale()) {
+    if (style == null || isStale() || isIosStyleStale()) {
+      return;
+    }
+
+    if (_iosUnifiedViewportEnabled) {
+      var customScale = 1.0;
+      if (style == kRemoteViewStyleCustom) {
+        try {
+          customScale = await getSessionCustomScale(sessionId);
+          _iosCustomScale = customScale;
+        } catch (e, stack) {
+          debugPrint('Error in getSessionCustomScale: $e');
+          debugPrintStack(stackTrace: stack);
+          customScale = 1.0;
+        }
+        if (isStale() || isIosStyleStale()) return;
+      }
+      final base = iosBaseViewportForLimits;
+      final display =
+          _iosLogicalDisplaySizeForStyle ?? _iosEffectiveLogicalDisplaySize;
+      final displayWidth = display?.width ?? getDisplayWidth().toDouble();
+      final displayHeight = display?.height ?? getDisplayHeight().toDouble();
+      final viewStyle = ViewStyle(
+        style: style,
+        width: base.width,
+        height: base.height,
+        displayWidth: displayWidth.round(),
+        displayHeight: displayHeight.round(),
+      );
+      if (_lastViewStyle == viewStyle && style != kRemoteViewStyleCustom) {
+        return;
+      }
+      var nextScale =
+          style == kRemoteViewStyleCustom ? customScale : viewStyle.scale;
+      if (style == kRemoteViewStyleAdaptive && display != null) {
+        nextScale = iosScaleLimits(
+          baseViewport: base,
+          logicalDisplaySize: display,
+        ).minScale;
+      }
+      if (_lastViewStyle.style != viewStyle.style) {
+        _resetScroll();
+      }
+      _lastViewStyle = viewStyle;
+      _devicePixelRatio = ui.window.devicePixelRatio;
+      if (kIgnoreDpi) {
+        if (style == kRemoteViewStyleOriginal) {
+          nextScale = 1.0 / _devicePixelRatio;
+        } else if (nextScale != 0 && style == kRemoteViewStyleCustom) {
+          nextScale /= _devicePixelRatio;
+        }
+      }
+      if (display != null) {
+        final minS = iosScaleLimits(
+          baseViewport: base,
+          logicalDisplaySize: display,
+        ).minScale;
+        if (!nextScale.isFinite || nextScale < minS) nextScale = minS;
+      } else if (!nextScale.isFinite || nextScale <= 0) {
+        nextScale = 1.0;
+      }
+      _iosUserScale = nextScale;
+      _iosPoseInitialized = true;
+      _resetCanvasOffset(displayWidth.round(), displayHeight.round());
+      _syncIosViewStyle();
+      final overflow = _x < 0 || y < 0;
+      if (_imageOverflow.value != overflow) {
+        _imageOverflow.value = overflow;
+      }
+      if (notify) {
+        notifyListeners();
+      }
+      if (!isMobile && refreshMousePos) {
+        parent.target?.inputModel.refreshMousePos();
+      }
+      tryUpdateScrollStyle(
+        Duration.zero,
+        style,
+        isCurrentSession: isCurrentSession,
+      );
       return;
     }
 
@@ -3522,6 +4078,7 @@ class CanvasModel with ChangeNotifier {
     if (style == kRemoteViewStyleCustom) {
       try {
         nextScale = await getSessionCustomScale(sessionId);
+        _iosCustomScale = nextScale;
       } catch (e, stack) {
         debugPrint('Error in getSessionCustomScale: $e');
         debugPrintStack(stackTrace: stack);
@@ -3562,11 +4119,45 @@ class CanvasModel with ChangeNotifier {
   }
 
   _resetCanvasOffset(int displayWidth, int displayHeight) {
+    if (_iosUnifiedViewportEnabled) {
+      final display = _iosEffectiveLogicalDisplaySize ??
+          Size(displayWidth.toDouble(), displayHeight.toDouble());
+      _centerIosUserPose(display);
+      return;
+    }
     _x = (size.width - displayWidth * _scale) / 2;
     _y = (size.height - displayHeight * _scale) / 2;
     if (isMobile) {
       _moveToCenterCursor();
     }
+  }
+
+  void _centerIosUserPose(Size display) {
+    final base = _iosBaseViewportSize ?? _iosViewportSize;
+    if (base == null || base.width <= 0 || base.height <= 0) return;
+    final scale = _iosUserScale;
+    var nextX = (base.width - display.width * scale) / 2.0;
+    var nextY = (base.height - display.height * scale) / 2.0;
+    final scaled = Size(display.width * scale, display.height * scale);
+    if (isMobile) {
+      final cursor = parent.target?.cursorModel;
+      final imageRect = parent.target?.ffiModel.rect;
+      if (cursor != null && imageRect != null) {
+        final minX = base.width - scaled.width;
+        final minY = base.height - scaled.height;
+        final center = cursor.getCanvasOffsetToCenterCursor();
+        if (minX < 0) {
+          nextX = min(max(center.dx, minX), 0.0);
+        }
+        if (minY < 0) {
+          nextY = min(max(center.dy, minY), 0.0);
+        }
+      }
+    }
+    _iosUserX = nextX;
+    _iosUserY = nextY;
+    _iosPoseInitialized = true;
+    _projectIosUserPose();
   }
 
   tryUpdateScrollStyle(Duration duration, String? style,
@@ -3624,9 +4215,17 @@ class CanvasModel with ChangeNotifier {
   }
 
   void update(double x, double y, double scale) {
-    _x = x;
-    _y = y;
-    _scale = scale;
+    if (_iosUnifiedViewportEnabled) {
+      _iosUserX = x.isFinite ? x : 0.0;
+      _iosUserY = y.isFinite ? y : 0.0;
+      _iosUserScale = scale.isFinite && scale > 0 ? scale : 1.0;
+      _iosPoseInitialized = true;
+      _projectIosUserPose();
+    } else {
+      _x = x;
+      _y = y;
+      _scale = scale;
+    }
     notifyListeners();
   }
 
@@ -3841,70 +4440,160 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
+  bool get _iosViewStateEnabled => isIOS || _iosUnifiedViewportEnabled;
+
   void clearIosReconnectViewState() {
-    if (!isIOS) return;
+    if (!_iosViewStateEnabled) return;
     _iosSavedReconnectViewState = null;
   }
 
   void saveIosReconnectViewState() {
-    if (!isIOS) return;
+    if (!_iosViewStateEnabled) return;
     if (_iosSavedReconnectViewState != null) return;
     final image = parent.target?.imageModel.image;
-    if (image == null || image.width <= 0 || image.height <= 0) return;
-    final displayId = parent.target?.ffiModel.pi.currentDisplay ?? 0;
-    _iosSavedReconnectViewState = (
-      _x,
-      _y,
-      _scale,
-      displayId,
-      image.width,
-      image.height,
-      _appliedOrientation,
+    final ffiModel = parent.target?.ffiModel;
+    if (ffiModel == null ||
+        image == null ||
+        image.width <= 0 ||
+        image.height <= 0) {
+      return;
+    }
+    final displayId = ffiModel.pi.currentDisplay;
+    var x = _x;
+    var y = _y;
+    var scale = _scale;
+    if (_iosUnifiedViewportEnabled && _iosPoseInitialized) {
+      x = _iosUserX;
+      y = _iosUserY;
+      scale = _iosUserScale;
+      final display = iosLogicalDisplaySize(
+        bitmapWidth: image.width.toDouble(),
+        bitmapHeight: image.height.toDouble(),
+        linuxDisplayScale: iosDisplayScale,
+      );
+      final base = iosBaseViewportForLimits;
+      if (base.width > 0 && base.height > 0) {
+        final limits = iosScaleLimits(
+          baseViewport: base,
+          logicalDisplaySize: display,
+        );
+        if (!scale.isFinite || scale < limits.minScale) {
+          scale = limits.minScale;
+        }
+        final scaled = Size(display.width * scale, display.height * scale);
+        final resting = clampIosCanvasTranslation(
+          translation: Offset(x, y),
+          viewportSize: base,
+          scaledDisplaySize: scaled,
+          isPortrait:
+              (_appliedOrientation ?? _iosWindowOrientation ?? Orientation.portrait) ==
+                  Orientation.portrait,
+          allowOverscroll: false,
+        );
+        x = resting.dx;
+        y = resting.dy;
+      }
+    }
+    _iosSavedReconnectViewState = _IosReconnectViewState(
+      x: x,
+      y: y,
+      scale: scale,
+      displayId: displayId,
+      displayRect: ffiModel.rect,
+      bitmapWidth: image.width,
+      bitmapHeight: image.height,
+      linuxDisplayScale: iosDisplayScale,
+      orientation: _appliedOrientation ?? _iosWindowOrientation,
     );
   }
 
-  bool restoreIosReconnectViewState() {
-    if (!isIOS) return false;
+  bool restoreIosReconnectViewState({bool imageCommitted = false}) {
+    if (!_iosViewStateEnabled) return false;
     final saved = _iosSavedReconnectViewState;
     if (saved == null) return false;
     final ffiModel = parent.target?.ffiModel;
     if (ffiModel == null) return false;
-    if (ffiModel.pi.currentDisplay != saved.$4) {
-      if (ffiModel.pendingMonitorRestore == saved.$4) return false;
+    if (ffiModel.pi.currentDisplay != saved.displayId) {
+      if (ffiModel.pendingMonitorRestore == saved.displayId) return false;
       _iosSavedReconnectViewState = null;
       return false;
     }
     final image = parent.target?.imageModel.image;
-    if (image == null || image.width != saved.$5 || image.height != saved.$6) {
+    if (image == null ||
+        image.width != saved.bitmapWidth ||
+        image.height != saved.bitmapHeight) {
+      if (imageCommitted) {
+        _iosSavedReconnectViewState = null;
+      }
+      return false;
+    }
+    final displayRect = ffiModel.rect;
+    if (displayRect == null ||
+        displayRect != saved.displayRect ||
+        (saved.linuxDisplayScale - iosDisplayScale).abs() > 1e-6) {
+      _iosSavedReconnectViewState = null;
+      return false;
+    }
+    if (saved.orientation != null &&
+        saved.orientation != (_appliedOrientation ?? _iosWindowOrientation)) {
+      _iosSavedReconnectViewState = null;
       return false;
     }
     _iosSavedReconnectViewState = null;
-    final displayRect = ffiModel.rect;
-    if (displayRect == null ||
-        displayRect.width.toInt() != saved.$5 ||
-        displayRect.height.toInt() != saved.$6 ||
-        (saved.$7 != null && saved.$7 != _appliedOrientation)) {
-      return false;
-    }
     _size = getSize();
     _syncIosViewStyle();
-    var nextScale = saved.$3;
-    final fitScale = min(_size.width / saved.$5, _size.height / saved.$6);
-    if (nextScale < fitScale) {
-      nextScale = fitScale;
+    if (_iosUnifiedViewportEnabled) {
+      final display = iosLogicalDisplaySize(
+        bitmapWidth: image.width.toDouble(),
+        bitmapHeight: image.height.toDouble(),
+        linuxDisplayScale: iosDisplayScale,
+      );
+      final limits = iosScaleLimits(
+        baseViewport: iosBaseViewportForLimits,
+        logicalDisplaySize: display,
+      );
+      var nextScale = saved.scale;
+      if (!nextScale.isFinite || nextScale < limits.minScale) {
+        nextScale = limits.minScale;
+      }
+      _iosUserX = saved.x;
+      _iosUserY = saved.y;
+      _iosUserScale = nextScale;
+      _iosPoseInitialized = true;
+      _projectIosUserPose();
+    } else {
+      var nextScale = saved.scale;
+      final fitScale =
+          min(_size.width / saved.bitmapWidth, _size.height / saved.bitmapHeight);
+      if (nextScale < fitScale) {
+        nextScale = fitScale;
+      }
+      _x = saved.x;
+      _y = saved.y;
+      _scale = nextScale;
+      _clampIosCanvasOffset();
     }
-    _x = saved.$1;
-    _y = saved.$2;
-    _scale = nextScale;
-    _clampIosCanvasOffset();
     isMobileCanvasChanged = true;
     notifyListeners();
     return true;
   }
 
   void saveIosOrientationViewState(Orientation orientation) {
-    if (!isIOS) return;
+    if (!_iosViewStateEnabled) return;
     if (orientation != _appliedOrientation) return;
+    if (_iosUnifiedViewportEnabled && _iosPoseInitialized) {
+      final base = _iosBaseViewportSize ?? _iosViewportSize;
+      _iosOrientationViewStates[orientation] = base != null
+          ? _iosRestingPoseForOrientation(
+              orientation: orientation,
+              baseViewport: base,
+              x: _iosUserX,
+              y: _iosUserY,
+              scale: _iosUserScale,
+            )
+          : (_iosUserX, _iosUserY, _iosUserScale);
+      return;
+    }
     final keyboardOffset = _offsetBeforeMobileSoftKeyboard;
     final keyboardScale = _scaleBeforeMobileSoftKeyboard;
     if (keyboardOffset != null &&
@@ -3921,41 +4610,77 @@ class CanvasModel with ChangeNotifier {
   }
 
   bool applyIosOrientation(Orientation orientation) {
-    if (!isIOS) return false;
+    if (!_iosViewStateEnabled) return false;
+    if (_iosUnifiedViewportEnabled) {
+      return _appliedOrientation == orientation;
+    }
     if (_appliedOrientation == orientation) return true;
     final previous = _appliedOrientation;
     if (previous != null) {
       saveIosOrientationViewState(previous);
     }
     _appliedOrientation = orientation;
+    _iosWindowOrientation = orientation;
     return restoreIosOrientationViewState(orientation);
   }
 
   bool restoreIosOrientationViewState(Orientation orientation) {
-    if (!isIOS) return false;
+    if (!_iosViewStateEnabled) return false;
     final saved = _iosOrientationViewStates[orientation];
     if (saved == null) return false;
     _size = getSize();
     _syncIosViewStyle();
-    final image = parent.target?.imageModel.image;
-    var nextScale = saved.$3;
-    if (image != null && image.width > 0 && image.height > 0) {
-      final fitScale =
-          min(_size.width / image.width, _size.height / image.height);
-      if (nextScale < fitScale) {
-        nextScale = fitScale;
+    if (_iosUnifiedViewportEnabled) {
+      final display = _iosEffectiveLogicalDisplaySize;
+      var nextScale = saved.$3;
+      if (display != null) {
+        final limits = iosScaleLimits(
+          baseViewport: iosBaseViewportForLimits,
+          logicalDisplaySize: display,
+        );
+        if (!nextScale.isFinite || nextScale < limits.minScale) {
+          nextScale = limits.minScale;
+        }
       }
+      _iosUserX = saved.$1;
+      _iosUserY = saved.$2;
+      _iosUserScale = nextScale;
+      _iosPoseInitialized = true;
+      _projectIosUserPose();
+    } else {
+      final image = parent.target?.imageModel.image;
+      var nextScale = saved.$3;
+      if (image != null && image.width > 0 && image.height > 0) {
+        final fitScale =
+            min(_size.width / image.width, _size.height / image.height);
+        if (nextScale < fitScale) {
+          nextScale = fitScale;
+        }
+      }
+      _x = saved.$1;
+      _y = saved.$2;
+      _scale = nextScale;
+      _clampIosCanvasOffset();
     }
-    _x = saved.$1;
-    _y = saved.$2;
-    _scale = nextScale;
-    _clampIosCanvasOffset();
     isMobileCanvasChanged = true;
     notifyListeners();
     return true;
   }
 
   void _syncIosViewStyle() {
+    if (_iosUnifiedViewportEnabled) {
+      final base = _iosBaseViewportSize ?? _size;
+      final display = _iosLogicalDisplaySizeForStyle;
+      _lastViewStyle = ViewStyle(
+        style: _lastViewStyle.style,
+        width: base.width,
+        height: base.height,
+        displayWidth: (display?.width ?? getDisplayWidth().toDouble()).round(),
+        displayHeight:
+            (display?.height ?? getDisplayHeight().toDouble()).round(),
+      );
+      return;
+    }
     _lastViewStyle = ViewStyle(
       style: _lastViewStyle.style,
       width: _size.width,
@@ -3966,6 +4691,27 @@ class CanvasModel with ChangeNotifier {
   }
 
   void _clampIosCanvasOffset() {
+    if (_iosUnifiedViewportEnabled) {
+      final display = _iosEffectiveLogicalDisplaySize;
+      final viewport = _iosViewportSize;
+      if (display == null ||
+          viewport == null ||
+          viewport.width <= 0 ||
+          viewport.height <= 0) {
+        return;
+      }
+      final scaled = Size(display.width * _scale, display.height * _scale);
+      final next = clampIosCanvasTranslation(
+        translation: Offset(_x, _y),
+        viewportSize: viewport,
+        scaledDisplaySize: scaled,
+        isPortrait: _iosIsPortrait,
+        allowOverscroll: false,
+      );
+      _x = next.dx;
+      _y = next.dy;
+      return;
+    }
     if (!isIOS) return;
     final image = parent.target?.imageModel.image;
     if (image == null) return;
@@ -3986,7 +4732,82 @@ class CanvasModel with ChangeNotifier {
     }
   }
 
+  void clampIosCanvasToResting() {
+    if (_iosUnifiedViewportEnabled) {
+      final beforeX = _x;
+      final beforeY = _y;
+      _clampIosCanvasOffset();
+      if ((_x - beforeX).abs() > 1e-6 || (_y - beforeY).abs() > 1e-6) {
+        notifyListeners();
+      }
+      return;
+    }
+    if (!isIOS) return;
+    _clampIosCanvasOffset();
+    notifyListeners();
+  }
+
+  Offset get iosRestingDisplayTranslation {
+    if (!_iosUnifiedViewportEnabled) return Offset(_x, _y);
+    final display = _iosEffectiveLogicalDisplaySize;
+    final viewport = _iosViewportSize;
+    if (display == null || viewport == null) return Offset(_x, _y);
+    return clampIosCanvasTranslation(
+      translation: Offset(_x, _y),
+      viewportSize: viewport,
+      scaledDisplaySize: Size(display.width * _scale, display.height * _scale),
+      isPortrait: _iosIsPortrait,
+      allowOverscroll: false,
+    );
+  }
+
+  void applyIosOverscrollSnapFrame({
+    required Offset start,
+    required Offset target,
+    required double t,
+  }) {
+    if (!_iosUnifiedViewportEnabled || !t.isFinite) return;
+    final clamped = t.clamp(0.0, 1.0).toDouble();
+    final nextX =
+        clamped >= 1.0 ? target.dx : start.dx + (target.dx - start.dx) * clamped;
+    final nextY =
+        clamped >= 1.0 ? target.dy : start.dy + (target.dy - start.dy) * clamped;
+    if ((nextX - _x).abs() < 1e-6 && (nextY - _y).abs() < 1e-6) return;
+    _x = nextX;
+    _y = nextY;
+    notifyListeners();
+  }
+
   panX(double dx) {
+    if (_iosUnifiedViewportEnabled) {
+      if (!dx.isFinite) return;
+      final display = _iosEffectiveLogicalDisplaySize;
+      final viewport = _iosViewportSize;
+      if (display == null ||
+          viewport == null ||
+          viewport.width <= 0 ||
+          viewport.height <= 0) {
+        return;
+      }
+      final scaled = Size(display.width * _scale, display.height * _scale);
+      final bounds = iosRestingAxisBounds(
+        viewportAxis: viewport.width,
+        scaledAxis: scaled.width,
+        isVertical: false,
+        isPortrait: _iosIsPortrait,
+      );
+      final oldX = _x;
+      _x = (_x + dx).clamp(bounds.min, bounds.max).toDouble();
+      if ((_x - oldX).abs() > 1e-6) {
+        _iosUserX = _x;
+      }
+      _iosPoseInitialized = true;
+      if (isMobile) {
+        isMobileCanvasChanged = true;
+      }
+      notifyListeners();
+      return;
+    }
     _x += dx;
     _clampIosCanvasOffset();
     if (isMobile) {
@@ -3998,6 +4819,11 @@ class CanvasModel with ChangeNotifier {
   resetOffset() {
     if (isWebDesktop) {
       updateViewStyle();
+    } else if (_iosUnifiedViewportEnabled) {
+      _iosUserScale = _scale;
+      final display = _iosEffectiveLogicalDisplaySize ??
+          Size(getDisplayWidth().toDouble(), getDisplayHeight().toDouble());
+      _centerIosUserPose(display);
     } else {
       _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
     }
@@ -4005,8 +4831,80 @@ class CanvasModel with ChangeNotifier {
   }
 
   panY(double dy) {
+    if (_iosUnifiedViewportEnabled) {
+      if (!dy.isFinite) return;
+      final display = _iosEffectiveLogicalDisplaySize;
+      final viewport = _iosViewportSize;
+      if (display == null ||
+          viewport == null ||
+          viewport.width <= 0 ||
+          viewport.height <= 0) {
+        return;
+      }
+      final scaled = Size(display.width * _scale, display.height * _scale);
+      final bounds = iosRestingAxisBounds(
+        viewportAxis: viewport.height,
+        scaledAxis: scaled.height,
+        isVertical: true,
+        isPortrait: _iosIsPortrait,
+      );
+      final oldY = _y;
+      _y = (_y + dy).clamp(bounds.min, bounds.max).toDouble();
+      if ((_y - oldY).abs() > 1e-6) {
+        _iosUserY = _y;
+      }
+      _iosPoseInitialized = true;
+      if (isMobile) {
+        isMobileCanvasChanged = true;
+      }
+      notifyListeners();
+      return;
+    }
     _y += dy;
     _clampIosCanvasOffset();
+    if (isMobile) {
+      isMobileCanvasChanged = true;
+    }
+    notifyListeners();
+  }
+
+  void panIos(double dx, double dy, {bool allowOverscroll = false}) {
+    if (!_iosUnifiedViewportEnabled) {
+      if (dx != 0) panX(dx);
+      if (dy != 0) panY(dy);
+      return;
+    }
+    if (!dx.isFinite || !dy.isFinite) return;
+    final display = _iosEffectiveLogicalDisplaySize;
+    final viewport = _iosViewportSize;
+    if (display == null ||
+        viewport == null ||
+        viewport.width <= 0 ||
+        viewport.height <= 0) {
+      return;
+    }
+    final scaled = Size(display.width * _scale, display.height * _scale);
+    final oldX = _x;
+    final oldY = _y;
+    final next = clampIosCanvasTranslation(
+      translation: Offset(_x + dx, _y + dy),
+      viewportSize: viewport,
+      scaledDisplaySize: scaled,
+      isPortrait: _iosIsPortrait,
+      allowOverscroll: allowOverscroll,
+    );
+    _x = next.dx;
+    _y = next.dy;
+    final resting = clampIosCanvasTranslation(
+      translation: Offset(_x, _y),
+      viewportSize: viewport,
+      scaledDisplaySize: scaled,
+      isPortrait: _iosIsPortrait,
+      allowOverscroll: false,
+    );
+    if ((_x - oldX).abs() > 1e-6) _iosUserX = resting.dx;
+    if ((_y - oldY).abs() > 1e-6) _iosUserY = resting.dy;
+    _iosPoseInitialized = true;
     if (isMobile) {
       isMobileCanvasChanged = true;
     }
@@ -4016,6 +4914,56 @@ class CanvasModel with ChangeNotifier {
   // mobile only
   updateScale(double v, Offset focalPoint) {
     if (parent.target?.imageModel.image == null) return;
+    if (_iosUnifiedViewportEnabled) {
+      if (!v.isFinite || v <= 0) return;
+      final display = _iosEffectiveLogicalDisplaySize;
+      final viewport = _iosViewportSize;
+      if (display == null ||
+          viewport == null ||
+          viewport.width <= 0 ||
+          viewport.height <= 0) {
+        return;
+      }
+      final s = _scale;
+      if (!s.isFinite || s <= 0) return;
+      final oldX = _x;
+      final oldY = _y;
+      final limits = iosScaleLimits(
+        baseViewport: iosBaseViewportForLimits,
+        logicalDisplaySize: display,
+      );
+      final nextScale =
+          (s * v).clamp(limits.minScale, limits.maxScale).toDouble();
+      final ratio = nextScale / s;
+      final tx = focalPoint.dx - (focalPoint.dx - _x) * ratio;
+      final ty = focalPoint.dy - (focalPoint.dy - _y) * ratio;
+      final scaled = Size(display.width * nextScale, display.height * nextScale);
+      final resting = clampIosCanvasTranslation(
+        translation: Offset(tx, ty),
+        viewportSize: viewport,
+        scaledDisplaySize: scaled,
+        isPortrait: _iosIsPortrait,
+        allowOverscroll: false,
+      );
+      _scale = nextScale;
+      _x = resting.dx;
+      _y = resting.dy;
+      if ((nextScale - s).abs() > 1e-9) {
+        _iosUserScale = nextScale;
+      }
+      if ((_x - oldX).abs() > 1e-6) {
+        _iosUserX = resting.dx;
+      }
+      if ((_y - oldY).abs() > 1e-6) {
+        _iosUserY = resting.dy;
+      }
+      _iosPoseInitialized = true;
+      if (isMobile) {
+        isMobileCanvasChanged = true;
+      }
+      notifyListeners();
+      return;
+    }
     final s = _scale;
     _scale *= v;
     final maxs = parent.target?.imageModel.maxScale ?? 1;
@@ -4045,9 +4993,77 @@ class CanvasModel with ChangeNotifier {
     required double scaleFactor,
     required Offset prevLocalFocal,
     required Offset localFocal,
+    bool allowOverscroll = false,
+    double? gestureStartScale,
   }) {
     if (!scaleFactor.isFinite || scaleFactor <= 0) return;
     if (parent.target?.imageModel.image == null) return;
+    if (_iosUnifiedViewportEnabled) {
+      final display = _iosEffectiveLogicalDisplaySize;
+      final viewport = _iosViewportSize;
+      if (display == null ||
+          viewport == null ||
+          viewport.width <= 0 ||
+          viewport.height <= 0) {
+        return;
+      }
+      final limits = iosScaleLimits(
+        baseViewport: iosBaseViewportForLimits,
+        logicalDisplaySize: display,
+        gestureStartScale: gestureStartScale,
+      );
+      final result = computeIosTwoFingerPinchTransform(
+        currentScale: _scale,
+        currentX: _x,
+        currentY: _y,
+        adjustY: 0.0,
+        scaleFactor: scaleFactor,
+        minScale: limits.minScale,
+        maxScale: limits.maxScale,
+        prevLocalFocal: prevLocalFocal,
+        localFocal: localFocal,
+      );
+      final scaled =
+          Size(display.width * result.scale, display.height * result.scale);
+      final oldX = _x;
+      final oldY = _y;
+      final oldScale = _scale;
+      final clamped = clampIosCanvasTranslation(
+        translation: Offset(result.x, result.y),
+        viewportSize: viewport,
+        scaledDisplaySize: scaled,
+        isPortrait: _iosIsPortrait,
+        allowOverscroll: allowOverscroll,
+      );
+      _scale = result.scale;
+      _x = clamped.dx;
+      _y = clamped.dy;
+      final resting = clampIosCanvasTranslation(
+        translation: Offset(_x, _y),
+        viewportSize: viewport,
+        scaledDisplaySize: scaled,
+        isPortrait: _iosIsPortrait,
+        allowOverscroll: false,
+      );
+      _iosUserScale = result.scale;
+      if ((_x - oldX).abs() > 1e-6) {
+        _iosUserX = resting.dx;
+      }
+      if ((_y - oldY).abs() > 1e-6) {
+        _iosUserY = resting.dy;
+      }
+      if ((result.scale - oldScale).abs() <= 1e-9 &&
+          (_x - oldX).abs() <= 1e-6 &&
+          (_y - oldY).abs() <= 1e-6) {
+        _iosUserScale = oldScale;
+      }
+      _iosPoseInitialized = true;
+      if (isMobile) {
+        isMobileCanvasChanged = true;
+      }
+      notifyListeners();
+      return;
+    }
     final minS = parent.target?.imageModel.minScale ?? 1;
     final maxS = parent.target?.imageModel.maxScale ?? 1;
     final result = computeIosTwoFingerPinchTransform(
@@ -4073,12 +5089,36 @@ class CanvasModel with ChangeNotifier {
 
   // For reset canvas to the last view style
   reset() {
-    _scale = _lastViewStyle.scale;
+    final style = _lastViewStyle.style;
     _devicePixelRatio = ui.window.devicePixelRatio;
-    if (kIgnoreDpi && _lastViewStyle.style == kRemoteViewStyleOriginal) {
-      _scale = 1.0 / _devicePixelRatio;
+    if (_iosUnifiedViewportEnabled) {
+      final display = _iosEffectiveLogicalDisplaySize;
+      var nextScale = _scale;
+      if (display != null) {
+        final limits = iosScaleLimits(
+          baseViewport: iosBaseViewportForLimits,
+          logicalDisplaySize: display,
+        );
+        if (style == kRemoteViewStyleAdaptive) {
+          nextScale = limits.minScale;
+        } else if (style == kRemoteViewStyleOriginal) {
+          nextScale = kIgnoreDpi ? 1.0 / _devicePixelRatio : 1.0;
+        }
+        if (!nextScale.isFinite || nextScale < limits.minScale) {
+          nextScale = limits.minScale;
+        }
+      }
+      _iosUserScale = nextScale;
+      _scale = nextScale;
+      _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
+    } else {
+      var nextScale = _lastViewStyle.scale;
+      if (kIgnoreDpi && style == kRemoteViewStyleOriginal) {
+        nextScale = 1.0 / _devicePixelRatio;
+      }
+      _scale = nextScale;
+      _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
     }
-    _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
     bind.sessionSetViewStyle(sessionId: sessionId, value: _lastViewStyle.style);
     notifyListeners();
   }
@@ -4098,6 +5138,20 @@ class CanvasModel with ChangeNotifier {
     _appliedOrientation = null;
     _iosOrientationViewStates.clear();
     _iosSavedReconnectViewState = null;
+    _iosUnifiedViewportEnabled = false;
+    _iosViewportSize = null;
+    _iosBaseViewportSize = null;
+    _iosCommittedDisplaySize = null;
+    _iosCommittedDisplayScale = null;
+    _iosCustomScale = null;
+    _iosWindowOrientation = null;
+    _iosCanvasOrigin = Offset.zero;
+    _iosUserX = 0;
+    _iosUserY = 0;
+    _iosUserScale = 1.0;
+    _iosPoseInitialized = false;
+    _iosViewportNotifyScheduled = false;
+    _iosViewportNotifyEpoch++;
   }
 
   updateScrollPercent() {
@@ -4521,7 +5575,8 @@ class CursorModel with ChangeNotifier {
 
   set blockEvents(bool v) => _blockEvents = v;
 
-  keyHelpToolsVisibilityChanged(Rect? rect, bool keyboardIsVisible) {
+  keyHelpToolsVisibilityChanged(Rect? rect, bool keyboardIsVisible,
+      {bool keyboardVisibilityEffects = true}) {
     _keyHelpToolsRect = rect;
     if (rect == null) {
       _lastIsBlocked = false;
@@ -4531,7 +5586,9 @@ class CursorModel with ChangeNotifier {
       // `lastIsBlocked` will be set when the cursor is moving or touch somewhere else.
       _lastIsBlocked = true;
     }
-    if (isMobile && _lastKeyboardIsVisible != keyboardIsVisible) {
+    if (keyboardVisibilityEffects &&
+        isMobile &&
+        _lastKeyboardIsVisible != keyboardIsVisible) {
       if (keyboardIsVisible) {
         parent.target?.canvasModel.saveMobileOffsetBeforeSoftKeyboard();
         parent.target?.canvasModel.mobileFocusCanvasCursor();
@@ -4712,7 +5769,10 @@ class CursorModel with ChangeNotifier {
     if (rect != null && (raw.dx >= rect.right || raw.dy >= rect.bottom)) {
       return false;
     }
-    final pixel = clampIosRemotePixel(raw);
+    final canvas = parent.target?.canvasModel;
+    final pixel = canvas != null && canvas.iosUnifiedViewportEnabled
+        ? quantizeIosRemotePosition(raw)
+        : clampIosRemotePixel(raw);
     if (pixel == null) {
       return false;
     }
@@ -4739,7 +5799,10 @@ class CursorModel with ChangeNotifier {
   Offset? getIosTapPixel(Offset local) {
     final raw = getRemotePosInRect(local);
     if (raw == null) return null;
-    return clampIosRemotePixel(raw);
+    final canvas = parent.target?.canvasModel;
+    return canvas != null && canvas.iosUnifiedViewportEnabled
+        ? quantizeIosRemotePosition(raw)
+        : clampIosRemotePixel(raw);
   }
 
   Offset? clampIosRemotePixel(Offset raw) {
@@ -4800,6 +5863,10 @@ class CursorModel with ChangeNotifier {
   /// Like [getRemotePosInRect], but treats the right and bottom edges as
   /// outside the remote display.
   Offset? getIosRemotePosInRect(Offset offset) {
+    final canvas = parent.target?.canvasModel;
+    if (canvas != null && canvas.iosUnifiedViewportEnabled) {
+      return _getIosUnifiedRemotePos(offset);
+    }
     final adjust = parent.target?.canvasModel.getAdjustY() ?? 0;
     final newPos = _getNewPos(offset.dx, offset.dy, adjust);
     return isPointInIosRemoteRect(
@@ -4809,6 +5876,10 @@ class CursorModel with ChangeNotifier {
   }
 
   Offset? getRemotePosInRect(Offset offset) {
+    final canvas = parent.target?.canvasModel;
+    if (canvas != null && canvas.iosUnifiedViewportEnabled) {
+      return _getIosUnifiedRemotePos(offset);
+    }
     final adjust = parent.target?.canvasModel.getAdjustY() ?? 0;
     final newPos = _getNewPos(offset.dx, offset.dy, adjust);
     final visibleRect = getVisibleRect();
@@ -4820,6 +5891,46 @@ class CursorModel with ChangeNotifier {
       if (!isPointInRect(newPos, rect)) {
         return null;
       }
+    }
+    return newPos;
+  }
+
+  Offset? _getIosUnifiedRemotePos(Offset offset) {
+    final canvas = parent.target?.canvasModel;
+    final rect = parent.target?.ffiModel.rect;
+    final viewport = canvas?.iosViewportSize;
+    final display = canvas?.iosLogicalDisplaySizeForImage ??
+        canvas?._iosLogicalDisplaySizeForStyle;
+    if (canvas == null ||
+        rect == null ||
+        viewport == null ||
+        display == null ||
+        viewport.width <= 0 ||
+        viewport.height <= 0 ||
+        canvas.scale <= 0) {
+      return null;
+    }
+    final adjust = canvas.getAdjustY();
+    final viewportRect = Rect.fromLTWH(
+      0,
+      0,
+      viewport.width,
+      viewport.height,
+    );
+    final drawnRect = iosDrawnDisplayRect(
+      canvasOffset: Offset(canvas.x, canvas.y),
+      adjustY: adjust,
+      logicalDisplaySize: display,
+      scale: canvas.scale,
+    );
+    final localBounds = viewportRect.intersect(drawnRect);
+    if (!isPointInIosHalfOpenRect(offset, localBounds)) {
+      return null;
+    }
+    final newPos = _getNewPos(offset.dx, offset.dy, adjust);
+    if (!isPointInIosHalfOpenRect(newPos, rect) ||
+        !isPointInIosHalfOpenRect(newPos, getVisibleRect())) {
+      return null;
     }
     return newPos;
   }
@@ -6154,6 +7265,11 @@ class Display {
   int originalHeight = kInvalidResolutionValue;
   double _scale = 1.0;
   double get scale => _scale > 1.0 ? _scale : 1.0;
+
+  @visibleForTesting
+  void debugSetScale(double scale) {
+    _scale = scale;
+  }
 
   Display() {
     width = (isDesktop || isWebDesktop)

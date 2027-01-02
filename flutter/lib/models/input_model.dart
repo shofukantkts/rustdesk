@@ -164,13 +164,15 @@ Future<bool> runIosMouseSteps(
   List<IosMouseStep> steps, {
   required bool Function() isRoundAlive,
   required Future<bool> Function(IosMouseStep step) send,
+  bool Function()? canSendDown,
   void Function(IosMouseStep step)? onSent,
 }) async {
   var allSent = true;
   var blockNewDowns = false;
   for (final step in steps) {
     if (!isRoundAlive()) return false;
-    if (step.kind == IosMouseStepKind.down && blockNewDowns) {
+    if (step.kind == IosMouseStepKind.down &&
+        (blockNewDowns || !(canSendDown?.call() ?? true))) {
       allSent = false;
       continue;
     }
@@ -188,6 +190,20 @@ Future<bool> runIosMouseSteps(
     }
   }
   return allSent;
+}
+
+/// True when a unified iOS physical mouse down still lands on the exact
+/// remote pixel that the same batch's `move` sent.
+bool iosMouseDownStillTargetsMovePixel({
+  required CursorModel cursorModel,
+  required Offset? position,
+  required Offset? movePixel,
+}) {
+  if (position == null || movePixel == null) return false;
+  final current = cursorModel.getIosTapPixel(
+    Offset(position.dx, max(0.0, position.dy)),
+  );
+  return current != null && current == movePixel;
 }
 
 class CanvasCoords {
@@ -1801,6 +1817,7 @@ class InputModel {
   final Set<_IosMouseButtonCommit> _iosMouseButtonCommits =
       <_IosMouseButtonCommit>{};
   final Set<int> _iosCanvasStartedMousePointers = <int>{};
+  final Map<int, Object?> _iosMouseViewportSignatures = <int, Object?>{};
   Duration _iosLastEventTimeStamp = Duration.zero;
 
   void addIosDuplicateTouchListener(void Function(int pointer) listener) {
@@ -1823,14 +1840,25 @@ class InputModel {
   void registerIosCanvasStartedMousePointer(PointerEvent event) {
     if (!isIOS || event.kind != ui.PointerDeviceKind.mouse) return;
     _iosCanvasStartedMousePointers.add(event.pointer);
+    _iosMouseViewportSignatures[event.pointer] =
+        _currentIosViewportSignature();
   }
 
   void unregisterIosCanvasStartedMousePointer(int pointer) {
     _iosCanvasStartedMousePointers.remove(pointer);
+    _iosMouseViewportSignatures.remove(pointer);
   }
 
   bool isIosCanvasStartedMousePointer(int pointer) =>
       _iosCanvasStartedMousePointers.contains(pointer);
+
+  Object? _currentIosViewportSignature() {
+    final canvas = parent.target?.canvasModel;
+    if (!isIOS || canvas == null || !canvas.iosUnifiedViewportEnabled) {
+      return null;
+    }
+    return canvas.iosViewportSignature;
+  }
 
   /// Check if a touch pointer event should be ignored because it duplicates a
   /// physical mouse click (iOS Magic Mouse issue).
@@ -1912,7 +1940,13 @@ class InputModel {
       if (isIOS) {
         _iosLastEventTimeStamp = e.timeStamp;
         final round = _captureIosInputRound();
-        iosInputQueue.enqueue(() => _forwardIosMouseDown(e, round));
+        final viewportSignature = _currentIosViewportSignature();
+        _iosMouseViewportSignatures[e.pointer] = viewportSignature;
+        iosInputQueue.enqueue(() => _forwardIosMouseDown(
+              e,
+              round,
+              viewportSignature: viewportSignature,
+            ));
       } else {
         // In relative mouse mode, send button events without position.
         // Use _relativeMouse.enabled.value consistently with the guard above.
@@ -1973,11 +2007,29 @@ class InputModel {
     );
   }
 
-  Future<void> _forwardIosMouseDown(
-      PointerDownEvent e, IosInputRound round) async {
+  Future<void> _forwardIosMouseDown(PointerDownEvent e, IosInputRound round,
+      {Object? viewportSignature}) async {
     if (!_iosCanForwardNow(round)) return;
+    final canvas = parent.target?.canvasModel;
+    if (isIOS && canvas != null && canvas.iosUnifiedViewportEnabled) {
+      if (viewportSignature == null ||
+          canvas.iosViewportSignature != viewportSignature) {
+        return;
+      }
+      final viewport = canvas.iosViewportSize;
+      if (viewport == null || viewport.width <= 0 || viewport.height <= 0) {
+        return;
+      }
+    }
     final savedButtons = _lastButtons;
     final position = _pointerPositionForRemoteCanvas(e);
+    if (isIOS &&
+        canvas != null &&
+        canvas.iosUnifiedViewportEnabled &&
+        !_relativeMouse.enabled.value &&
+        parent.target?.cursorModel.getIosRemotePosInRect(position) == null) {
+      return;
+    }
     final steps = planIosMouseDownSteps(
       position: position,
       relativeMouseMode: _relativeMouse.enabled.value,
@@ -1985,7 +2037,14 @@ class InputModel {
       buttons: e.buttons,
     );
     if (steps.isEmpty) return;
-    final ok = await _runIosMouseSteps(e, round, steps, position, savedButtons);
+    final ok = await _runIosMouseSteps(
+      e,
+      round,
+      steps,
+      position,
+      savedButtons,
+      viewportSignature: viewportSignature,
+    );
     if (ok) _lastButtons = e.buttons;
   }
 
@@ -2035,6 +2094,7 @@ class InputModel {
     }
     _pruneIosMouseCommits();
     _iosCanvasStartedMousePointers.remove(pointer);
+    _iosMouseViewportSignatures.remove(pointer);
   }
 
   void _forwardMouseEvent(PointerEvent e, String type) {
@@ -2083,9 +2143,15 @@ class InputModel {
         final round = _captureIosInputRound();
         final capturedCanvasStarted =
             canvasStarted ?? isIosCanvasStartedMousePointer(e.pointer);
+        final viewportSignature = _iosMouseViewportSignatures[e.pointer] ??
+            (capturedCanvasStarted ? _currentIosViewportSignature() : null);
+        if (capturedCanvasStarted) {
+          _iosMouseViewportSignatures[e.pointer] = viewportSignature;
+        }
         iosInputQueue.enqueue(() => _forwardIosMouseMove(
             e, round,
-            canvasStarted: capturedCanvasStarted));
+            canvasStarted: capturedCanvasStarted,
+            viewportSignature: viewportSignature));
       } else if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
@@ -2096,7 +2162,7 @@ class InputModel {
 
   Future<void> _forwardIosMouseMove(
       PointerEvent e, IosInputRound round,
-      {required bool canvasStarted}) async {
+      {required bool canvasStarted, Object? viewportSignature}) async {
     if (!_iosCanForwardNow(round)) return;
     final savedButtons = _lastButtons;
     final relative = _relativeMouse.enabled.value;
@@ -2115,16 +2181,38 @@ class InputModel {
               round: round, pointer: e.pointer, button: button)),
     );
     if (steps.isEmpty) return;
-    final ok = await _runIosMouseSteps(e, round, steps, position, savedButtons);
+    final ok = await _runIosMouseSteps(
+      e,
+      round,
+      steps,
+      position,
+      savedButtons,
+      viewportSignature: viewportSignature,
+    );
     if (ok) _lastButtons = e.buttons;
   }
 
   Future<bool> _runIosMouseSteps(PointerEvent e, IosInputRound round,
-      List<IosMouseStep> steps, Offset position, int previousButtons) {
+      List<IosMouseStep> steps, Offset position, int previousButtons,
+      {Object? viewportSignature}) {
+    Offset? movePixel;
     return runIosMouseSteps(
       steps,
       isRoundAlive: () => _iosCanForwardNow(round),
-      send: (step) => _sendIosMouseStep(e, round, step, position, previousButtons),
+      canSendDown: () => _iosMouseDownStillValid(
+        round,
+        viewportSignature: viewportSignature,
+        position: position,
+        movePixel: movePixel,
+      ),
+      send: (step) async {
+        final result =
+            await _sendIosMouseStep(e, round, step, position, previousButtons);
+        if (step.kind == IosMouseStepKind.move && result.pixel != null) {
+          movePixel = result.pixel;
+        }
+        return result.ok;
+      },
       onSent: (step) {
         if (step.kind == IosMouseStepKind.down) {
           _lastButtons |= step.bit;
@@ -2141,11 +2229,37 @@ class InputModel {
     );
   }
 
-  Future<bool> _sendIosMouseStep(PointerEvent e, IosInputRound round,
+  bool _iosMouseDownStillValid(IosInputRound round,
+      {Object? viewportSignature, Offset? position, Offset? movePixel}) {
+    if (!_iosCanForwardNow(round)) return false;
+    final canvas = parent.target?.canvasModel;
+    if (!isIOS || canvas == null || !canvas.iosUnifiedViewportEnabled) {
+      return true;
+    }
+    if (viewportSignature == null ||
+        canvas.iosViewportSignature != viewportSignature) {
+      return false;
+    }
+    final viewport = canvas.iosViewportSize;
+    if (viewport == null || viewport.width <= 0 || viewport.height <= 0) {
+      return false;
+    }
+    if (_relativeMouse.enabled.value) return true;
+    return iosMouseDownStillTargetsMovePixel(
+      cursorModel: parent.target!.cursorModel,
+      position: position,
+      movePixel: movePixel,
+    );
+  }
+
+  Future<({bool ok, Offset? pixel})> _sendIosMouseStep(
+      PointerEvent e, IosInputRound round,
       IosMouseStep step, Offset position, int previousButtons) async {
     Map<String, dynamic>? msg;
     if (_relativeMouse.enabled.value) {
-      if (step.kind == IosMouseStepKind.move) return true;
+      if (step.kind == IosMouseStepKind.move) {
+        return (ok: true, pixel: null);
+      }
       msg = <String, dynamic>{
         'type': step.kind == IosMouseStepKind.down ? 'down' : 'up',
         'buttons': step.button,
@@ -2175,8 +2289,17 @@ class InputModel {
         };
       }
     }
-    if (msg == null) return false;
-    return _sendIosMouseMessage(msg, round);
+    if (msg == null) return (ok: false, pixel: null);
+    Offset? pixel;
+    if (step.kind == IosMouseStepKind.move) {
+      final x = double.tryParse('${msg['x']}');
+      final y = double.tryParse('${msg['y']}');
+      if (x != null && y != null) {
+        pixel = Offset(x, y);
+      }
+    }
+    final ok = await _sendIosMouseMessage(msg, round);
+    return (ok: ok, pixel: ok ? pixel : null);
   }
 
   void _pruneIosMouseCommits() {
@@ -2224,6 +2347,14 @@ class InputModel {
   Offset _pointerPositionForRemoteCanvas(PointerEvent event) {
     if (isDesktop || isWebDesktop) {
       return event.position;
+    }
+    final canvas = parent.target?.canvasModel;
+    if (isIOS && canvas != null && canvas.iosUnifiedViewportEnabled) {
+      final origin = canvas.iosCanvasViewportOrigin;
+      return Offset(
+        event.localPosition.dx - origin.dx,
+        event.localPosition.dy - origin.dy,
+      );
     }
     final mediaData = MediaQueryData.fromView(
         WidgetsBinding.instance.platformDispatcher.views.first);
@@ -2450,6 +2581,15 @@ class InputModel {
     int? expectedRound,
   }) {
     if (isViewCamera) return null;
+    if (evt['type'] == _kMouseEventDown) {
+      final canvasModel = parent.target?.canvasModel;
+      if (canvasModel != null && canvasModel.iosUnifiedViewportEnabled) {
+        if (parent.target?.cursorModel.getIosRemotePosInRect(offset) ==
+            null) {
+          return null;
+        }
+      }
+    }
     double x = offset.dx;
     double y = max(0.0, offset.dy);
     if (_checkPeerControlProtected(x, y)) {
@@ -2553,6 +2693,15 @@ class InputModel {
     bool moveCanvas = true,
     bool edgeScroll = false,
   }) {
+    if (kind == kPointerEventKindMouse && evtType == kMouseEventTypeDown) {
+      final canvasModel = parent.target?.canvasModel;
+      if (canvasModel != null && canvasModel.iosUnifiedViewportEnabled) {
+        final mapped =
+            parent.target?.cursorModel.getIosRemotePosInRect(Offset(x, y));
+        if (mapped == null) return null;
+        return Point(mapped.dx, mapped.dy);
+      }
+    }
     final ffiModel = parent.target!.ffiModel;
     CanvasCoords canvas =
         CanvasCoords.fromCanvasModel(parent.target!.canvasModel);
@@ -2662,6 +2811,15 @@ class InputModel {
   }) {
     if (rect == null) {
       return null;
+    }
+    if (kind == kPointerEventKindMouse && evtType != kMouseEventTypeUp) {
+      final canvasModel = parent.target?.canvasModel;
+      if (canvasModel != null && canvasModel.iosUnifiedViewportEnabled) {
+        final mapped =
+            parent.target?.cursorModel.getIosRemotePosInRect(Offset(x, y));
+        if (mapped == null) return null;
+        return Point(mapped.dx, mapped.dy);
+      }
     }
 
     final nearThr = 3;

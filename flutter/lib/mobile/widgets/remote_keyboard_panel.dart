@@ -11,18 +11,6 @@ enum RemoteKeyboardTab { inputMethod, shortcuts, computer }
 
 class RemoteKeyboardPanel extends StatefulWidget {
   static const headerHeight = 40.0;
-  final double reservedInset;
-
-  static double defaultTotalHeight(MediaQueryData media) {
-    final availableHeight = media.size.height - media.viewPadding.bottom;
-    final portrait = media.orientation == Orientation.portrait;
-    final maxHeight = math.max(headerHeight, availableHeight - 72.0);
-    final minimumHeight = math.min(portrait ? 240.0 : 180.0, maxHeight);
-    final preferredHeight = math.min(
-        availableHeight * (portrait ? 0.40 : 0.54), portrait ? 320.0 : 240.0);
-    return preferredHeight.clamp(minimumHeight, maxHeight).toDouble() +
-        media.viewPadding.bottom;
-  }
 
   const RemoteKeyboardPanel({
     super.key,
@@ -32,10 +20,9 @@ class RemoteKeyboardPanel extends StatefulWidget {
     required this.isLinux,
     required this.onTabSelected,
     required this.onClose,
-    required this.onHeightChanged,
+    required this.contentHeight,
+    required this.bottomPadding,
     this.onPasteMedia,
-    this.lockedTotalHeight,
-    this.reservedInset = 0,
   });
 
   final RemoteKeyboardTab tab;
@@ -44,9 +31,9 @@ class RemoteKeyboardPanel extends StatefulWidget {
   final bool isLinux;
   final ValueChanged<RemoteKeyboardTab> onTabSelected;
   final VoidCallback onClose;
-  final ValueChanged<double> onHeightChanged;
+  final double contentHeight;
+  final double bottomPadding;
   final VoidCallback? onPasteMedia;
-  final double? lockedTotalHeight;
 
   @override
   State<RemoteKeyboardPanel> createState() => RemoteKeyboardPanelState();
@@ -81,7 +68,6 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   final PageController _pageController = PageController();
   int _keyboardPage = 0;
   bool _combinedKeyMode = false;
-  double? _reportedHeight;
   Timer? _keyRepeatTimer;
 
   bool get _hasActiveModifiers =>
@@ -242,63 +228,53 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     }
   }
 
-  double _panelHeight(BuildContext context) {
-    if (widget.tab == RemoteKeyboardTab.inputMethod) return _headerHeight;
-    final media = MediaQuery.of(context);
-    final availableHeight = media.size.height - media.viewPadding.bottom;
-    final maxHeight = math.max(_headerHeight, availableHeight - 72.0);
-    final locked = widget.lockedTotalHeight;
-    if (locked != null && locked > _headerHeight) {
-      final adjusted = math.max(0.0, locked - media.viewPadding.bottom);
-      return adjusted.clamp(math.min(140.0, maxHeight), maxHeight).toDouble();
-    }
-    final defaultPanelHeight = RemoteKeyboardPanel.defaultTotalHeight(media) -
-        media.viewPadding.bottom;
-    return defaultPanelHeight
-        .clamp(math.min(140.0, maxHeight), maxHeight)
-        .toDouble();
-  }
-
-  void _reportHeight(BuildContext context, double panelHeight) {
-    final height = panelHeight + (widget.reservedInset > 0
-        ? widget.reservedInset
-        : MediaQuery.viewPaddingOf(context).bottom);
-    if (_reportedHeight == height) return;
-    _reportedHeight = height;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _reportedHeight == height) {
-        widget.onHeightChanged(height);
-      }
-    });
-  }
-
   @override
   Widget build(BuildContext context) {
-    final panelHeight = _panelHeight(context);
-    _reportHeight(context, panelHeight);
+    final contentHeight = widget.contentHeight.isFinite
+        ? math.max(0.0, widget.contentHeight)
+        : 0.0;
+    final bottomPadding = widget.bottomPadding.isFinite
+        ? math.max(0.0, widget.bottomPadding)
+        : 0.0;
+    final headerHeight = math.min(_headerHeight, contentHeight);
+    final showContent = contentHeight > headerHeight;
     return ColoredBox(
       color: _panelColor,
-      child: SafeArea(
-        top: false,
-        bottom: widget.reservedInset == 0,
-        maintainBottomViewPadding: widget.reservedInset == 0,
-        child: SizedBox(
-          height: panelHeight,
-          child: Column(
-            children: [
-              _buildHeader(),
-              if (widget.tab == RemoteKeyboardTab.shortcuts)
-                Expanded(child: _buildShortcuts())
-              else if (widget.tab == RemoteKeyboardTab.computer)
-                Expanded(child: _buildComputerKeyboard()),
-            ],
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SafeArea(
+            top: false,
+            bottom: false,
+            left: true,
+            right: true,
+            child: SizedBox(
+              height: contentHeight,
+              child: Column(
+                children: [
+                  if (headerHeight >= _headerHeight)
+                    _buildHeader(headerHeight)
+                  else
+                    SizedBox(
+                      height: headerHeight,
+                      child: const ColoredBox(color: _headerColor),
+                    ),
+                  if (showContent && widget.tab == RemoteKeyboardTab.shortcuts)
+                    Expanded(child: _buildShortcuts())
+                  else if (showContent &&
+                      widget.tab == RemoteKeyboardTab.computer)
+                    Expanded(child: _buildComputerKeyboard()),
+                ],
+              ),
+            ),
           ),
-        ),
+          SizedBox(height: bottomPadding),
+        ],
       ),
     );
   }
 
-  Widget _buildHeader() {
+  Widget _buildHeader(double height) {
     final tabs = <(RemoteKeyboardTab, String)>[
       (RemoteKeyboardTab.inputMethod, translate('Input method')),
       (RemoteKeyboardTab.shortcuts, translate('Shortcuts')),
@@ -306,7 +282,7 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
     ];
 
     return SizedBox(
-      height: _headerHeight,
+      height: height,
       child: ColoredBox(
         color: _headerColor,
         child: LayoutBuilder(builder: (context, constraints) {
@@ -520,10 +496,23 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
   Widget _buildComputerKeyboard() {
     return LayoutBuilder(builder: (context, constraints) {
       final compact = constraints.maxWidth < 600;
+      final minHeight = compact ? 150.0 : 140.0;
+      Widget content = _buildComputerKeyboardContent(compact, constraints.maxWidth);
+      if (constraints.maxHeight < minHeight) {
+        content = SingleChildScrollView(
+          physics: const BouncingScrollPhysics(),
+          child: SizedBox(height: minHeight, child: content),
+        );
+      }
+      return content;
+    });
+  }
+
+  Widget _buildComputerKeyboardContent(bool compact, double maxWidth) {
       final sidePadding = compact ? 12.0 : 16.0;
       final keySpacing = compact ? 2.0 : 3.0;
       final maxKeyboardWidth =
-          compact ? double.infinity : math.min(constraints.maxWidth * 0.82, 640.0);
+          compact ? double.infinity : math.min(maxWidth * 0.82, 640.0);
       return Center(
         child: ConstrainedBox(
           constraints: BoxConstraints(maxWidth: maxKeyboardWidth),
@@ -569,7 +558,6 @@ class RemoteKeyboardPanelState extends State<RemoteKeyboardPanel> {
           ),
         ),
       );
-    });
   }
 
   Widget _buildKeyboardControls(
