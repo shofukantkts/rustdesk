@@ -3656,6 +3656,53 @@ class CanvasModel with ChangeNotifier {
     return (resting.dx, resting.dy, nextScale);
   }
 
+  void _refitIosAdaptiveIfDisplayChanged({
+    required Size? previousDisplay,
+    required Size? nextDisplay,
+    required Size previousBase,
+    required Size nextBase,
+  }) {
+    if (!_iosPoseInitialized ||
+        _lastViewStyle.style != kRemoteViewStyleAdaptive ||
+        previousDisplay == null ||
+        nextDisplay == null ||
+        previousBase.width <= 0 ||
+        previousBase.height <= 0 ||
+        nextBase.width <= 0 ||
+        nextBase.height <= 0 ||
+        _iosSizeClose(previousDisplay, nextDisplay)) {
+      return;
+    }
+    final previousMinScale = iosScaleLimits(
+      baseViewport: previousBase,
+      logicalDisplaySize: previousDisplay,
+    ).minScale;
+    if (!previousMinScale.isFinite || previousMinScale <= 0) return;
+    final tolerance = max(1e-6, previousMinScale * 1e-3);
+    if ((_iosUserScale - previousMinScale).abs() > tolerance) return;
+    final nextMinScale = iosScaleLimits(
+      baseViewport: nextBase,
+      logicalDisplaySize: nextDisplay,
+    ).minScale;
+    final scaled = Size(
+      nextDisplay.width * nextMinScale,
+      nextDisplay.height * nextMinScale,
+    );
+    final centered = clampIosCanvasTranslation(
+      translation: Offset(
+        (nextBase.width - scaled.width) / 2.0,
+        (nextBase.height - scaled.height) / 2.0,
+      ),
+      viewportSize: nextBase,
+      scaledDisplaySize: scaled,
+      isPortrait: _iosIsPortrait,
+      allowOverscroll: false,
+    );
+    _iosUserX = centered.dx;
+    _iosUserY = centered.dy;
+    _iosUserScale = nextMinScale;
+  }
+
   void commitIosViewport({
     required Size viewportSize,
     required Size baseViewportSize,
@@ -3711,6 +3758,8 @@ class CanvasModel with ChangeNotifier {
         scale: _iosUserScale,
       );
     }
+    final previousDisplay = _iosCommittedDisplaySize;
+    final previousBase = _iosBaseViewportSize ?? _iosViewportSize ?? b;
     _iosViewportSize = v;
     _iosBaseViewportSize = b;
     _iosCanvasOrigin = canvasOrigin;
@@ -3770,6 +3819,14 @@ class CanvasModel with ChangeNotifier {
       _iosUserScale = currentScale;
       _iosPoseInitialized = true;
     }
+    if (!orientationChanged && _iosPoseInitialized) {
+      _refitIosAdaptiveIfDisplayChanged(
+        previousDisplay: previousDisplay,
+        nextDisplay: display,
+        previousBase: previousBase,
+        nextBase: b,
+      );
+    }
     _projectIosUserPose();
     _syncIosViewStyle();
     _iosCommittedDisplaySize = display;
@@ -3804,14 +3861,26 @@ class CanvasModel with ChangeNotifier {
     if (!_iosUnifiedViewportEnabled) return;
     final display = _iosEffectiveLogicalDisplaySize;
     if (display == null) return;
+    final previousDisplay = _iosCommittedDisplaySize;
+    final displayScale = iosDisplayScale;
+    final base = iosBaseViewportForLimits;
     if (!_iosPoseInitialized) {
       _iosUserX = _x;
       _iosUserY = _y;
       _iosUserScale = _scale.isFinite && _scale > 0 ? _scale : 1.0;
       _iosPoseInitialized = true;
+    } else if (base.width > 0 && base.height > 0) {
+      _refitIosAdaptiveIfDisplayChanged(
+        previousDisplay: previousDisplay,
+        nextDisplay: display,
+        previousBase: base,
+        nextBase: base,
+      );
     }
     _projectIosUserPose();
     _syncIosViewStyle();
+    _iosCommittedDisplaySize = display;
+    _iosCommittedDisplayScale = displayScale;
     notifyListeners();
   }
 

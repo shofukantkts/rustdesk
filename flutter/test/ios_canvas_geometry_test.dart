@@ -646,6 +646,177 @@ void main() {
         ),
       );
     });
+
+    test('adaptive commitIosViewport refits when Wayland logical display grows',
+        () {
+      final ffi = _GeometryFakeFFI();
+      ffi.ffiModel.pi.platform = kPeerPlatformLinux;
+      ffi.ffiModel.pi.displays.first.debugSetScale(1.5);
+      final canvas = ffi.canvasModel;
+      canvas.debugSetIosViewStyle(kRemoteViewStyleAdaptive);
+      const viewport = Size(390, 800);
+      canvas.commitIosViewport(
+        viewportSize: viewport,
+        baseViewportSize: viewport,
+        windowOrientation: Orientation.portrait,
+      );
+      final previousMinScale = 390 / 1280;
+      canvas.update(0, 0, previousMinScale);
+      expect(canvas.scale, closeTo(previousMinScale, 1e-6));
+
+      ffi.ffiModel.pi.displays.first.debugSetScale(1.0);
+      canvas.commitIosViewport(
+        viewportSize: viewport,
+        baseViewportSize: viewport,
+        windowOrientation: Orientation.portrait,
+      );
+
+      final nextMinScale = 390 / 1920;
+      final expectedY = (800 - 1080 * nextMinScale) / 2;
+      expect(canvas.scale, closeTo(nextMinScale, 1e-6));
+      expect(canvas.x, closeTo(0, 1e-6));
+      expect(canvas.y, closeTo(expectedY, 1e-6));
+      expect(
+        canvas.viewStyle,
+        ViewStyle(
+          style: kRemoteViewStyleAdaptive,
+          width: 390,
+          height: 800,
+          displayWidth: 1920,
+          displayHeight: 1080,
+        ),
+      );
+    });
+
+    test('adaptive commitIosViewport preserves manual zoom on display growth',
+        () {
+      final ffi = _GeometryFakeFFI();
+      ffi.ffiModel.pi.platform = kPeerPlatformLinux;
+      ffi.ffiModel.pi.displays.first.debugSetScale(1.5);
+      final canvas = ffi.canvasModel;
+      canvas.debugSetIosViewStyle(kRemoteViewStyleAdaptive);
+      const viewport = Size(390, 800);
+      canvas.commitIosViewport(
+        viewportSize: viewport,
+        baseViewportSize: viewport,
+        windowOrientation: Orientation.portrait,
+      );
+      final previousMinScale = 390 / 1280;
+      final manualScale = previousMinScale * 1.5;
+      canvas.update(0, 0, manualScale);
+
+      ffi.ffiModel.pi.displays.first.debugSetScale(1.0);
+      canvas.commitIosViewport(
+        viewportSize: viewport,
+        baseViewportSize: viewport,
+        windowOrientation: Orientation.portrait,
+      );
+
+      expect(canvas.scale, closeTo(manualScale, 1e-6));
+      expect(canvas.scale, greaterThan(390 / 1920));
+    });
+
+    testWidgets('adaptive onIosBitmapCommitted refits before viewport commit',
+        (tester) async {
+      final ffi = _GeometryFakeFFI();
+      final firstImage = await tester.runAsync(() async {
+        final bytes = Uint8List(1920 * 1080 * 4);
+        return decodeImageFromPixels(
+          bytes,
+          1920,
+          1080,
+          ui.PixelFormat.rgba8888,
+        );
+      });
+      expect(firstImage, isNotNull);
+      ffi.imageModel.debugSetImage(firstImage);
+      addTearDown(() {
+        firstImage?.dispose();
+      });
+      final canvas = ffi.canvasModel;
+      canvas.debugSetIosViewStyle(kRemoteViewStyleAdaptive);
+      const viewport = Size(390, 800);
+      canvas.commitIosViewport(
+        viewportSize: viewport,
+        baseViewportSize: viewport,
+        windowOrientation: Orientation.portrait,
+      );
+      final previousMinScale = 390 / 1920;
+      canvas.update(0, 0, previousMinScale);
+
+      final secondImage = await tester.runAsync(() async {
+        final bytes = Uint8List(3840 * 2160 * 4);
+        return decodeImageFromPixels(
+          bytes,
+          3840,
+          2160,
+          ui.PixelFormat.rgba8888,
+        );
+      });
+      expect(secondImage, isNotNull);
+      ffi.imageModel.debugSetImage(secondImage);
+      addTearDown(() {
+        secondImage?.dispose();
+      });
+
+      canvas.onIosBitmapCommitted();
+      final nextMinScale = 390 / 3840;
+      final expectedY = (800 - 2160 * nextMinScale) / 2;
+      expect(canvas.scale, closeTo(nextMinScale, 1e-6));
+      expect(canvas.x, closeTo(0, 1e-6));
+      expect(canvas.y, closeTo(expectedY, 1e-6));
+      expect(
+        canvas.viewStyle,
+        ViewStyle(
+          style: kRemoteViewStyleAdaptive,
+          width: 390,
+          height: 800,
+          displayWidth: 3840,
+          displayHeight: 2160,
+        ),
+      );
+
+      canvas.commitIosViewport(
+        viewportSize: viewport,
+        baseViewportSize: viewport,
+        windowOrientation: Orientation.portrait,
+      );
+      expect(canvas.scale, closeTo(nextMinScale, 1e-6));
+      expect(canvas.x, closeTo(0, 1e-6));
+      expect(canvas.y, closeTo(expectedY, 1e-6));
+    });
+
+    test('non-adaptive styles keep user scale when logical display grows', () {
+      for (final (style, userScale) in [
+        (kRemoteViewStyleOriginal, 1.0),
+        (kRemoteViewStyleCustom, 0.5),
+      ]) {
+        final ffi = _GeometryFakeFFI();
+        ffi.ffiModel.pi.platform = kPeerPlatformLinux;
+        ffi.ffiModel.pi.displays.first.debugSetScale(1.5);
+        final canvas = ffi.canvasModel;
+        canvas.debugSetIosViewStyle(style, customScale: userScale);
+        const viewport = Size(390, 800);
+        canvas.commitIosViewport(
+          viewportSize: viewport,
+          baseViewportSize: viewport,
+          windowOrientation: Orientation.portrait,
+        );
+        canvas.update(0, 0, userScale);
+
+        ffi.ffiModel.pi.displays.first.debugSetScale(1.0);
+        canvas.commitIosViewport(
+          viewportSize: viewport,
+          baseViewportSize: viewport,
+          windowOrientation: Orientation.portrait,
+        );
+
+        expect(canvas.scale, closeTo(userScale, 1e-6));
+        expect(canvas.viewStyle.style, style);
+        expect(canvas.viewStyle.displayWidth, 1920);
+        expect(canvas.viewStyle.displayHeight, 1080);
+      }
+    });
   });
 
   group('iOS overscroll snap-back controller', () {
